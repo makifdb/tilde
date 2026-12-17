@@ -342,9 +342,10 @@ are not combined. The prompt is assembled in stable order: base instructions,
 file in a `<project_instructions path="...">` block), `# Available skills`
 (`<available_skills>` XML), `# Model` (current model and provider), and active
 auto/plan mode guidance. When a runtime section changes mid-session (model,
-mode, context, skills, or active tool set), the leading prompt stays stable and
-the change is sent as a framed system prompt update so the cached prefix is
-preserved.
+mode, context, skills, or active tool set), the system prompt stays pinned to
+the session-start sections and the change is appended to the conversation as a
+framed system prompt update message (hidden from the transcript), so the cached
+prefix is preserved.
 
 The online model catalog is fetched with conditional requests (`ETag`/304),
 retries transient failures, verifies each models.dev shard's size and SHA-256

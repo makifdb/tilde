@@ -279,7 +279,7 @@ struct Args {
     max_turns: Option<u32>,
 
     /// Session cost cap in USD: the provider-reported cost when the provider
-    /// returns one, otherwise the off-peak price estimate.
+    /// returns one, otherwise the current peak/off-peak price estimate.
     #[arg(long, value_name = "USD", help_heading = "Limits & logging")]
     max_cost_usd: Option<f64>,
 

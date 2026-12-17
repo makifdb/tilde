@@ -281,14 +281,51 @@ pub fn next_variant<'a>(model: &'a ModelInfo, selected: Option<&str>) -> Option<
     Some(levels[(index + 1) % levels.len()])
 }
 
-pub fn estimate_cost(model: &ModelInfo, usage: Usage) -> f64 {
-    let pricing = model.off_peak;
+/// Returns true inside DeepSeek's peak pricing window: 01:00-04:00 and
+/// 06:00-10:00 UTC, Monday-Friday. Chinese public holidays are not modeled.
+pub fn is_peak_at(unix_secs: u64) -> bool {
+    let day = unix_secs / 86_400;
+    // 1970-01-01 was a Thursday; shift so Monday is 0.
+    let weekday = (day + 3) % 7;
+    if weekday >= 5 {
+        return false;
+    }
+    let hour = (unix_secs % 86_400) / 3_600;
+    (1..4).contains(&hour) || (6..10).contains(&hour)
+}
+
+/// Selects peak or off-peak pricing for the given UTC timestamp. Models
+/// without a peak multiplier carry the same prices in both tiers.
+pub fn pricing_at(model: &ModelInfo, unix_secs: u64) -> ModelPricing {
+    if is_peak_at(unix_secs) {
+        model.peak
+    } else {
+        model.off_peak
+    }
+}
+
+/// Human-readable name of the price tier active at the given UTC timestamp.
+pub fn pricing_tier(unix_secs: u64) -> &'static str {
+    if is_peak_at(unix_secs) {
+        "peak"
+    } else {
+        "off-peak"
+    }
+}
+
+pub fn estimate_cost_at(model: &ModelInfo, usage: Usage, unix_secs: u64) -> f64 {
+    let pricing = pricing_at(model, unix_secs);
     let cached = usage.cache_read.min(usage.input);
     let uncached = usage.input.saturating_sub(cached);
     (uncached as f64 * pricing.input
         + cached as f64 * pricing.cached_input
         + usage.output as f64 * pricing.output)
         / 1_000_000.0
+}
+
+/// Estimates the cost at the price tier active right now.
+pub fn estimate_cost(model: &ModelInfo, usage: Usage) -> f64 {
+    estimate_cost_at(model, usage, crate::catalog::now_secs())
 }
 
 /// Result of a catalog lookup. `Missing` and `UnknownProvider` are the same
@@ -448,9 +485,38 @@ mod tests {
             cache_write: 0,
             cost_usd: None,
         };
+        // 2026-12-07 00:30 UTC, a Monday inside the off-peak window.
+        let off_peak_at = 1_796_603_400;
         let expected =
             0.5 * model.off_peak.input + 0.5 * model.off_peak.cached_input + model.off_peak.output;
-        assert!((estimate_cost(&model, usage) - expected).abs() < 1e-9);
+        assert!((estimate_cost_at(&model, usage, off_peak_at) - expected).abs() < 1e-9);
+        // 2026-12-07 02:30 UTC, a Monday inside the peak window.
+        let peak_at = 1_796_610_600;
+        let expected_peak =
+            0.5 * model.peak.input + 0.5 * model.peak.cached_input + model.peak.output;
+        assert!((estimate_cost_at(&model, usage, peak_at) - expected_peak).abs() < 1e-9);
+        assert_eq!(pricing_tier(off_peak_at), "off-peak");
+        assert_eq!(pricing_tier(peak_at), "peak");
+    }
+
+    #[test]
+    fn peak_window_matches_deepseek_schedule() {
+        // 2026-12-07 00:00 UTC, Monday.
+        let monday = 1_796_601_600_u64;
+        let at = |hours: u64, minutes: u64| monday + hours * 3_600 + minutes * 60;
+        assert!(!is_peak_at(at(0, 59)));
+        assert!(is_peak_at(at(1, 0)));
+        assert!(is_peak_at(at(3, 59)));
+        assert!(!is_peak_at(at(4, 0)));
+        assert!(!is_peak_at(at(5, 59)));
+        assert!(is_peak_at(at(6, 0)));
+        assert!(is_peak_at(at(9, 59)));
+        assert!(!is_peak_at(at(10, 0)));
+        // Saturday 02:00 UTC stays off-peak.
+        assert!(!is_peak_at(monday + 5 * 86_400 + 2 * 3_600));
+        let model = find_model("deepseek", "deepseek-flash").unwrap();
+        assert_eq!(pricing_at(&model, at(2, 0)), model.peak);
+        assert_eq!(pricing_at(&model, at(5, 0)), model.off_peak);
     }
 
     #[test]

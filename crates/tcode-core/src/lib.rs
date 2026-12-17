@@ -54,15 +54,15 @@ pub use extensions::{
 pub use hooks::{run_hooks, HookEvent, HookOutcome, HooksConfig};
 pub use logging::{LogLevel, LogStatus};
 pub use message::{
-    conversation_usage, AttachmentBlock, ContentBlock, Message, Modality, Role, StopReason,
-    ToolCall, ToolResult, Usage, UserPrompt,
+    conversation_usage, AttachmentBlock, ContentBlock, Message, MessageKind, Modality, Role,
+    StopReason, ToolCall, ToolResult, Usage, UserPrompt,
 };
 pub use models::{
     all_models, bundled_models, bundled_snapshot, catalog_hint, catalog_provider, catalog_snapshot,
-    effective_variant, estimate_cost, find_model, lookup_model, lookup_model_in, models_for,
-    next_variant, pricing_note, set_catalog_snapshot, supports_modality, thinking_variant,
-    token_label, variant_levels, CatalogMeta, CatalogSnapshot, ModelInfo, ModelLookup,
-    ModelPricing, VARIANT_OFF,
+    effective_variant, estimate_cost, estimate_cost_at, find_model, is_peak_at, lookup_model,
+    lookup_model_in, models_for, next_variant, pricing_at, pricing_note, pricing_tier,
+    set_catalog_snapshot, supports_modality, thinking_variant, token_label, variant_levels,
+    CatalogMeta, CatalogSnapshot, ModelInfo, ModelLookup, ModelPricing, VARIANT_OFF,
 };
 pub use output::{
     bytes_to_tokens, fit_tool_body, tool_output_usage, FittedBody, OutputBudget, ToolUsageStat,

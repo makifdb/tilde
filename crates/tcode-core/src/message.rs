@@ -13,6 +13,9 @@ pub enum MessageKind {
     CompactionSummary,
     WorkspaceNotice,
     TurnLimit,
+    /// Mid-session system prompt section change delivered as a trailing
+    /// message so the system prompt and earlier history stay cache-stable.
+    PromptUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

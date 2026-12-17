@@ -71,10 +71,13 @@ pub struct Agent {
     own_undo_turn: bool,
     /// SessionStart hooks run once for the lifetime of this agent.
     hooks_started: bool,
-    /// Leading prompt sections captured before the first request. Later
-    /// section changes are sent as framed system updates so the cached prefix
-    /// stays stable.
+    /// Leading prompt sections captured before the first request. The system
+    /// prompt stays pinned to these sections for the whole session so the
+    /// provider's prefix cache keeps hitting.
     prompt_baseline: Option<crate::prompt::PromptSections>,
+    /// Sections last communicated to the model. Later changes are appended as
+    /// `MessageKind::PromptUpdate` messages after the existing history.
+    prompt_sent: Option<crate::prompt::PromptSections>,
 }
 
 struct StreamedTurn {
@@ -151,6 +154,7 @@ impl Agent {
             own_undo_turn: true,
             hooks_started: false,
             prompt_baseline: None,
+            prompt_sent: None,
         }
     }
 
@@ -295,6 +299,7 @@ impl Agent {
         self.last_compaction_at = session.as_ref().and_then(Session::compaction_boundary);
         self.session = session;
         self.prompt_baseline = None;
+        self.prompt_sent = None;
         self.tool_context.snapshots().clear();
         self.publish_messages();
     }
@@ -316,6 +321,7 @@ impl Agent {
         self.review_context = None;
         self.last_compaction_at = compaction_boundary;
         self.prompt_baseline = None;
+        self.prompt_sent = None;
         self.publish_messages();
         Ok(messages)
     }
@@ -332,6 +338,7 @@ impl Agent {
         self.session = session;
         self.review_context = None;
         self.prompt_baseline = None;
+        self.prompt_sent = None;
         self.publish_messages();
     }
 
@@ -347,6 +354,7 @@ impl Agent {
         self.rebase_session_context(Some(&session));
         self.session = Some(session);
         self.prompt_baseline = None;
+        self.prompt_sent = None;
         self.publish_messages();
         Ok(())
     }
@@ -853,10 +861,7 @@ impl Agent {
                     Arc::from("Turn limit reached for this run. Tools are disabled on this final turn. Summarize your findings from the work already done and clearly state anything left unfinished."),
                 ));
             }
-            if self.prompt_baseline.is_none() {
-                let baseline = self.prompt_sections();
-                self.prompt_baseline = Some(baseline);
-            }
+            self.sync_prompt_update();
 
             // Retry the model call only when nothing reached the transcript:
             // a retry after streamed text would duplicate it.
@@ -1039,14 +1044,7 @@ impl Agent {
         let current_sections = self.prompt_sections();
         let effective_system = current_sections.render();
         let system = match self.prompt_baseline.as_ref() {
-            Some(baseline) => {
-                let mut prompt = baseline.render();
-                if let Some(update) = current_sections.render_update(baseline) {
-                    prompt.push_str("\n\n");
-                    prompt.push_str(&update);
-                }
-                Some(prompt)
-            }
+            Some(baseline) => Some(baseline.render()),
             None => Some(effective_system.clone()),
         };
         let messages = provider_messages(&self.messages);
@@ -1191,6 +1189,28 @@ impl Agent {
 
     pub fn effective_system(&self) -> Option<String> {
         Some(self.prompt_sections().render())
+    }
+
+    /// Keeps the system prompt pinned to the session baseline and delivers
+    /// changed sections as a synthetic tail message. Rewriting the system
+    /// prompt mid-session moves every later token and invalidates the
+    /// provider's prefix cache for the whole conversation.
+    fn sync_prompt_update(&mut self) {
+        let current = self.prompt_sections();
+        if self.prompt_baseline.is_none() {
+            self.prompt_baseline = Some(current.clone());
+            self.prompt_sent = Some(current);
+            return;
+        }
+        let update = self
+            .prompt_sent
+            .as_ref()
+            .or(self.prompt_baseline.as_ref())
+            .and_then(|previous| current.render_update(previous));
+        if let Some(update) = update {
+            self.prompt_sent = Some(current);
+            self.append(Message::synthetic_user(MessageKind::PromptUpdate, update));
+        }
     }
 
     fn refresh_project_context(&mut self) {
@@ -1583,6 +1603,11 @@ impl Agent {
             summary_message,
         ));
         self.messages.extend(kept);
+        // Compaction rewrote history, so the next request starts a new prefix:
+        // re-pin the system prompt to the current sections instead of resending
+        // updates that the summary replaced.
+        self.prompt_baseline = None;
+        self.prompt_sent = None;
         self.last_compaction_at = Some(self.messages.len());
         self.compaction_count = self.compaction_count.saturating_add(1);
         self.publish_messages();
@@ -2641,6 +2666,19 @@ mod tests {
 
     type RecordedRequest = (Option<String>, Vec<Message>);
 
+    fn prompt_update_text(messages: &[Message]) -> String {
+        let message = messages.last().expect("messages");
+        assert_eq!(message.kind, Some(MessageKind::PromptUpdate));
+        assert_eq!(message.role, Role::User);
+        assert!(message.is_synthetic());
+        let text = message.text();
+        assert!(
+            text.starts_with("[System prompt update]"),
+            "unexpected prompt update: {text}"
+        );
+        text
+    }
+
     struct ImmediateProvider;
 
     #[async_trait::async_trait]
@@ -3369,6 +3407,10 @@ mod tests {
             Message::user("real ask"),
             Message::synthetic_user(MessageKind::WorkspaceNotice, "[workspace notice]\nchanged"),
             Message::synthetic_user(MessageKind::TurnLimit, "Turn limit reached"),
+            Message::synthetic_user(
+                MessageKind::PromptUpdate,
+                "[System prompt update]\nUpdated system prompt section \"model\"",
+            ),
         ]);
         let prompt = agent.last_user_prompt().unwrap();
         assert_eq!(prompt.text, "real ask");
@@ -4005,11 +4047,8 @@ mod tests {
         let first = requests[0].0.as_deref().expect("first system prompt");
         let second = requests[1].0.as_deref().expect("second system prompt");
         assert!(first.contains("model-a"));
-        assert!(second.starts_with(first), "leading prompt was rewritten");
-        let update = second
-            .split_once("[System prompt update]")
-            .map(|(_, update)| update)
-            .expect("system prompt update");
+        assert_eq!(second, first, "system prompt changed mid-session");
+        let update = prompt_update_text(&requests[1].1);
         assert!(update.contains("Updated system prompt section \"model\""));
         assert!(update.contains("model-b"));
         assert!(requests[0]
@@ -4062,13 +4101,10 @@ mod tests {
         let requests = requests.lock().unwrap();
         let first = requests[0].0.as_deref().expect("first system prompt");
         let second = requests[1].0.as_deref().expect("second system prompt");
-        assert!(second.starts_with(first), "leading prompt was rewritten");
+        assert_eq!(second, first, "system prompt changed mid-session");
         assert!(first.contains("provider: openai"));
         assert!(!first.contains("provider: deepseek"));
-        let update = second
-            .split_once("[System prompt update]")
-            .map(|(_, update)| update)
-            .expect("system prompt update");
+        let update = prompt_update_text(&requests[1].1);
         assert!(update.contains("Updated system prompt section \"model\""));
         assert!(update.contains("provider: deepseek"));
     }
@@ -4106,11 +4142,8 @@ mod tests {
         let requests = requests.lock().unwrap();
         let first = requests[0].0.as_deref().expect("first system prompt");
         let second = requests[1].0.as_deref().expect("second system prompt");
-        assert!(second.starts_with(first), "leading prompt was rewritten");
-        let update = second
-            .split_once("[System prompt update]")
-            .map(|(_, update)| update)
-            .expect("system prompt update");
+        assert_eq!(second, first, "system prompt changed mid-session");
+        let update = prompt_update_text(&requests[1].1);
         assert!(update.contains("Updated system prompt section \"mode\""));
         assert!(update.contains("PLAN UPDATE"));
     }
@@ -4280,13 +4313,10 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         let first = recorded[0].0.as_deref().expect("first system prompt");
         let second = recorded[1].0.as_deref().expect("second system prompt");
-        assert!(second.starts_with(first), "leading prompt was rewritten");
+        assert_eq!(second, first, "system prompt changed mid-session");
         assert!(first.contains("root rules"));
         assert!(!first.contains("api rules"));
-        let update = second
-            .split_once("[System prompt update]")
-            .map(|(_, update)| update)
-            .expect("context update");
+        let update = prompt_update_text(&recorded[1].1);
         assert!(update.contains("Updated system prompt section \"project_context\""));
         assert!(update.contains("api rules"));
         let _ = std::fs::remove_dir_all(dir);
@@ -4335,12 +4365,9 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         let first = recorded[0].0.as_deref().expect("first system prompt");
         let second = recorded[1].0.as_deref().expect("second system prompt");
-        assert!(second.starts_with(first), "leading prompt was rewritten");
+        assert_eq!(second, first, "system prompt changed mid-session");
         assert!(first.contains("first rules"));
-        let update = second
-            .split_once("[System prompt update]")
-            .map(|(_, update)| update)
-            .expect("context update");
+        let update = prompt_update_text(&recorded[1].1);
         assert!(update.contains("Updated system prompt section \"project_context\""));
         assert!(update.contains("second rules"));
         assert!(!update.contains("first rules"));

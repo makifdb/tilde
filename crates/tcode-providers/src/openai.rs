@@ -248,10 +248,13 @@ fn parse_usage(value: &Value) -> Usage {
             .get("completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        // DeepSeek's native API reports top-level `prompt_cache_hit_tokens`
+        // alongside (or instead of) the OpenAI-style nested detail.
         cache_read: value
             .get("prompt_tokens_details")
             .and_then(|details| details.get("cached_tokens"))
             .and_then(Value::as_u64)
+            .or_else(|| value.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
             .unwrap_or(0),
         cache_write: 0,
         // OpenRouter reports the actual credit cost of this generation.
@@ -1478,6 +1481,30 @@ mod tests {
                 cost_usd: None,
             }
         );
+    }
+
+    #[test]
+    fn usage_maps_deepseek_native_cache_hit_tokens() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 8,
+            "prompt_cache_hit_tokens": 64,
+            "prompt_cache_miss_tokens": 36
+        }));
+        assert_eq!(usage.input, 100);
+        assert_eq!(usage.output, 8);
+        assert_eq!(usage.cache_read, 64);
+    }
+
+    #[test]
+    fn usage_prefers_nested_cached_tokens_when_both_are_present() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 8,
+            "prompt_tokens_details": { "cached_tokens": 50 },
+            "prompt_cache_hit_tokens": 64
+        }));
+        assert_eq!(usage.cache_read, 50);
     }
 
     #[test]

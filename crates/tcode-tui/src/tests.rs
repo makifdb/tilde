@@ -3118,6 +3118,30 @@ async fn background_result_session_message_renders_as_notice() {
 }
 
 #[tokio::test]
+async fn prompt_update_message_is_hidden_from_transcript() {
+    let app = auth_test_app(None);
+    let update = Message::synthetic_user(
+        MessageKind::PromptUpdate,
+        "[System prompt update]\nUpdated system prompt section \"model\"",
+    );
+    let messages = vec![Message::user("hello"), update];
+    let cells = history_cells_from_messages(&messages, &app.provider, &app.model);
+    assert!(cells_contain_text(&cells, "hello"));
+    assert!(
+        !cells_contain_text(&cells, "System prompt update"),
+        "prompt update must not render in the transcript"
+    );
+    assert_eq!(
+        cells
+            .iter()
+            .filter(|cell| matches!(cell, TranscriptCell::User { .. }))
+            .count(),
+        1,
+        "only the real user prompt should render"
+    );
+}
+
+#[tokio::test]
 async fn tasks_command_lists_steers_and_stops() {
     let mut app = auth_test_app(None);
     let (id, steering) = app.tasks.register(

@@ -33,7 +33,7 @@ use ratatui::{Frame, Terminal};
 use tcode_core::auth::{mask_key, AuthStoreMode, CredentialStore};
 use tcode_core::{
     ActionReviewer, AgentEvent, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Approver,
-    AttachmentBlock, CatalogOptions, CatalogSnapshot, Message, Modality, ProviderSlot,
+    AttachmentBlock, CatalogOptions, CatalogSnapshot, Message, MessageKind, Modality, ProviderSlot,
     ReviewVerdict, RiskLevel, Role, RuleEffect, RuleStore, RunEnd, StopReason, ToolCall,
     ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage, UserPrompt, AUTO_MODE_INSTRUCTION,
     HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID, INITIAL_HISTORY_MESSAGES,
@@ -3152,6 +3152,11 @@ fn history_cells_from_messages(
     for message in messages {
         match message.role {
             Role::User => {
+                // Prompt section updates are internal cache-preserving context,
+                // not user prompts; keep them out of the transcript.
+                if message.kind == Some(MessageKind::PromptUpdate) {
+                    continue;
+                }
                 let text = message.text();
                 let attachments: Vec<AttachmentBlock> = message.attachments().cloned().collect();
                 if text.starts_with("[background-task-result]") {
@@ -9161,24 +9166,19 @@ impl App {
             0.0
         };
         let snapshot = &self.catalog_snapshot;
-        let catalog_age =
-            tcode_core::catalog_age_label(snapshot.meta.fetched_at, tcode_core::now_secs());
+        let now = tcode_core::now_secs();
+        let catalog_age = tcode_core::catalog_age_label(snapshot.meta.fetched_at, now);
         let cost = usage
             .cost_usd
             .map(|cost| (cost, "provider-reported".to_string()))
             .or_else(|| {
                 self.catalog_model(&self.provider, &self.model)
                     .map(|model| {
-                        let pricing = model.off_peak;
-                        let cached = usage.cache_read.min(usage.input);
-                        let uncached = usage.input.saturating_sub(cached);
+                        let tier = tcode_core::pricing_tier(now);
                         (
-                            (uncached as f64 * pricing.input
-                                + cached as f64 * pricing.cached_input
-                                + usage.output as f64 * pricing.output)
-                                / 1_000_000.0,
+                            tcode_core::estimate_cost_at(&model, usage, now),
                             format!(
-                                "off-peak estimate · catalog {} · fetched {catalog_age}",
+                                "{tier} estimate · catalog {} · fetched {catalog_age}",
                                 snapshot.meta.source
                             ),
                         )
@@ -9341,12 +9341,15 @@ impl App {
         } else {
             "none yet".to_string()
         };
+        let now = tcode_core::now_secs();
+        let tier = tcode_core::pricing_tier(now);
         let rates = self
             .catalog_model(&self.provider, &self.model)
             .map(|model| {
+                let pricing = tcode_core::pricing_at(&model, now);
                 format!(
                     "cached ${:.4}/1M · uncached ${:.4}/1M input",
-                    model.off_peak.cached_input, model.off_peak.input
+                    pricing.cached_input, pricing.input
                 )
             })
             .unwrap_or_else(|| "unknown model".to_string());
@@ -9356,7 +9359,7 @@ impl App {
              cache read: {} / write: {} ({hit_rate:.0}% hit)\n\
              uncached input: {}\n\
              last turn: {last}\n\
-             rates (off-peak): {rates}\n\
+             rates ({tier}): {rates}\n\
              note: provider-managed prefix cache; counts come from provider usage",
             self.status_model_chip().trim(),
             tcode_core::token_label(usage.cache_read),
