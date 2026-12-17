@@ -415,15 +415,16 @@ checkpoints (Goal, Constraints & Preferences, Progress, Key Decisions, Critical
 Context, Next Steps) that preserve exact file paths and `path:line` references,
 working URLs, commands and results, decisions and open work; later compactions
 update the previous checkpoint instead of restarting it, and append cumulative
-`<read-files>` / `<modified-files>` lists. Old tool output is stubbed to a head
-plus a `blob://` handle before paying for a summary. When a session prompt
-prefix is already pinned, compaction replays that same system prompt, tool
-catalog and history prefix and appends the summary instruction, so the
-provider's prefix cache serves the discarded history at cached-input rates; if
-the model calls a tool, returns a truncated reply, or the full-history request
-fails, chunked transcript summarization is used instead. `/compact <focus>`
-summarizes with that focus, and `/context` reports the last compaction's token
-reduction.
+`<read-files>` / `<modified-files>` lists. When a session prompt prefix is
+already pinned, compaction replays that same system prompt, tool catalog and
+unpruned history prefix and appends the summary instruction, so the provider's
+prefix cache serves the discarded history at cached-input rates; if the model
+calls a tool, returns a truncated reply, or the full-history request fails,
+chunked transcript summarization is used instead. Old tool output is stubbed
+to a head plus a `blob://` handle only when no prefix can be replayed (fresh or
+resumed session, or nothing compactable), because mutating old messages would
+invalidate the cached prefix. `/compact <focus>` summarizes with that focus,
+and `/context` reports the last compaction's token reduction.
 The body of each model-visible tool result is bounded once by the approximate
 token budget `--tool-output-tokens` (default 12000; 4 bytes ≈ 1 token, minimum
 256) and a 2000-line backstop. Oversized output keeps its head and tail on line

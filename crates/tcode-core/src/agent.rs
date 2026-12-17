@@ -841,14 +841,23 @@ impl Agent {
             }
             self.refresh_project_context();
             if self.compaction_due() {
-                // Cheaper than a summary: drop old tool output first and only
-                // summarize when that did not bring the request under budget.
-                let pruned = self.prune_old_tool_results();
-                if (pruned == 0 || self.should_compact())
-                    && !self.compact("threshold", None, &cancel).await
-                {
-                    self.finish(RunEnd::Aborted);
-                    return Ok(RunEnd::Aborted);
+                // Replaying the pinned prefix lets provider caching price the
+                // summary against cached input; pruning old tool output first
+                // would mutate that prefix and destroy the cache hit. Prune
+                // only when no prefix can be replayed or nothing is compactable.
+                if self.prompt_baseline.is_some() && self.can_compact() {
+                    if !self.compact("threshold", None, &cancel).await {
+                        self.finish(RunEnd::Aborted);
+                        return Ok(RunEnd::Aborted);
+                    }
+                } else {
+                    let pruned = self.prune_old_tool_results();
+                    if (pruned == 0 || self.should_compact())
+                        && !self.compact("threshold", None, &cancel).await
+                    {
+                        self.finish(RunEnd::Aborted);
+                        return Ok(RunEnd::Aborted);
+                    }
                 }
             }
             self.inject_workspace_notices();
@@ -1438,9 +1447,10 @@ impl Agent {
     }
 
     /// Replaces large tool outputs outside the compaction tail with a short
-    /// stub. Returns the estimated tokens saved. This is the cheap path: it
-    /// often brings the request under the threshold without paying for a
-    /// summary. The tail that compaction would keep verbatim is never touched.
+    /// stub and removes old image attachments. Used when a provider prefix
+    /// cache cannot be replayed because mutating old messages invalidates it;
+    /// cached sessions compact first instead, keeping the prefix byte-stable.
+    /// Returns the estimated tokens saved.
     fn prune_old_tool_results(&mut self) -> usize {
         const KEEP_TURNS: usize = 4;
         const PRUNE_ABOVE_CHARS: usize = 2_000;
@@ -3981,6 +3991,94 @@ mod tests {
             Some(COMPACTION_SYSTEM_PROMPT)
         );
         assert!(agent.messages()[0].text().contains("recovered summary"));
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_reuses_the_prefix_before_pruning() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([
+                ScriptedReply::Text("done"),
+                ScriptedReply::Text("## Goal\ncached threshold summary"),
+                ScriptedReply::Text("finished"),
+            ])),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            provider,
+            AgentConfig {
+                keep_recent: 2,
+                keep_recent_tokens: 0,
+                ..Default::default()
+            },
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_messages(vec![
+            Message::user("old question"),
+            Message::assistant_blocks(
+                vec![ContentBlock::ToolCall(ToolCall {
+                    id: Arc::from("call_1"),
+                    name: Arc::from("read"),
+                    arguments: Arc::from(json!({"path": "src/lib.rs"}).to_string()),
+                })],
+                Usage::default(),
+                StopReason::Stop,
+            ),
+            Message::tool(ToolResult {
+                call_id: Arc::from("call_1"),
+                content: format!("big output {}", "x".repeat(4_000)),
+                is_error: false,
+                usage: None,
+                attachments: Vec::new(),
+            }),
+            Message::assistant("old answer", Usage::default(), StopReason::Stop),
+        ]);
+        agent
+            .run("first question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        agent.config.context_window_tokens = 10;
+        agent
+            .run("second question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "one normal turn, one compaction, one answer"
+        );
+        let before = &requests[0];
+        let compaction = &requests[1];
+        assert_eq!(compaction.system, before.system, "system prefix changed");
+        assert_eq!(compaction.tools, before.tools, "tool catalog changed");
+        let history_len = before.messages.len();
+        assert_eq!(compaction.messages.len(), history_len + 1);
+        assert_eq!(
+            serde_json::to_value(&compaction.messages[..history_len]).unwrap(),
+            serde_json::to_value(&before.messages).unwrap(),
+            "compaction must replay the unpruned history prefix"
+        );
+        let result = compaction.messages[2]
+            .tool_results()
+            .next()
+            .expect("tool result");
+        assert!(
+            !result.content.contains("tool output pruned"),
+            "pruning must not mutate the cached prefix before compaction"
+        );
+        assert!(result.content.contains("big output"));
+        assert!(agent.messages()[0]
+            .text()
+            .contains("cached threshold summary"));
     }
 
     #[test]
