@@ -220,8 +220,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// `$XDG_CONFIG_HOME/tcode`, or `~/.config/tcode`. Falls back to the legacy
-/// `t-agent` directory when only that one exists.
+/// `$XDG_CONFIG_HOME/tcode`, or `~/.config/tcode`.
 pub fn config_dir() -> Option<PathBuf> {
     let base =
         if let Some(base) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
@@ -232,25 +231,12 @@ pub fn config_dir() -> Option<PathBuf> {
                 .filter(|value| !value.is_empty())?;
             PathBuf::from(home).join(".config")
         };
-    let current = base.join("tcode");
-    let legacy = base.join("t-agent");
-    if !current.exists() && legacy.exists() {
-        Some(legacy)
-    } else {
-        Some(current)
-    }
+    Some(base.join("tcode"))
 }
 
-/// Project state directory: `<cwd>/.tcode`, falling back to the legacy
-/// `<cwd>/.t-agent` when only that one exists.
+/// Project state directory: `<cwd>/.tcode`.
 pub fn project_dir(cwd: &Path) -> PathBuf {
-    let current = cwd.join(".tcode");
-    let legacy = cwd.join(".t-agent");
-    if !current.exists() && legacy.exists() {
-        legacy
-    } else {
-        current
-    }
+    cwd.join(".tcode")
 }
 
 /// Path of the provider credential file.
@@ -1234,12 +1220,10 @@ mod tests {
     }
 
     #[test]
-    fn project_dir_falls_back_to_legacy_directory() {
+    fn project_dir_is_dot_tcode() {
         let cwd = temp_dir("project-dir");
         assert_eq!(project_dir(&cwd), cwd.join(".tcode"));
         std::fs::create_dir_all(cwd.join(".t-agent")).unwrap();
-        assert_eq!(project_dir(&cwd), cwd.join(".t-agent"));
-        std::fs::create_dir_all(cwd.join(".tcode")).unwrap();
         assert_eq!(project_dir(&cwd), cwd.join(".tcode"));
         let _ = std::fs::remove_dir_all(cwd);
     }

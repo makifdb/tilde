@@ -22,8 +22,6 @@ THINKING="\${TCODE_THINKING:-}"
 MODE="\${TCODE_MODE:-}"
 CONFIG_FILE="\${XDG_CONFIG_HOME:-\$HOME/.config}/tcode/config.toml"
 PROJECT_CONFIG="./.tcode/config.toml"
-LEGACY_CONFIG_FILE="\${XDG_CONFIG_HOME:-\$HOME/.config}/t-agent/config.toml"
-LEGACY_PROJECT_CONFIG="./.t-agent/config.toml"
 for arg in "\$@"; do
   case "\$arg" in
     --yes|--auto|--plan|--manual) MODE="" ;;
@@ -42,7 +40,7 @@ if [[ "\${TCODE_AUTO_REVIEW:-1}" == "0" ]]; then
   ARGS+=(--no-auto-review)
 fi
 if [[ -z "\$PROVIDER" ]]; then
-  if grep -Eq '^[[:space:]]*provider[[:space:]]*=' "\$CONFIG_FILE" "\$PROJECT_CONFIG" "\$LEGACY_CONFIG_FILE" "\$LEGACY_PROJECT_CONFIG" 2>/dev/null; then
+  if grep -Eq '^[[:space:]]*provider[[:space:]]*=' "\$CONFIG_FILE" "\$PROJECT_CONFIG" 2>/dev/null; then
     :
   else
     PROVIDER="deepseek"

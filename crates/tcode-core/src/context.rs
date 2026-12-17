@@ -64,16 +64,7 @@ impl ProjectContext {
 
     pub fn new(cwd: &Path, home: Option<PathBuf>, include_global: bool) -> Self {
         let global_base = if include_global {
-            home.as_ref().map(|home| {
-                let base = config_base(home);
-                let current = base.join("tcode");
-                let legacy = base.join("t-agent");
-                if !current.exists() && legacy.exists() {
-                    legacy
-                } else {
-                    current
-                }
-            })
+            home.as_ref().map(|home| config_base(home).join("tcode"))
         } else {
             None
         };

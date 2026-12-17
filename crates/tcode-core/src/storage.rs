@@ -8,8 +8,7 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Per-user data root for tcode state. Mirrors session resolution:
 /// `$XDG_DATA_HOME/tcode`, then `~/.local/share/tcode`, with
-/// `LOCALAPPDATA`/`USERPROFILE` for Windows; falls back to the temp dir and
-/// to the legacy `t-agent` directory when only that one exists.
+/// `LOCALAPPDATA`/`USERPROFILE` for Windows; falls back to the temp dir.
 pub fn data_root() -> PathBuf {
     let env_path = |name: &str| {
         std::env::var_os(name)
@@ -26,13 +25,7 @@ pub fn data_root() -> PathBuf {
     let Some(base) = base else {
         return std::env::temp_dir().join("tcode");
     };
-    let current = base.join("tcode");
-    let legacy = base.join("t-agent");
-    if !current.exists() && legacy.exists() {
-        legacy
-    } else {
-        current
-    }
+    base.join("tcode")
 }
 
 /// Ensures `path` exists as a directory only the current user can access (0700

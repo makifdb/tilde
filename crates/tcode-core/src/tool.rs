@@ -1205,8 +1205,6 @@ pub fn is_protected_path(path: &Path) -> bool {
         || normalized.starts_with(".github/workflows/")
         || normalized.contains("/.tcode/")
         || normalized.starts_with(".tcode/")
-        || normalized.contains("/.t-agent/")
-        || normalized.starts_with(".t-agent/")
 }
 
 /// Path fragments whose contents are credentials or secrets. Shell review and
@@ -1222,7 +1220,6 @@ pub const SENSITIVE_PATH_FRAGMENTS: &[&str] = &[
     "/.kube/config",
     "/.docker/config.json",
     "/.config/tcode",
-    "/.config/t-agent",
     "/.config/gh",
     "/.git-credentials",
     "/.cargo/credentials",

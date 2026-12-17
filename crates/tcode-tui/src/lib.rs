@@ -10543,7 +10543,6 @@ fn workspace_files() -> Vec<String> {
                     | "build"
                     | ".next"
                     | ".tcode"
-                    | ".t-agent"
             )
         })
         .build();

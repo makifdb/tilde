@@ -180,7 +180,7 @@ fn save_db(path: &Path, db: &TokenDb) -> Result<(), String> {
         #[cfg(unix)]
         if matches!(
             parent.file_name().and_then(|name| name.to_str()),
-            Some("tcode" | "t-agent")
+            Some("tcode")
         ) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));

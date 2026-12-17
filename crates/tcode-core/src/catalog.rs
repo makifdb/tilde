@@ -48,8 +48,7 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// `$XDG_CACHE_HOME/tcode/models.json` with a temp fallback. Reads the legacy
-/// `t-agent` cache when only that one exists.
+/// `$XDG_CACHE_HOME/tcode/models.json` with a temp fallback.
 pub fn default_catalog_cache_path() -> PathBuf {
     if let Some(path) = std::env::var_os(CATALOG_CACHE_ENV).filter(|value| !value.is_empty()) {
         return PathBuf::from(path);
@@ -65,13 +64,7 @@ pub fn default_catalog_cache_path() -> PathBuf {
         } else {
             return std::env::temp_dir().join("tcode-models.json");
         };
-    let current = base.join("tcode").join("models.json");
-    let legacy = base.join("t-agent").join("models.json");
-    if !current.exists() && legacy.exists() {
-        legacy
-    } else {
-        current
-    }
+    base.join("tcode").join("models.json")
 }
 
 pub fn default_override_paths(cwd: &Path) -> Vec<PathBuf> {

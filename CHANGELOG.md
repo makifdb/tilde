@@ -26,7 +26,7 @@ semantic versioning once releases begin.
 
 ### Changed
 
-- **Rename**: binary, crates, environment variables (`TCODE_*`), XDG config/data/cache/state paths and the project state directory (`.tcode/`) now consistently use the `tcode` name. Existing `t-agent` user config, credentials, prompts, rules, catalog cache, OAuth tokens, project directories and session directories/catalogs are still read when no `tcode` path exists.
+- **Rename**: binary, crates, environment variables (`TCODE_*`), XDG config/data/cache/state paths and the project state directory (`.tcode/`) now consistently use the `tcode` name; legacy `t-agent` paths are no longer read.
 - **Session recovery**: a torn, unterminated or non-UTF-8 session tail is saved to a `.jsonl.bak` backup and truncated at the last intact record instead of silently hiding later records; opening the session surfaces a recovery notice.
 - **Auto-mode fast path**: `sed`, `xargs`, git pager options (`-O`, `--open-files-in-pager`) and `cd` outside the workspace are no longer auto-approved; sensitive paths are matched after normalizing `.`/`..`, `~` and duplicate slashes, and legacy `cat ...` grants are not auto-allowed.
 - **Tool ordering**: consecutive parallel-safe tool calls in one assistant turn still run concurrently but no longer run ahead of earlier writes or exec calls.

@@ -225,7 +225,6 @@ pub fn sidecar_path(path: &Path) -> PathBuf {
 }
 
 const SESSION_CATALOG_FILE: &str = ".tcode-session-catalog";
-const LEGACY_SESSION_CATALOG_FILE: &str = ".t-agent-session-catalog";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CatalogRecord {
@@ -253,7 +252,6 @@ pub struct SessionCatalogEntry {
 /// simply produce an empty/partial map so callers can fall back to sidecars.
 pub fn read_session_catalog(dir: &Path) -> HashMap<String, SessionCatalogEntry> {
     let mut entries = HashMap::new();
-    read_catalog_file(&dir.join(LEGACY_SESSION_CATALOG_FILE), &mut entries);
     read_catalog_file(&dir.join(SESSION_CATALOG_FILE), &mut entries);
     entries
 }
@@ -667,16 +665,13 @@ fn session_storage_bytes(path: &Path) -> u64 {
 }
 
 fn prune_empty_bucket(bucket: &Path) -> std::io::Result<bool> {
-    let catalogs = [
-        bucket.join(SESSION_CATALOG_FILE),
-        bucket.join(LEGACY_SESSION_CATALOG_FILE),
-    ];
+    let catalog = bucket.join(SESSION_CATALOG_FILE);
     let mut leftover = 0usize;
     for entry in std::fs::read_dir(bucket)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == SESSION_CATALOG_FILE || name == LEGACY_SESSION_CATALOG_FILE {
+        if name == SESSION_CATALOG_FILE {
             continue;
         }
         leftover += 1;
@@ -684,10 +679,8 @@ fn prune_empty_bucket(bucket: &Path) -> std::io::Result<bool> {
     if leftover > 0 {
         return Ok(false);
     }
-    for catalog in catalogs {
-        if catalog.exists() {
-            std::fs::remove_file(catalog)?;
-        }
+    if catalog.exists() {
+        std::fs::remove_file(catalog)?;
     }
     std::fs::remove_dir(bucket)?;
     Ok(true)
@@ -2362,13 +2355,7 @@ fn sessions_root_from(
         return Some(dir);
     }
     let base = data_home.or_else(|| home.map(|home| home.join(".local").join("share")))?;
-    let current = base.join("tcode").join("sessions");
-    let legacy = base.join("t-agent").join("sessions");
-    if !current.exists() && legacy.exists() {
-        Some(legacy)
-    } else {
-        Some(current)
-    }
+    Some(base.join("tcode").join("sessions"))
 }
 
 /// The project bucket for `cwd`: `<slug>-<8 hex of canonical cwd>`.
@@ -3366,29 +3353,6 @@ mod tests {
             Some(PathBuf::from("/home/.local/share/tcode/sessions"))
         );
         assert_eq!(sessions_root_from(None, None, None), None);
-    }
-
-    #[test]
-    fn sessions_root_falls_back_to_legacy_directory() {
-        let base = std::env::temp_dir().join(format!(
-            "tcode-sessions-root-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(base.join("t-agent").join("sessions")).unwrap();
-        assert_eq!(
-            sessions_root_from(None, Some(base.clone()), None),
-            Some(base.join("t-agent").join("sessions"))
-        );
-        std::fs::create_dir_all(base.join("tcode").join("sessions")).unwrap();
-        assert_eq!(
-            sessions_root_from(None, Some(base.clone()), None),
-            Some(base.join("tcode").join("sessions"))
-        );
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
