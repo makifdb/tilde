@@ -1099,19 +1099,41 @@ impl ApprovalMode {
 }
 
 #[derive(Debug, Clone)]
-pub struct ModeState(Arc<AtomicU8>);
+pub struct ModeState {
+    code: Arc<AtomicU8>,
+    changed: Arc<tokio::sync::Notify>,
+}
 
 impl ModeState {
     pub fn new(mode: ApprovalMode) -> Self {
-        Self(Arc::new(AtomicU8::new(mode.code())))
+        Self {
+            code: Arc::new(AtomicU8::new(mode.code())),
+            changed: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     pub fn get(&self) -> ApprovalMode {
-        ApprovalMode::from_code(self.0.load(Ordering::Relaxed))
+        ApprovalMode::from_code(self.code.load(Ordering::Acquire))
     }
 
     pub fn set(&self, mode: ApprovalMode) {
-        self.0.store(mode.code(), Ordering::Relaxed);
+        let previous = ApprovalMode::from_code(self.code.swap(mode.code(), Ordering::AcqRel));
+        if previous != mode {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Resolves once the mode differs from `previous`.
+    async fn wait_change(&self, previous: ApprovalMode) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.get() != previous {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -1248,16 +1270,28 @@ impl TuiApprover {
         &self,
         request: ApprovalRequest,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> ApprovalOutcome {
+        mode: ApprovalMode,
+    ) -> ApprovalStep {
+        if self.mode.get() != mode {
+            return ApprovalStep::ModeChanged;
+        }
         let Some(decision) = self.send_prompt(request) else {
-            return ApprovalOutcome::deny("approval channel closed");
+            return ApprovalStep::Decided(ApprovalOutcome::deny("approval channel closed"));
         };
+        let mode_change = self.mode.wait_change(mode);
+        tokio::pin!(mode_change);
         tokio::select! {
-            _ = cancel.cancelled() => ApprovalOutcome::deny("approval cancelled"),
-            decision = decision => match decision {
-                Ok(ApprovalDecision::Allow) => ApprovalOutcome::allow(),
-                Ok(ApprovalDecision::Deny) | Err(_) => ApprovalOutcome::deny("denied by user"),
-            },
+            _ = cancel.cancelled() => ApprovalStep::Decided(ApprovalOutcome::deny("approval cancelled")),
+            _ = &mut mode_change => ApprovalStep::ModeChanged,
+            decision = decision => {
+                if self.mode.get() != mode {
+                    return ApprovalStep::ModeChanged;
+                }
+                ApprovalStep::Decided(match decision {
+                    Ok(ApprovalDecision::Allow) => ApprovalOutcome::allow(),
+                    Ok(ApprovalDecision::Deny) | Err(_) => ApprovalOutcome::deny("denied by user"),
+                })
+            }
         }
     }
 
@@ -1291,30 +1325,125 @@ impl TuiApprover {
         &self,
         request: ApprovalRequest,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> ApprovalOutcome {
+        mode: ApprovalMode,
+    ) -> ApprovalStep {
         let Some(reviewer) = &self.reviewer else {
-            return ApprovalOutcome::deny(
+            return ApprovalStep::Decided(ApprovalOutcome::deny(
                 "auto mode reviewer unavailable; action not auto-approved",
-            );
+            ));
         };
         if request.context.is_none() {
-            return ApprovalOutcome::deny("auto mode reviewer context unavailable");
+            return ApprovalStep::Decided(ApprovalOutcome::deny(
+                "auto mode reviewer context unavailable",
+            ));
         }
+        let mode_change = self.mode.wait_change(mode);
+        tokio::pin!(mode_change);
         let outcome = tokio::select! {
-            _ = cancel.cancelled() => return ApprovalOutcome::deny("approval cancelled"),
+            _ = cancel.cancelled() => {
+                return ApprovalStep::Decided(ApprovalOutcome::deny("approval cancelled"))
+            }
+            _ = &mut mode_change => return ApprovalStep::ModeChanged,
             outcome = reviewer.review(&request, cancel.clone()) => outcome,
         };
         match outcome.verdict {
-            ReviewVerdict::Allow | ReviewVerdict::Deny => self.review_outcome(&request, outcome),
+            ReviewVerdict::Allow | ReviewVerdict::Deny => {
+                ApprovalStep::Decided(self.review_outcome(&request, outcome))
+            }
             ReviewVerdict::Ask => {
                 // Claude Code falls back to manual approval when its classifier
                 // cannot evaluate an action; here the user answers the prompt.
-                let mut result = self.prompt(request, cancel).await;
-                result.usage = outcome.usage;
-                result
+                match self.prompt(request, cancel, mode).await {
+                    ApprovalStep::Decided(mut result) => {
+                        result.usage = outcome.usage;
+                        ApprovalStep::Decided(result)
+                    }
+                    ApprovalStep::ModeChanged => ApprovalStep::ModeChanged,
+                }
             }
         }
     }
+
+    async fn decide(
+        &self,
+        request: ApprovalRequest,
+        cancel: tokio_util::sync::CancellationToken,
+        mode: ApprovalMode,
+    ) -> ApprovalStep {
+        let effect = self.rules.evaluate(&request);
+        if effect == Some(RuleEffect::Deny) {
+            return ApprovalStep::Decided(ApprovalOutcome::deny("denied by approval rule"));
+        }
+        if mode == ApprovalMode::Plan && request.tool == "plan" {
+            return ApprovalStep::Decided(ApprovalOutcome::allow());
+        }
+        if mode == ApprovalMode::Plan && request.tier != ToolTier::Read {
+            return ApprovalStep::Decided(ApprovalOutcome::deny(
+                "approval mode denies writes and exec",
+            ));
+        }
+        if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
+            let mut request = request;
+            request.summary = format!("{} · restricted folder: {folder}", request.summary);
+            return self.prompt(request, cancel, mode).await;
+        }
+        if mode == ApprovalMode::Yolo {
+            return ApprovalStep::Decided(ApprovalOutcome::allow());
+        }
+        if effect == Some(RuleEffect::Ask) {
+            return self.prompt(request, cancel, mode).await;
+        }
+        let allow_by_rule = effect == Some(RuleEffect::Allow);
+        if request.tier == ToolTier::Read {
+            return ApprovalStep::Decided(ApprovalOutcome::allow());
+        }
+        if request.protected {
+            // Claude Code routes protected-path writes to the auto-mode
+            // classifier instead of prompting, and allow rules do not
+            // pre-approve them.
+            return match mode {
+                ApprovalMode::Auto => self.review_action(request, cancel, mode).await,
+                ApprovalMode::Plan => ApprovalStep::Decided(ApprovalOutcome::deny(
+                    "approval mode denies writes and exec",
+                )),
+                ApprovalMode::Manual => self.prompt(request, cancel, mode).await,
+                ApprovalMode::Yolo => ApprovalStep::Decided(ApprovalOutcome::allow()),
+            };
+        }
+        if allow_by_rule {
+            return ApprovalStep::Decided(ApprovalOutcome::allow());
+        }
+        if let Some(key) = grantable_key(&request) {
+            if self.grants.allows(&key) {
+                return ApprovalStep::Decided(ApprovalOutcome::allow());
+            }
+        }
+        match mode {
+            ApprovalMode::Plan => ApprovalStep::Decided(ApprovalOutcome::deny(
+                "approval mode denies writes and exec",
+            )),
+            ApprovalMode::Auto => match request.tier {
+                ToolTier::Read | ToolTier::Write => ApprovalStep::Decided(ApprovalOutcome::allow()),
+                ToolTier::Exec => {
+                    if let Some(command) = request_command(&request) {
+                        if auto_exec_allowed_in(command, Some(&self.cwd)) {
+                            return ApprovalStep::Decided(ApprovalOutcome::allow());
+                        }
+                    }
+                    // Auto mode never shows a permission card: the reviewer
+                    // allows, or denies and the model continues.
+                    self.review_action(request, cancel, mode).await
+                }
+            },
+            ApprovalMode::Manual => self.prompt(request, cancel, mode).await,
+            ApprovalMode::Yolo => ApprovalStep::Decided(ApprovalOutcome::allow()),
+        }
+    }
+}
+
+enum ApprovalStep {
+    Decided(ApprovalOutcome),
+    ModeChanged,
 }
 
 #[async_trait]
@@ -1324,69 +1453,12 @@ impl Approver for TuiApprover {
         request: ApprovalRequest,
         cancel: tokio_util::sync::CancellationToken,
     ) -> ApprovalOutcome {
-        let effect = self.rules.evaluate(&request);
-        if effect == Some(RuleEffect::Deny) {
-            return ApprovalOutcome::deny("denied by approval rule");
-        }
-        let mode = self.mode.get();
-        if mode == ApprovalMode::Plan && request.tool == "plan" {
-            return ApprovalOutcome::allow();
-        }
-        if mode == ApprovalMode::Plan && request.tier != ToolTier::Read {
-            return ApprovalOutcome::deny("approval mode denies writes and exec");
-        }
-        if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
-            let mut request = request;
-            request.summary = format!("{} · restricted folder: {folder}", request.summary);
-            return self.prompt(request, cancel).await;
-        }
-        if mode == ApprovalMode::Yolo {
-            return ApprovalOutcome::allow();
-        }
-        if effect == Some(RuleEffect::Ask) {
-            return self.prompt(request, cancel).await;
-        }
-        let allow_by_rule = effect == Some(RuleEffect::Allow);
-        if request.tier == ToolTier::Read {
-            return ApprovalOutcome::allow();
-        }
-        if request.protected {
-            // Claude Code routes protected-path writes to the auto-mode
-            // classifier instead of prompting, and allow rules do not
-            // pre-approve them.
-            return match mode {
-                ApprovalMode::Auto => self.review_action(request, cancel).await,
-                ApprovalMode::Plan => ApprovalOutcome::deny("approval mode denies writes and exec"),
-                ApprovalMode::Manual => self.prompt(request, cancel).await,
-                ApprovalMode::Yolo => ApprovalOutcome::allow(),
-            };
-        }
-        if allow_by_rule {
-            return ApprovalOutcome::allow();
-        }
-        if let Some(key) = grantable_key(&request) {
-            if self.grants.allows(&key) {
-                return ApprovalOutcome::allow();
+        loop {
+            let mode = self.mode.get();
+            match self.decide(request.clone(), cancel.clone(), mode).await {
+                ApprovalStep::Decided(outcome) => return outcome,
+                ApprovalStep::ModeChanged => continue,
             }
-        }
-        match mode {
-            ApprovalMode::Plan => ApprovalOutcome::deny("approval mode denies writes and exec"),
-            ApprovalMode::Auto => match request.tier {
-                ToolTier::Read => ApprovalOutcome::allow(),
-                ToolTier::Write => ApprovalOutcome::allow(),
-                ToolTier::Exec => {
-                    if let Some(command) = request_command(&request) {
-                        if auto_exec_allowed_in(command, Some(&self.cwd)) {
-                            return ApprovalOutcome::allow();
-                        }
-                    }
-                    // Auto mode never shows a permission card: the reviewer
-                    // allows, or denies and the model continues.
-                    self.review_action(request, cancel).await
-                }
-            },
-            ApprovalMode::Manual => self.prompt(request, cancel).await,
-            ApprovalMode::Yolo => ApprovalOutcome::allow(),
         }
     }
 
@@ -5712,9 +5784,34 @@ impl App {
             self.previous_mode = Some(current);
         }
         self.mode_state.set(mode);
+        if mode != current {
+            self.revoke_approvals();
+        }
         self.mode = mode.label().to_string();
         self.dirty = true;
         self.persist_mode();
+    }
+
+    fn cycle_mode(&mut self) {
+        if !self.mode_editable {
+            return;
+        }
+        let next = self.mode_state.get().next();
+        self.set_mode(next);
+        self.show_toast(format!("mode: {}", next.label()));
+    }
+
+    /// Drops pending cards so the approver re-evaluates them under the new
+    /// mode instead of waiting on a stale manual decision.
+    fn revoke_approvals(&mut self) {
+        if self.pending_approvals.is_empty() {
+            return;
+        }
+        self.pending_approvals.clear();
+        if self.state == "approval" {
+            self.state = if self.active { "running" } else { "ready" };
+        }
+        self.dirty = true;
     }
 
     fn select_palette(&mut self) {
@@ -8288,12 +8385,7 @@ impl App {
             GlobalAction::SteerSubmit => self.submit_steer(),
             GlobalAction::CycleVariant => self.cycle_variant(),
             GlobalAction::ToggleThinking => self.toggle_reasoning_visibility(),
-            GlobalAction::CycleMode => {
-                if self.mode_editable && !self.active {
-                    let next = self.mode_state.get().next();
-                    self.set_mode(next);
-                }
-            }
+            GlobalAction::CycleMode => self.cycle_mode(),
             GlobalAction::ToggleTasks => {
                 if self.tasks_modal.is_some() {
                     self.tasks_modal = None;
@@ -8465,11 +8557,7 @@ impl App {
             return;
         }
         if text == "/mode" {
-            if self.active {
-                self.push_local("abort the active run first (Esc)");
-            } else {
-                self.open_mode_palette();
-            }
+            self.open_mode_palette();
             return;
         }
         if text == "/keys" {
@@ -9791,6 +9879,10 @@ impl App {
         if !self.pending_approvals.is_empty() {
             if let Event::Key(key) = &event {
                 if key.kind == KeyEventKind::Press {
+                    if matches!(map_global_action(key), Some(GlobalAction::CycleMode)) {
+                        self.cycle_mode();
+                        return;
+                    }
                     let control = key.modifiers.contains(KeyModifiers::CONTROL);
                     if control && key.code == KeyCode::Char('c') {
                         self.resolve_approval(ApprovalDecision::Deny);

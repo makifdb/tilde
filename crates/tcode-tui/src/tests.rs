@@ -4086,6 +4086,63 @@ async fn mode_palette_includes_yolo_and_selects_it() {
 }
 
 #[tokio::test]
+async fn mode_cycle_and_palette_work_while_run_is_active() {
+    let mut app = auth_test_app(None);
+    app.mode_editable = true;
+    app.active = true;
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.mode_state.get(), ApprovalMode::Auto);
+    assert_eq!(app.mode, "auto");
+
+    app.run_command("/mode");
+    assert_eq!(
+        app.palette.as_ref().map(|palette| palette.kind),
+        Some(PaletteKind::Modes)
+    );
+}
+
+#[tokio::test]
+async fn mode_switch_re_evaluates_pending_approval_prompt() {
+    let mode = ModeState::new(ApprovalMode::Manual);
+    let (approver, mut rx) = approval_channel(mode.clone(), SessionGrants::default());
+    let task = tokio::spawn(async move {
+        approver
+            .approve(request(ToolTier::Write), CancellationToken::new())
+            .await
+    });
+    let _prompt = rx.recv().await.expect("approval prompt");
+    mode.set(ApprovalMode::Auto);
+    let decision = task.await.unwrap();
+    assert_eq!(decision.decision, ApprovalDecision::Allow);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn mode_cycle_while_approval_pending_revokes_the_card() {
+    let mut app = auth_test_app(None);
+    app.mode_editable = true;
+    app.active = true;
+    let (reply, decision) = oneshot::channel();
+    app.on_approval(ApprovalPrompt {
+        request: request(ToolTier::Write),
+        reply,
+        source: None,
+    });
+    assert_eq!(app.state, "approval");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.mode_state.get(), ApprovalMode::Auto);
+    assert!(app.pending_approvals.is_empty());
+    assert_eq!(app.state, "running");
+    assert!(decision.await.is_err());
+}
+
+#[tokio::test]
 async fn yolo_mode_bypasses_prompts_but_honors_deny_rules() {
     let rules = RuleStore::default();
     rules.add_user(RuleEffect::Deny, "Bash(rm -rf /*)").unwrap();
