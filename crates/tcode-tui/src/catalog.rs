@@ -1,0 +1,339 @@
+//! Model catalog state for the TUI: refresh requests and outcomes, the
+//! snapshot the pickers render from, and the `/models` picker item builders.
+
+use super::*;
+use tcode_providers::catalog::{refresh_catalog, CatalogRefreshOutcome, CatalogRefreshReport};
+
+/// Why a catalog refresh was started; decides whether its success line is
+/// worth a transcript notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogRefreshReason {
+    /// The catalog is missing or stale at launch.
+    Startup,
+    /// The user ran `/models refresh`.
+    Command,
+    /// A provider key was just saved and its catalog is now reachable.
+    AuthSaved,
+}
+
+impl CatalogRefreshReason {
+    /// Only refreshes the user asked for report their success line; failures
+    /// and warnings surface regardless.
+    fn announce(self) -> bool {
+        !matches!(self, Self::Startup)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CatalogOutcome {
+    Refreshed {
+        report: CatalogRefreshReport,
+        reason: CatalogRefreshReason,
+    },
+}
+
+pub(crate) fn catalog_refresh_needed(options: &CatalogOptions, snapshot: &CatalogSnapshot) -> bool {
+    if options.offline {
+        return false;
+    }
+    let missing_openrouter = options.openrouter_base_url.is_some()
+        && !snapshot
+            .models
+            .iter()
+            .any(|model| model.provider == "openrouter");
+    snapshot.meta.stale || missing_openrouter
+}
+
+pub(crate) fn spawn_catalog_refresh(
+    options: CatalogOptions,
+    tx: mpsc::UnboundedSender<CatalogOutcome>,
+    reason: CatalogRefreshReason,
+) {
+    tokio::spawn(async move {
+        let report = refresh_catalog(&options).await;
+        let _ = tx.send(CatalogOutcome::Refreshed { report, reason });
+    });
+}
+
+pub(crate) fn provider_label(provider: &str) -> String {
+    auth_spec(provider)
+        .map(|spec| spec.display_name.to_string())
+        .unwrap_or_else(|| provider.to_string())
+}
+
+pub(crate) fn catalog_subtitle(snapshot: &CatalogSnapshot) -> String {
+    let age = tcode_core::catalog_age_label(snapshot.meta.fetched_at, tcode_core::now_secs());
+    let mut subtitle = format!("catalog {} · fetched {age}", snapshot.meta.source);
+    if snapshot.meta.offline {
+        subtitle.push_str(" · offline");
+    }
+    if snapshot.meta.stale {
+        subtitle.push_str(" · stale");
+    }
+    subtitle
+}
+
+pub(crate) fn model_scope_items(
+    models: &[tcode_core::ModelInfo],
+    current_provider: &str,
+    authenticated: &BTreeMap<String, bool>,
+) -> (Vec<PaletteItem>, usize) {
+    let current_catalog = tcode_core::catalog_provider(current_provider);
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for model in models {
+        *counts.entry(model.provider.as_str()).or_default() += 1;
+    }
+    let is_authenticated = |provider: &str| authenticated.get(provider).copied().unwrap_or(false);
+    let auth_total: usize = counts
+        .iter()
+        .filter(|(provider, _)| is_authenticated(provider))
+        .map(|(_, count)| *count)
+        .sum();
+    let auth_provider_count = counts
+        .keys()
+        .filter(|provider| is_authenticated(provider))
+        .count();
+    let mut items = Vec::with_capacity(counts.len() + 3);
+    items.push(PaletteItem {
+        label: "  All models".to_string(),
+        detail: format!(
+            "{auth_total} model{} · {auth_provider_count} provider{}",
+            if auth_total == 1 { "" } else { "s" },
+            if auth_provider_count == 1 { "" } else { "s" }
+        ),
+        value: String::new(),
+        header: false,
+    });
+    let mut authenticated_rows = Vec::new();
+    let mut missing_rows = Vec::new();
+    for (provider, count) in counts {
+        let is_current = provider == current_catalog;
+        let is_authed = is_authenticated(provider);
+        let display = provider_label(provider);
+        let models_label = format!("{count} model{}", if count == 1 { "" } else { "s" });
+        let mut detail = if display == provider {
+            models_label
+        } else {
+            format!("{provider} · {models_label}")
+        };
+        if is_current {
+            detail.push_str(" · current");
+        }
+        if !is_authed {
+            detail.push_str(" · Enter to connect");
+        }
+        let item = PaletteItem {
+            label: format!("{}{}", if is_authed { "● " } else { "○ " }, display),
+            detail,
+            value: provider.to_string(),
+            header: false,
+        };
+        if is_authed {
+            authenticated_rows.push(item);
+        } else {
+            missing_rows.push(item);
+        }
+    }
+    if !authenticated_rows.is_empty() {
+        items.push(PaletteItem::header("Authenticated"));
+        items.extend(authenticated_rows);
+    }
+    if !missing_rows.is_empty() {
+        items.push(PaletteItem::header("Not configured"));
+        items.extend(missing_rows);
+    }
+    (items, 0)
+}
+
+pub(crate) fn model_list_items<'a>(
+    models: impl IntoIterator<Item = &'a tcode_core::ModelInfo>,
+    show_provider: bool,
+    current_provider: &str,
+    current_model: &str,
+) -> (Vec<PaletteItem>, usize) {
+    let current_catalog = tcode_core::catalog_provider(current_provider);
+    let models = models.into_iter();
+    let mut items = Vec::with_capacity(models.size_hint().0);
+    let mut selected = 0;
+    for (index, model) in models.enumerate() {
+        let is_current = model.provider == current_catalog && model.id == current_model;
+        if is_current {
+            selected = index;
+        }
+        let mut detail = format!(
+            "{} · {} ctx · off-peak {}",
+            model.name,
+            model.context_label(),
+            model.off_peak_label()
+        );
+        if let Some(status) = model.status.as_deref() {
+            detail.push_str(&format!(" · {status}"));
+        }
+        if !model.updated.is_empty() {
+            detail.push_str(&format!(" · {}", model.updated));
+        }
+        let label = if show_provider {
+            format!(
+                "{}{}/{}",
+                if is_current { "● " } else { "  " },
+                model.provider,
+                model.id
+            )
+        } else {
+            format!("{}{}", if is_current { "● " } else { "  " }, model.id)
+        };
+        items.push(PaletteItem {
+            label,
+            detail,
+            value: model_choice_value(&model.provider, &model.id),
+            header: false,
+        });
+    }
+    (items, selected)
+}
+
+impl App {
+    pub(crate) fn open_model_palette(&mut self, preferred: Option<&str>) {
+        let snapshot = self.catalog_snapshot.clone();
+        if snapshot.models.is_empty() {
+            let message = match tcode_core::catalog_hint(&self.provider) {
+                Some(hint) => format!("no model catalog available: {hint}"),
+                None => "no model catalog available".to_string(),
+            };
+            self.push_local(&message);
+            return;
+        }
+        let authenticated = self.provider_auth_map();
+        let (items, default_selected) =
+            model_scope_items(&snapshot.models, &self.provider, &authenticated);
+        let selected = preferred
+            .and_then(|provider| {
+                items
+                    .iter()
+                    .position(|item| !item.value.is_empty() && item.value == provider)
+            })
+            .unwrap_or(default_selected);
+        let mut palette = Palette::new(PaletteKind::ModelScopes, "Models", items, selected)
+            .with_subtitle(catalog_subtitle(&snapshot));
+        palette.model_auth = authenticated;
+        self.palette = Some(palette);
+        self.clear_input();
+        self.dirty = true;
+    }
+
+    pub(crate) fn open_model_list(&mut self, provider: Option<&str>) {
+        self.model_scope_provider = provider.map(str::to_string);
+        let authenticated = self.provider_auth_map();
+        let snapshot = self.catalog_snapshot.clone();
+        let models: Vec<&tcode_core::ModelInfo> = match provider {
+            Some(provider) => snapshot
+                .models
+                .iter()
+                .filter(|model| model.provider == provider)
+                .collect(),
+            None => snapshot
+                .models
+                .iter()
+                .filter(|model| authenticated.get(&model.provider).copied().unwrap_or(false))
+                .collect(),
+        };
+        if models.is_empty() {
+            let message = match provider {
+                Some(provider) => format!("no models in the catalog for provider {provider}"),
+                None => {
+                    "no models from authenticated providers: run /auth to connect one".to_string()
+                }
+            };
+            self.push_local(&message);
+            return;
+        }
+        let show_provider = provider.is_none();
+        let (items, selected) = model_list_items(
+            models.iter().copied(),
+            show_provider,
+            &self.provider,
+            &self.model,
+        );
+        let subtitle = match provider {
+            Some(provider) => format!(
+                "{} · {}",
+                provider_label(provider),
+                catalog_subtitle(&self.catalog_snapshot)
+            ),
+            None => format!("All models · {}", catalog_subtitle(&self.catalog_snapshot)),
+        };
+        self.palette = Some(
+            Palette::new(PaletteKind::Models, "Models", items, selected).with_subtitle(subtitle),
+        );
+        self.dirty = true;
+    }
+
+    pub(crate) fn take_catalog_refresh_request(&mut self) -> Option<CatalogRefreshReason> {
+        self.catalog_refresh_request.take()
+    }
+
+    pub(crate) fn on_catalog_outcome(&mut self, outcome: CatalogOutcome) {
+        let CatalogOutcome::Refreshed { report, reason } = outcome;
+        self.catalog_snapshot = std::sync::Arc::new(report.snapshot.clone());
+        let snapshot = &report.snapshot;
+        let age = tcode_core::catalog_age_label(snapshot.meta.fetched_at, tcode_core::now_secs());
+        let mut text = match report.outcome {
+            CatalogRefreshOutcome::Updated => format!(
+                "model catalog refreshed: {} model(s) from {} (fetched {age})",
+                snapshot.models.len(),
+                snapshot.meta.source
+            ),
+            CatalogRefreshOutcome::Unchanged => format!(
+                "model catalog up to date ({} model(s), fetched {age})",
+                snapshot.models.len()
+            ),
+            CatalogRefreshOutcome::Failed => format!(
+                "model catalog refresh failed; using {} ({} model(s))",
+                snapshot.meta.source,
+                snapshot.models.len()
+            ),
+        };
+        for error in &report.errors {
+            text.push_str(&format!("\nwarning: {error}"));
+        }
+        // A successful automatic refresh stays out of the transcript: there is
+        // nothing to act on and the line lands on an otherwise empty screen.
+        // Failures and warnings always surface.
+        if reason.announce() || !report.errors.is_empty() {
+            self.push_notice(&text);
+            self.dirty = true;
+        }
+        // A failed refresh proves nothing about what the catalog still holds.
+        if report.outcome != CatalogRefreshOutcome::Failed && report.errors.is_empty() {
+            if let Some(notice) = self.missing_catalog_model_notice(snapshot) {
+                self.apply_variant(None);
+                self.push_notice(&notice);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Catalog metadata from the TUI snapshot rather than the process-wide one.
+    pub(crate) fn catalog_model(&self, provider: &str, id: &str) -> Option<tcode_core::ModelInfo> {
+        match tcode_core::lookup_model_in(&self.catalog_snapshot, provider, id) {
+            tcode_core::ModelLookup::Found(model) => Some(*model),
+            tcode_core::ModelLookup::Missing | tcode_core::ModelLookup::UnknownProvider => None,
+        }
+    }
+
+    /// Models that vanish from a refreshed catalog would otherwise surface only
+    /// as a provider error on the next turn. Providers the catalog does not
+    /// cover (mock, custom) get no opinion.
+    pub(crate) fn missing_catalog_model_notice(
+        &self,
+        snapshot: &tcode_core::CatalogSnapshot,
+    ) -> Option<String> {
+        match tcode_core::lookup_model_in(snapshot, &self.provider, &self.model) {
+            tcode_core::ModelLookup::Missing => Some(format!(
+                "model {} is no longer in the model catalog; pick another with /models",
+                self.model
+            )),
+            tcode_core::ModelLookup::Found(_) | tcode_core::ModelLookup::UnknownProvider => None,
+        }
+    }
+}

@@ -1,0 +1,59 @@
+{
+  "phase": "Phase 1q (16-task cross-language eval suite)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12273728,
+    "release_size_bytes": 9980960,
+    "note": "unchanged from Phase 1p; eval tasks/fixtures only"
+  },
+  "task_eval": {
+    "tasks": [
+      "fix-add",
+      "fix-multiply",
+      "fix-import",
+      "fix-json",
+      "fix-shell",
+      "fix-python",
+      "fix-js",
+      "fix-make",
+      "fix-toml",
+      "add-test",
+      "rename-symbol",
+      "update-version",
+      "multi-file",
+      "find-port",
+      "find-todo",
+      "write-greeting"
+    ],
+    "deterministic": {
+      "passed": 16,
+      "failed": 0,
+      "skipped": 0
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "passed": 16,
+      "failed": 0,
+      "skipped": 0,
+      "wall_seconds": 73.71
+    }
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "69 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "eval_smoke": "10/10 passed",
+    "eval_tasks_deterministic": "16/16 passed",
+    "eval_tasks_deepseek": "16/16 passed"
+  },
+  "next": [
+    "grow task eval to 30-50 tasks",
+    "OpenAI provider smoke",
+    "default-off hybrid retrieval"
+  ]
+}

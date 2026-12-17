@@ -1,0 +1,71 @@
+{
+  "phase": "Phase 1e (session fork, 1M-token RSS, eval smoke)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 7152512,
+      "version_ms": {
+        "runs": 10,
+        "median": 3.00,
+        "p95": 3.22
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 2.67,
+        "p95": 2.91
+      },
+      "print_max_rss_bytes": 3604480,
+      "tui_idle_rss_kib": 3952,
+      "tui_after_prompt_rss_kib": 4384,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 27.54
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 17.36
+      }
+    },
+    "release-size": {
+      "binary_bytes": 4910608
+    }
+  },
+  "one_million_token_session": {
+    "synthetic_messages": 1000,
+    "chars": 4000000,
+    "estimated_tokens": 1000000,
+    "max_rss_bytes": 8437760,
+    "target_bytes": 125829120,
+    "pass": true,
+    "note": "mock provider, no compaction (context-window 2M); measures session load + request clone, not a real model context"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "57 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "pty_smoke_tmux": "pass",
+    "pty_approval_smoke_tmux": "pass",
+    "pty_guard_smoke_tmux": "pass",
+    "pty_diff_smoke_tmux": "pass",
+    "eval_smoke": "8/8 passed",
+    "session_fork_resume": "pass"
+  },
+  "implemented": [
+    "Session::fork copies a message prefix into a new session",
+    "CLI --fork FILE --at INDEX --session TARGET",
+    "default timestamped fork path when --session is omitted",
+    "synthetic 1M-token session benchmark",
+    "deterministic eval smoke harness"
+  ],
+  "not_measured": [
+    "real provider network latency",
+    "full task-success eval (SWE-bench/Terminal-Bench)",
+    "entry-ID parent tree (fork is message-index based)",
+    "blob GC/retention"
+  ]
+}

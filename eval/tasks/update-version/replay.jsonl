@@ -1,0 +1,12 @@
+{"ToolCallDelta":{"index":0,"id":"call_read_cargo","name":"read","arguments":"{\"path\":\"Cargo.toml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit_cargo","name":"edit","arguments":"{\"path\":\"Cargo.toml\",\"edits\":[{\"oldText\":\"version = \\\"0.1.0\\\"\",\"newText\":\"version = \\\"0.2.0\\\"\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_read_lib","name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit_lib","name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"pub const VERSION: &str = \\\"0.1.0\\\";\",\"newText\":\"pub const VERSION: &str = \\\"0.2.0\\\";\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_test","name":"bash","arguments":"{\"command\":\"cargo test --quiet\",\"timeout_ms\":120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"bumped version"}
+{"Done":{"stop":"stop"}}

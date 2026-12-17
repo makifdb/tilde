@@ -1,0 +1,10 @@
+{"ToolCallDelta":{"index":0,"id":"g","name":"glob","arguments":"{\"pattern\":\"config/*\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"s","name":"grep","arguments":"{\"pattern\":\"port\",\"path\":\"config\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"config/app.toml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"config/app.toml\",\"edits\":[{\"oldText\":\"port = 3000\",\"newText\":\"port = 8080\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"found and updated the port"}
+{"Done":{"stop":"stop"}}

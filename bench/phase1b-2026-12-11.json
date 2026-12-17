@@ -1,0 +1,64 @@
+{
+  "phase": "Phase 1b (tree-sitter bash risk, catastrophic guard, plan mode)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 7052272,
+      "version_ms": {
+        "runs": 20,
+        "median": 3.53,
+        "p95": 9.74,
+        "max": 264.63,
+        "note": "single cold-cache outlier"
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 3.12,
+        "p95": 3.25
+      },
+      "print_max_rss_bytes": 3342336,
+      "tui_idle_rss_kib": 3760,
+      "tui_after_prompt_rss_kib": 4128,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 17.60
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 17.43
+      }
+    },
+    "release-size": {
+      "binary_bytes": 4860880
+    }
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "50 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "pty_smoke_tmux": "pass",
+    "pty_approval_smoke_tmux": "pass",
+    "pty_guard_smoke_tmux": "pass",
+    "catastrophic_even_with_yes": "blocked",
+    "plan_mode_write": "denied"
+  },
+  "implemented": [
+    "tree-sitter-bash parse and command/redirect risk review",
+    "RiskLevel Safe/Low/Confirm/Catastrophic",
+    "catastrophic commands blocked before approval, including with --yes",
+    "plan mode (read-only policy + system prompt + statusline)",
+    "TUI approval dialog shows tier and risk"
+  ],
+  "not_measured": [
+    "1M-token session RSS",
+    "real provider network latency",
+    "session tree/fork (append+resume only)",
+    "cache-stable prompt/compaction (not implemented)",
+    "parallel read-only tools (serial loop)"
+  ]
+}

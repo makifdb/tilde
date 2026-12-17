@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"Makefile\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"Makefile\",\"edits\":[{\"oldText\":\"\\t@echo fail\",\"newText\":\"\\t@echo ok\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_test","name":"bash","arguments":"{\"command\":\"make -s test\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed make"}
+{"Done":{"stop":"stop"}}

@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"args.sh\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"args.sh\",\"edits\":[{\"oldText\":\"\\\"$1\\\"\",\"newText\":\"\\\"$@\\\"\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"bash args.sh one two\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"printed all arguments"}
+{"Done":{"stop":"stop"}}

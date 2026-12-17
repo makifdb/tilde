@@ -1,0 +1,33 @@
+{
+  "phase": "Phase 1y (turn limit + full permission review)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12340208,
+    "release_size_bytes": 9980992
+  },
+  "fixes": {
+    "default_max_turns": 24,
+    "bash_review_summary": "full command, no 180-char truncation",
+    "permission_card": "full command with dynamic height; write content and edit previews",
+    "inline_viewport_rows": 12,
+    "spinner": "animated + elapsed seconds + working line"
+  },
+  "smoke": {
+    "long_command_chars": 240,
+    "visible_command_chars": 356,
+    "ellipsis_present": false,
+    "permission_card": "pass"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "72 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "pty_permission_card_smoke": "pass",
+    "pty_spinner_smoke": "pass"
+  }
+}

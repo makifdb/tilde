@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"oldText\":\"def result():\",\"newText\":\"from math_utils import double\\n\\n\\ndef result():\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"python3 -c 'from app import result; assert result() == 42'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"added import"}
+{"Done":{"stop":"stop"}}

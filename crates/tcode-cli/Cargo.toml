@@ -1,0 +1,28 @@
+[package]
+name = "tcode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tcode"
+path = "src/main.rs"
+
+[dependencies]
+tcode-core.workspace = true
+tcode-host.workspace = true
+tcode-media.workspace = true
+tcode-providers.workspace = true
+tcode-tools.workspace = true
+tcode-tui.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+sha2.workspace = true

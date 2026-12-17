@@ -1,0 +1,65 @@
+{
+  "phase": "Phase 1n (12-task eval suite, real DeepSeek TUI)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 7202960,
+    "release_size_bytes": 4943760,
+    "note": "unchanged; eval tasks/fixtures only"
+  },
+  "task_eval": {
+    "tasks": [
+      "fix-add",
+      "fix-multiply",
+      "fix-import",
+      "fix-json",
+      "fix-shell",
+      "add-test",
+      "rename-symbol",
+      "update-version",
+      "multi-file",
+      "find-port",
+      "find-todo",
+      "write-greeting"
+    ],
+    "deterministic": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0,
+      "wall_seconds": 54.52,
+      "note": "eval runner uses --max-turns 16"
+    }
+  },
+  "real_tui": {
+    "provider": "deepseek",
+    "model": "deepseek-chat",
+    "prompt": "Reply with exactly: tui-pong",
+    "result": "tui-pong",
+    "statusline": "924 in / 4 out / 768 cached",
+    "wall_seconds": 3.64,
+    "pass": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "68 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "eval_smoke": "10/10 passed",
+    "eval_tasks_deterministic": "12/12 passed",
+    "eval_tasks_deepseek": "12/12 passed"
+  },
+  "next": [
+    "grow task eval to 30-50 tasks",
+    "OpenAI provider smoke",
+    "default-off hybrid retrieval"
+  ]
+}

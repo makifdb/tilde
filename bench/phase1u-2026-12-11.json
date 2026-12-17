@@ -1,0 +1,43 @@
+{
+  "phase": "Phase 1u (fullscreen TUI)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12290480,
+    "release_size_bytes": 9980976
+  },
+  "fullscreen": {
+    "flag": "--fullscreen",
+    "requires_tui": true,
+    "alternate_screen": true,
+    "transcript": "in-memory, capped 4000 lines",
+    "scroll_keys": ["PageUp", "PageDown"],
+    "inline_default": true
+  },
+  "tcode": {
+    "invocation": "tcode --fullscreen",
+    "default_model": "deepseek-flash",
+    "env_required": false,
+    "key_source": "macOS Keychain tcode-deepseek"
+  },
+  "smoke": {
+    "command": "env -u DEEPSEEK_API_KEY tcode --fullscreen",
+    "prompt": "Reply with exactly: fullscreen-pong",
+    "result": "fullscreen-pong",
+    "statusline": "deepseek-flash ready · 1073 in / 88 out / 896 cached",
+    "pageup_pagedown": "pass",
+    "inline_smoke": "pass",
+    "pass": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "69 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "fullscreen_tmux_smoke": "pass",
+    "inline_pty_smoke": "pass"
+  }
+}

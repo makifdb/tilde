@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"oldText\":\"    def increment(self):\\n        self.value = 0\",\"newText\":\"    def increment(self):\\n        self.value += 1\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"python3 -c 'from app import Counter; c = Counter(); c.increment(); c.increment(); assert c.value == 2'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed counter"}
+{"Done":{"stop":"stop"}}

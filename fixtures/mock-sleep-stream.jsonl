@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_sleep","name":"bash","arguments":"{\"command\":\"sleep 2\",\"timeout_ms\":10000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

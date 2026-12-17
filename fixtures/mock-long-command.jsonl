@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_long","name":"bash","arguments":"{\"command\": \"echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"timeout_ms\": 10000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

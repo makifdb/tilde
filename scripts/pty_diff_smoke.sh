@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+BIN=${1:-target/debug/tcode}
+FIXTURE="$(pwd)/fixtures/mock-edit-stream.jsonl"
+if [[ ! -x "$BIN" ]]; then
+  cargo build -p tcode
+fi
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+
+TMP=$(mktemp -d)
+printf 'hello\n' >"$TMP/a.txt"
+SESSION="tcode-diff-smoke-$$"
+cleanup() {
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "$BIN --tui --no-session --replay $FIXTURE"
+sleep 0.8
+# Auto mode applies the edit without a prompt; full cards show the diff preview.
+tmux send-keys -t "$SESSION" -l '/toolcalls full'
+tmux send-keys -t "$SESSION" Enter
+sleep 0.3
+tmux send-keys -t "$SESSION" -l 'run'
+tmux send-keys -t "$SESSION" Enter
+sleep 1.0
+
+CAPTURE=$(tmux capture-pane -p -S -200 -t "$SESSION")
+if [[ "$(cat "$TMP/a.txt")" != "world" ]]; then
+  echo "diff smoke FAILED: edit was not applied" >&2
+  sed -n '1,50p' <<<"$CAPTURE" >&2
+  exit 1
+fi
+grep -q -- "-hello" <<<"$CAPTURE" || {
+  echo "diff smoke FAILED: removed line not shown" >&2
+  sed -n '1,50p' <<<"$CAPTURE" >&2
+  exit 1
+}
+grep -q -- "+world" <<<"$CAPTURE" || {
+  echo "diff smoke FAILED: added line not shown" >&2
+  sed -n '1,50p' <<<"$CAPTURE" >&2
+  exit 1
+}
+
+tmux send-keys -t "$SESSION" C-d
+sleep 0.2
+echo "PTY diff smoke OK"

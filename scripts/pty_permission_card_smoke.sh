@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+BIN=${1:-target/release/tcode}
+FIXTURE="$(pwd)/fixtures/mock-long-command.jsonl"
+if [[ ! -x "$BIN" ]]; then
+  cargo build --release -p tcode
+fi
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+
+SESSION="tcode-perm-$$"
+TMP=$(mktemp -d)
+cleanup() {
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# Auto mode denies unresolved exec; an explicit ask rule opens the permission modal.
+tmux new-session -d -s "$SESSION" -x 120 -y 40 -c "$TMP" \
+  "$BIN --tui --no-session --ask 'Bash(*)' --replay '$FIXTURE'"
+sleep 1
+tmux send-keys -t "$SESSION" -l "run the long command"
+tmux send-keys -t "$SESSION" Enter
+sleep 1
+
+CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
+COUNT=$(printf '%s' "$CAP" | tr -cd 'x' | wc -c | tr -d ' ')
+printf '%s\n' "$CAP" | tail -12
+printf 'visible command chars: %s\n' "$COUNT"
+
+grep -q 'Permission' <<<"$CAP" || { echo "permission smoke: no card" >&2; exit 1; }
+[[ "$COUNT" -ge 240 ]] || { echo "permission smoke: command truncated" >&2; exit 1; }
+if grep -q '…' <<<"$CAP"; then
+  echo "permission smoke: ellipsis still present" >&2
+  exit 1
+fi
+
+tmux send-keys -t "$SESSION" n
+sleep 0.2
+tmux send-keys -t "$SESSION" C-d
+echo "permission card smoke OK"

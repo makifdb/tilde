@@ -1,0 +1,75 @@
+{
+  "phase": "Phase 1r (30-task eval suite)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12273728,
+    "release_size_bytes": 9980960,
+    "note": "unchanged; eval tasks/fixtures only"
+  },
+  "task_eval": {
+    "count": 30,
+    "tasks": [
+      "add-test",
+      "find-port",
+      "find-todo",
+      "fix-add",
+      "fix-import",
+      "fix-js",
+      "fix-js-array",
+      "fix-js-async",
+      "fix-js-export",
+      "fix-json",
+      "fix-json-nested",
+      "fix-make",
+      "fix-multiply",
+      "fix-python",
+      "fix-python-class",
+      "fix-python-import",
+      "fix-python-list",
+      "fix-python-regex",
+      "fix-rust-loop",
+      "fix-rust-option",
+      "fix-rust-type",
+      "fix-shell",
+      "fix-shell-exit",
+      "fix-shell-quote",
+      "fix-toml",
+      "fix-toml-nested",
+      "multi-file",
+      "rename-symbol",
+      "update-version",
+      "write-greeting"
+    ],
+    "deterministic": {
+      "passed": 30,
+      "failed": 0,
+      "skipped": 0,
+      "wall_seconds": 5.78
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "passed": 30,
+      "failed": 0,
+      "skipped": 0,
+      "wall_seconds": 150.06
+    }
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "69 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "eval_smoke": "10/10 passed",
+    "eval_tasks_deterministic": "30/30 passed",
+    "eval_tasks_deepseek": "30/30 passed"
+  },
+  "next": [
+    "extend task eval to 50 tasks",
+    "OpenAI provider smoke",
+    "default-off hybrid retrieval"
+  ]
+}

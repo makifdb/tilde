@@ -1,0 +1,6 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"config/app.toml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"config/app.toml\",\"edits\":[{\"oldText\":\"port = 3000\",\"newText\":\"port = 8080\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"updated the port"}
+{"Done":{"stop":"stop"}}

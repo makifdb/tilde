@@ -1,0 +1,29 @@
+{
+  "phase": "Phase 2d (continuous selected-row background)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12356912,
+    "release_size_bytes": 10014096
+  },
+  "ui": {
+    "selected_row": "› ● deepseek-flash DeepSeek-V4.1-Flash · ...",
+    "separator": "single space, styled with the selection background",
+    "row_padding": "selected row is padded to the inner border with the same background",
+    "status_spacing": "deepseek-flash  ● ready"
+  },
+  "smoke": {
+    "selected_row_background": "pass",
+    "one_space_separator": "pass",
+    "full_width_palette": "pass"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "77 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass"
+  }
+}

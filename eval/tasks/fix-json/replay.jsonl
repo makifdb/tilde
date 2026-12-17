@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"config.json\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"config.json\",\"edits\":[{\"oldText\":\"  \\\"port\\\": 8080,\\n}\",\"newText\":\"  \\\"port\\\": 8080\\n}\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_jq","name":"bash","arguments":"{\"command\":\"jq -e '.name == \\\"demo\\\" and .port == 8080' config.json\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"repaired JSON"}
+{"Done":{"stop":"stop"}}

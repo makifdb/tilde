@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_write","name":"write","arguments":"{\"path\":\"greeting.txt\",\"content\":\"hello\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"created"}
+{"Done":{"stop":"stop"}}

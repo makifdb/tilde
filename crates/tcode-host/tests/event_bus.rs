@@ -1,0 +1,457 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tcode_core::{
+    AgentConfig, AgentEvent, ApprovalPolicy, AttachmentBlock, ContentBlock, Message, ProviderEvent,
+    Role, RunEnd, Session, StopReason, ToolCall, ToolContext, ToolRegistry, ToolResult, Usage,
+    UserPrompt,
+};
+use tcode_host::LocalHost;
+use tcode_providers::{MockProvider, ScriptedProvider};
+
+type HookCall = (Option<PathBuf>, PathBuf);
+
+#[tokio::test]
+async fn events_flow_one_way_from_agent_to_subscriber() {
+    let provider = Arc::new(MockProvider::new("hello from mock"));
+    let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        None,
+        Vec::new(),
+    );
+
+    handle.prompt("hi");
+
+    let mut deltas = String::new();
+    let mut saw_run_started = false;
+    let mut saw_completed = false;
+    let mut run_end = None;
+
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::RunStarted => saw_run_started = true,
+            AgentEvent::MessageDelta { delta } => deltas.push_str(&delta),
+            AgentEvent::MessageCompleted { stop } => {
+                assert_eq!(stop, StopReason::Stop);
+                saw_completed = true;
+            }
+            AgentEvent::RunFinished { reason } => {
+                run_end = Some(reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_run_started);
+    assert!(saw_completed);
+    assert_eq!(deltas, "hello from mock");
+    assert_eq!(run_end, Some(RunEnd::Completed));
+
+    handle.shutdown();
+}
+
+fn attachment(name: &str) -> AttachmentBlock {
+    AttachmentBlock {
+        mime: Arc::from("image/png"),
+        data: Arc::from("QUJD"),
+        name: Some(Arc::from(name)),
+        width: Some(4),
+        height: Some(3),
+        bytes: 3,
+    }
+}
+
+async fn wait_for_run_finished(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+) -> RunEnd {
+    loop {
+        if let AgentEvent::RunFinished { reason } = events.recv().await.expect("event channel") {
+            return reason;
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_preserves_attachments_in_provider_requests() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ProviderEvent::Text("ok".into()),
+            ProviderEvent::Done {
+                stop: StopReason::Stop,
+            },
+        ],
+        vec![
+            ProviderEvent::Text("ok".into()),
+            ProviderEvent::Done {
+                stop: StopReason::Stop,
+            },
+        ],
+    ]));
+    let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider.clone(),
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        context,
+        None,
+        Vec::new(),
+    );
+    let image = attachment("shot.png");
+    handle.prompt(UserPrompt::with_attachments("look", vec![image.clone()]));
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+
+    handle.retry();
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .expect("user message");
+        assert_eq!(
+            user.attachments().cloned().collect::<Vec<_>>(),
+            vec![image.clone()]
+        );
+    }
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn export_markdown_includes_tool_result_attachments() {
+    let provider = Arc::new(MockProvider::new("ok"));
+    let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+    let messages = vec![
+        Message::assistant_blocks(
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: Arc::from("call_1"),
+                name: Arc::from("read"),
+                arguments: Arc::from("{\"path\":\"shot.png\"}"),
+            })],
+            Usage::default(),
+            StopReason::Stop,
+        ),
+        Message::tool(ToolResult {
+            call_id: Arc::from("call_1"),
+            content: "Read image file [image/png]".to_string(),
+            is_error: false,
+            usage: None,
+            attachments: vec![attachment("shot.png")],
+        }),
+    ];
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        context,
+        None,
+        messages,
+    );
+    let path = std::env::temp_dir().join(format!(
+        "tcode-export-tool-attachment-{}.md",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    handle.export(Some(path.clone()));
+    loop {
+        if let AgentEvent::Notice { message } = events.recv().await.expect("event channel") {
+            if message.contains("exported") {
+                break;
+            }
+        }
+    }
+    let exported = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        exported.contains("[attachment 1: shot.png 4×3 3 B]"),
+        "{exported}"
+    );
+    assert!(!exported.contains("QUJD"), "base64 leaked into export");
+    let _ = std::fs::remove_file(path);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn resume_rebases_tool_context_and_calls_hook() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-resume-hook-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session_path = dir.join("resume-target.jsonl");
+    {
+        let (mut session, _) = Session::open(&session_path).unwrap();
+        session.append(&Message::user("old prompt")).unwrap();
+    }
+    let provider = Arc::new(MockProvider::new("hello"));
+    let old_blob = dir.join("old.blobs");
+    let context = ToolContext::new_with_blob_dir(&cwd, &[], &old_blob).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        None,
+        Vec::new(),
+    );
+    let observed: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&observed);
+    let expected = session_path.clone();
+    handle.set_session_switch_hook(Arc::new(move |path: Option<&Path>, ctx: &ToolContext| {
+        let path = path.expect("resume has a session path");
+        *captured.lock().unwrap() = Some((
+            path == expected,
+            ctx.blob_dir() == expected.with_extension("blobs"),
+        ));
+    }));
+    handle.resume(session_path.clone());
+    let mut saw_resume = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_resume {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(event) = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("resume event timed out")
+        else {
+            break;
+        };
+        let reason = match &event {
+            AgentEvent::SessionChanged { reason, .. }
+            | AgentEvent::SessionWindow { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        };
+        if reason == Some("resume") {
+            saw_resume = true;
+        }
+    }
+    assert!(saw_resume, "expected a resume SessionChanged event");
+    let observed = (*observed.lock().unwrap()).expect("resume hook ran");
+    assert_eq!(observed, (true, true));
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn wait_for_session_reason(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    reason: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(event) = tokio::time::timeout(remaining, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("session event timed out waiting for {reason}"))
+        else {
+            panic!("event channel closed while waiting for {reason}");
+        };
+        let observed = match event {
+            AgentEvent::SessionChanged {
+                reason: observed, ..
+            }
+            | AgentEvent::SessionWindow {
+                reason: observed, ..
+            } => Some(observed),
+            _ => None,
+        };
+        if observed.as_deref() == Some(reason) {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_switch_hook_fires_for_undo_fork_and_new() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-switch-hook-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let source = dir.join("base.jsonl");
+    {
+        let (mut session, _) = Session::open(&source).unwrap();
+        session.append(&Message::user("u1")).unwrap();
+        session
+            .append(&Message::assistant(
+                "a1",
+                Usage::default(),
+                StopReason::Stop,
+            ))
+            .unwrap();
+        session.append(&Message::user("u2")).unwrap();
+        session
+            .append(&Message::assistant(
+                "a2",
+                Usage::default(),
+                StopReason::Stop,
+            ))
+            .unwrap();
+    }
+    let (session, messages) = Session::open(&source).unwrap();
+    let provider = Arc::new(MockProvider::new("hello"));
+    let context = ToolContext::new_with_blob_dir(&cwd, &[], dir.join("old.blobs")).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        Some(session),
+        messages,
+    );
+    let calls: Arc<Mutex<Vec<HookCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&calls);
+    handle.set_session_switch_hook(Arc::new(move |path, ctx| {
+        captured
+            .lock()
+            .unwrap()
+            .push((path.map(Path::to_path_buf), ctx.blob_dir().to_path_buf()));
+    }));
+
+    handle.undo();
+    wait_for_session_reason(&mut events, "undo").await;
+    handle.fork();
+    wait_for_session_reason(&mut events, "fork").await;
+    handle.new_session();
+    wait_for_session_reason(&mut events, "new").await;
+
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for (index, suffix) in ["-undo-", "-fork-", "-new-"].iter().enumerate() {
+        let (path, blob) = &calls[index];
+        let path = path.as_ref().expect("session path");
+        assert!(
+            path.to_string_lossy().contains(suffix),
+            "call {index}: {} missing {suffix}",
+            path.display()
+        );
+        assert_eq!(blob, &path.with_extension("blobs"));
+    }
+    assert_ne!(calls[0].0, calls[1].0);
+    assert_ne!(calls[1].0, calls[2].0);
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn session_switch_hook_fires_for_leaf_and_retry() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-switch-hook-leaf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let source = dir.join("branch.jsonl");
+    let (session, messages) = {
+        let (mut session, _) = Session::open(&source).unwrap();
+        session.append(&Message::user("u1")).unwrap();
+        session
+            .append(&Message::assistant(
+                "a1",
+                Usage::default(),
+                StopReason::Stop,
+            ))
+            .unwrap();
+        drop(session);
+        Session::open(&source).unwrap()
+    };
+    let provider = Arc::new(MockProvider::new("hello"));
+    let context = ToolContext::new_with_blob_dir(&cwd, &[], dir.join("old.blobs")).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        Some(session),
+        messages,
+    );
+    let calls: Arc<Mutex<Vec<HookCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&calls);
+    handle.set_session_switch_hook(Arc::new(move |path, ctx| {
+        captured
+            .lock()
+            .unwrap()
+            .push((path.map(Path::to_path_buf), ctx.blob_dir().to_path_buf()));
+    }));
+
+    handle.leaf(1);
+    wait_for_session_reason(&mut events, "leaf").await;
+    handle.retry();
+    wait_for_session_reason(&mut events, "retry").await;
+
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].0.as_deref(), Some(source.as_path()));
+    assert_eq!(calls[0].1, source.with_extension("blobs"));
+    let retry_path = calls[1].0.as_ref().expect("retry path");
+    assert!(retry_path.to_string_lossy().contains("-retry-"));
+    assert_eq!(calls[1].1, retry_path.with_extension("blobs"));
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn export_markdown_uses_attachment_placeholders() {
+    let provider = Arc::new(MockProvider::new("ok"));
+    let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        None,
+        Vec::new(),
+    );
+    handle.prompt(UserPrompt::with_attachments(
+        "look",
+        vec![attachment("shot.png")],
+    ));
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+
+    let path =
+        std::env::temp_dir().join(format!("tcode-export-attachment-{}.md", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    handle.export(Some(path.clone()));
+    loop {
+        if let AgentEvent::Notice { message } = events.recv().await.expect("event channel") {
+            if message.contains("exported") {
+                break;
+            }
+        }
+    }
+    let exported = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        exported.contains("[attachment 1: shot.png 4×3 3 B]"),
+        "{exported}"
+    );
+    assert!(!exported.contains("QUJD"), "base64 leaked into export");
+    let _ = std::fs::remove_file(path);
+    handle.shutdown();
+}

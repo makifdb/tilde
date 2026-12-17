@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.js\",\"edits\":[{\"oldText\":\"value * 3\",\"newText\":\"value * 2\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"node -e 'const { doubled } = require(\\\"./app.js\\\"); if (JSON.stringify(doubled([1,2,3])) !== \\\"[2,4,6]\\\") process.exit(1);'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"doubled the values"}
+{"Done":{"stop":"stop"}}

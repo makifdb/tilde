@@ -1,0 +1,6 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"config.toml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"config.toml\",\"edits\":[{\"oldText\":\"features = [\\\"a\\\", \\\"c\\\"]\",\"newText\":\"features = [\\\"a\\\", \\\"b\\\"]\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed the features array"}
+{"Done":{"stop":"stop"}}

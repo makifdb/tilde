@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"write","arguments":"{\"path\":\"tui-approved.txt\",\"content\":\"approved\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

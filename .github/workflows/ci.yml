@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: fmt, clippy, test, release gates (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Install tmux
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+
+      - name: Build release binary
+        run: cargo build --release -p tcode
+
+      - name: Binary size gate
+        run: ./scripts/check_binary_size.sh target/release/tcode
+
+      - name: Deterministic task eval (v2 metrics gate)
+        env:
+          EVAL_JSON: ${{ runner.temp }}/eval-deterministic.json
+        run: |
+          ./scripts/eval_tasks.sh deterministic
+          python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50
+
+      - name: PTY smoke tests
+        run: |
+          for script in scripts/pty_*_smoke.sh; do
+            echo "== $script =="
+            "./$script" target/release/tcode
+          done
+
+      - name: PTY latency
+        run: /usr/bin/python3 scripts/pty_latency.py target/release/tcode
+
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-deterministic
+          path: ${{ runner.temp }}/eval-deterministic.json
+          if-no-files-found: ignore
+
+  macos:
+    name: test and smoke (macos)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p tcode
+
+      - name: Binary size gate
+        run: ./scripts/check_binary_size.sh target/release/tcode
+
+      - name: PTY smoke tests
+        run: |
+          for script in scripts/pty_*_smoke.sh; do
+            echo "== $script =="
+            "./$script" target/release/tcode
+          done
+
+  windows:
+    name: build and check (windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
+
+      - name: Build release binary
+        run: cargo build --release -p tcode
+
+      - name: Windows sandbox smoke
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path smoke-ws | Out-Null
+          Push-Location smoke-ws
+          $env:TCODE_AUTH_STORE = "file"
+          & ..\target\release\tcode.exe --sandbox --provider mock --print "hello" | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location

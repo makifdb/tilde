@@ -1,0 +1,75 @@
+{
+  "phase": "Phase 1o (tree-sitter Rust index tool)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 8392704,
+      "version_ms": {
+        "runs": 20,
+        "median": 4.19,
+        "p95": 6.73,
+        "max": 8.13
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 4.11,
+        "p95": 4.80
+      },
+      "print_max_rss_bytes": 3735552,
+      "tui_idle_rss_kib": 3984,
+      "tui_after_prompt_rss_kib": 4432,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 18.60
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 17.93
+      }
+    },
+    "release-size": {
+      "binary_bytes": 6099968
+    }
+  },
+  "one_million_token_session": {
+    "synthetic_messages": 1000,
+    "estimated_tokens": 1000000,
+    "max_rss_bytes": 8994816,
+    "pass": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "69 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "eval_smoke": "10/10 passed",
+    "eval_tasks_deterministic": "12/12 passed",
+    "index_tool_unit": "pass"
+  },
+  "index_tool": {
+    "language": "rust",
+    "grammar": "tree-sitter-rust 0.24.2",
+    "symbol_kinds": ["fn", "struct", "enum", "trait", "mod", "const", "static", "type", "macro", "impl"],
+    "defaults": {
+      "max_files": 200,
+      "max_symbols": 500
+    },
+    "real_deepseek": {
+      "prompt": "Call index to locate Agent struct in crates/tcode-core/src/agent.rs",
+      "tool_called": "index",
+      "result": "Agent at line 18, 31 symbols in 1 file",
+      "wall_seconds": 12.84,
+      "pass": true
+    }
+  },
+  "next": [
+    "add Python/TypeScript/Go grammars to index",
+    "grow task eval to 30-50 tasks",
+    "OpenAI provider smoke",
+    "default-off hybrid retrieval"
+  ]
+}

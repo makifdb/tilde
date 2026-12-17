@@ -1,0 +1,1220 @@
+use std::path::Path;
+use tcode_core::{
+    sed_script_writes, split_shell_segments, RiskLevel, ToolReview, SENSITIVE_PATH_FRAGMENTS,
+};
+use tree_sitter::{Node, Parser};
+
+const SAFE_COMMANDS: &[&str] = &[
+    "cd", "ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "find", "echo", "printf", "true",
+    "false", "test", "[", "which", "command", "stat", "file", "du", "df", "tree", "jq", "cut",
+    "sort", "uniq", "date", "whoami", "id",
+];
+
+const CONFIRM_COMMANDS: &[&str] = &[
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "eval",
+    "exec",
+    "source",
+    ".",
+    "env",
+    "xargs",
+    "sudo",
+    "doas",
+    "make",
+    "cmake",
+    "npm",
+    "pnpm",
+    "yarn",
+    "cargo",
+    "go",
+    "rustc",
+    "javac",
+    "java",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "ansible",
+    "ssh",
+    "scp",
+    "rsync",
+    "curl",
+    "wget",
+    "rm",
+    "rmdir",
+    "mv",
+    "cp",
+    "ln",
+    "touch",
+    "mkdir",
+    "chmod",
+    "chown",
+    "truncate",
+    "tee",
+    "sed",
+    "awk",
+    "patch",
+    "tar",
+    "unzip",
+    "zip",
+    "install",
+    "ln",
+];
+
+pub fn review_command(command: &str) -> ToolReview {
+    let summary = format!("bash: {command}");
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return ToolReview::new(summary, RiskLevel::Confirm)
+            .with_details("bash parser unavailable; fail-closed");
+    }
+    let Some(tree) = parser.parse(command, None) else {
+        return ToolReview::new(summary, RiskLevel::Confirm)
+            .with_details("bash parse failed; fail-closed");
+    };
+
+    let mut analysis = Analysis::default();
+    walk(tree.root_node(), command, &mut analysis);
+    if tree.root_node().has_error() {
+        analysis.risk = analysis.risk.max(RiskLevel::Confirm);
+        analysis
+            .reasons
+            .push("parse error; fail-closed".to_string());
+    }
+    if let Some(reason) = catastrophic_reason(command) {
+        block(&mut analysis, reason);
+    }
+
+    let mut review = ToolReview::new(summary, analysis.risk);
+    if let Some(blocked) = analysis.blocked {
+        let others: Vec<String> = analysis
+            .reasons
+            .into_iter()
+            .filter(|reason| *reason != blocked)
+            .collect();
+        let details = if others.is_empty() {
+            blocked
+        } else {
+            format!("{blocked} (also flagged: {})", others.join("; "))
+        };
+        review = review.with_details(details);
+    } else if !analysis.reasons.is_empty() {
+        let details = analysis.reasons.join("; ");
+        review = review.with_details(details);
+    }
+    review
+}
+
+#[derive(Default)]
+struct Analysis {
+    risk: RiskLevel,
+    reasons: Vec<String>,
+    blocked: Option<String>,
+}
+
+fn walk(node: Node<'_>, source: &str, analysis: &mut Analysis) {
+    match node.kind() {
+        "command" => {
+            let text = node_text(node, source);
+            if !text.trim().is_empty() {
+                classify_command(&text, analysis);
+            }
+        }
+        "command_substitution" => confirm(analysis, "command substitution"),
+        "subshell" => confirm(analysis, "subshell"),
+        "process_substitution" => confirm(analysis, "process substitution"),
+        "arithmetic_expansion" => confirm(analysis, "arithmetic expansion"),
+        "heredoc_redirect" => confirm(analysis, "heredoc"),
+        "herestring_redirect" => confirm(analysis, "here-string"),
+        "function_definition" => confirm(analysis, "function definition"),
+        "file_redirect" => {
+            let text = node_text(node, source);
+            if !text.contains("/dev/null") {
+                confirm(analysis, &format!("redirect: {text}"));
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    for child in children {
+        walk(child, source, analysis);
+    }
+}
+
+fn classify_command(text: &str, analysis: &mut Analysis) {
+    let trimmed = text.trim();
+    let segments = split_shell_segments(trimmed);
+    let Some(segment) = segments.first() else {
+        return;
+    };
+    let tokens: Vec<String> = segment
+        .iter()
+        .map(|word| word.text.clone())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let Some((first, rest)) = tokens.split_first() else {
+        return;
+    };
+    let first = first.as_str();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let (first, rest) = strip_wrappers(first, rest);
+
+    if first == "find" {
+        if rest
+            .iter()
+            .any(|word| matches!(*word, "-delete" | "-exec" | "-execdir"))
+        {
+            confirm(analysis, "find with delete/exec");
+        }
+        return;
+    }
+
+    if first == "rm" {
+        confirm(analysis, "file deletion");
+        if is_recursive(&rest) && rest.iter().any(|arg| is_protected_rm_target(arg)) {
+            block(analysis, "recursive delete of a protected root");
+        }
+        return;
+    }
+
+    if first == "git" {
+        match rest.first().copied().unwrap_or("") {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "grep" => {
+                if rest.iter().any(|word| open_files_in_pager_flag(word)) {
+                    confirm(analysis, "git pager option");
+                }
+            }
+            _ => confirm(analysis, "mutating git command"),
+        }
+        return;
+    }
+
+    if CONFIRM_COMMANDS.contains(&first) {
+        confirm(analysis, &format!("command requires review: {first}"));
+        return;
+    }
+
+    if SAFE_COMMANDS.contains(&first) {
+        return;
+    }
+
+    confirm(analysis, &format!("unknown command: {first}"));
+}
+
+fn strip_wrappers<'a>(mut first: &'a str, mut rest: Vec<&'a str>) -> (&'a str, Vec<&'a str>) {
+    const WRAPPERS: &[&str] = &["sudo", "doas", "env", "command", "nohup", "time", "builtin"];
+    while WRAPPERS.contains(&first) {
+        if let Some(next) = rest.first().copied() {
+            first = next;
+            rest.remove(0);
+            while first.contains('=') {
+                if let Some(next) = rest.first().copied() {
+                    first = next;
+                    rest.remove(0);
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    (first, rest)
+}
+
+fn confirm(analysis: &mut Analysis, reason: &str) {
+    analysis.risk = analysis.risk.max(RiskLevel::Confirm);
+    if !analysis.reasons.iter().any(|existing| existing == reason) {
+        analysis.reasons.push(reason.to_string());
+    }
+}
+
+fn block(analysis: &mut Analysis, reason: impl Into<String>) {
+    analysis.risk = RiskLevel::Catastrophic;
+    let reason = reason.into();
+    if analysis.blocked.is_none() {
+        analysis.blocked = Some(reason);
+    }
+}
+
+fn node_text(node: Node<'_>, source: &str) -> String {
+    node.utf8_text(source.as_bytes()).unwrap_or("").to_string()
+}
+
+fn is_recursive(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        *arg == "--recursive"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|ch| ch == 'r' || ch == 'R'))
+    })
+}
+
+fn is_protected_rm_target(arg: &str) -> bool {
+    let arg = arg.trim().trim_matches(|ch| ch == '\'' || ch == '"');
+    if arg.is_empty() || arg.starts_with('-') {
+        return false;
+    }
+    if let Some(rest) = shell_home_rest(arg) {
+        return rest.is_empty() || rest == "Library" || covers_home_glob(rest);
+    }
+    let trimmed = arg.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let core = strip_all_children_glob(trimmed);
+    if core.is_empty() && trimmed.starts_with('/') {
+        return true;
+    }
+    matches!(
+        core,
+        "/Users"
+            | "/System"
+            | "/Library"
+            | "/Applications"
+            | "/etc"
+            | "/usr"
+            | "/bin"
+            | "/sbin"
+            | "/var"
+            | "/var/tmp"
+            | "/tmp"
+            | "/private"
+    ) || is_user_home_root(core)
+}
+
+/// Returns the part of a `~`/`$HOME`/`${HOME}` argument after the prefix.
+fn shell_home_rest(arg: &str) -> Option<&str> {
+    for prefix in ["~", "$HOME", "${HOME}"] {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Some(rest);
+            }
+            if let Some(rest) = rest.strip_prefix('/') {
+                return Some(rest.trim_start_matches('/'));
+            }
+        }
+    }
+    None
+}
+
+/// Glob spellings that match every entry in a directory (`*`, `.*`, `{.*,*}`).
+fn covers_home_glob(rest: &str) -> bool {
+    matches!(
+        rest,
+        "*" | ".*" | ".??*" | "{,.*}" | "{*,.*}" | "{.*,*}" | ".[!.]*" | ".[^.]*"
+    )
+}
+
+/// Strips a trailing "everything in this directory" glob so `/Users/*`
+/// compares like `/Users`.
+fn strip_all_children_glob(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    for suffix in ["/*", "/.*", "/.??*", "/{,.*}", "/{*,.*}", "/.[!.]*"] {
+        if let Some(core) = trimmed.strip_suffix(suffix) {
+            return core;
+        }
+    }
+    trimmed
+}
+
+/// `/Users/<name>` and `/Users/<name>/*`: the home directory itself, but not
+/// deeper workspace paths under it.
+fn is_user_home_root(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("/Users/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest != "*"
+}
+
+fn catastrophic_reason(command: &str) -> Option<String> {
+    let normalized = command.replace('\n', " ");
+    let lower = normalized.to_ascii_lowercase();
+
+    if lower.contains(":(){") || lower.contains(": () {") {
+        return Some("fork bomb".to_string());
+    }
+    for token in ["mkfs", "shutdown", "reboot", "poweroff", "halt"] {
+        if first_word_is(&lower, token)
+            || (token == "mkfs"
+                && lower
+                    .split_whitespace()
+                    .next()
+                    .map(|first| first.starts_with("mkfs"))
+                    .unwrap_or(false))
+        {
+            return Some(format!("catastrophic command: {token}"));
+        }
+    }
+    if first_word_is(&lower, "dd") && lower.contains("of=/dev/") {
+        return Some("dd to a block device".to_string());
+    }
+    if raw_catastrophic_rm(&lower) {
+        return Some("recursive delete of a protected root".to_string());
+    }
+    if lower.contains("> /dev/sd")
+        || lower.contains("> /dev/disk")
+        || lower.contains("> /dev/rdisk")
+    {
+        return Some("redirect to a block device".to_string());
+    }
+    if lower.contains("chmod -r 777 /") || lower.contains("chown -r") && lower.contains(" / ") {
+        return Some("recursive permission/ownership change at root".to_string());
+    }
+    if lower.contains("git clean -fdx /") {
+        return Some("git clean of root".to_string());
+    }
+    None
+}
+
+fn first_word_is(command: &str, word: &str) -> bool {
+    command
+        .split_whitespace()
+        .next()
+        .map(|first| first.trim_matches(|ch| ch == '\'' || ch == '"') == word)
+        .unwrap_or(false)
+}
+
+/// Token-level scan for a recursive `rm` aimed at a protected root. Covers
+/// heredocs and nested shells (`bash -c '...'`) where the AST walk only sees
+/// the outer command.
+fn raw_catastrophic_rm(command: &str) -> bool {
+    raw_catastrophic_rm_depth(command, 0)
+}
+
+fn raw_catastrophic_rm_depth(command: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    for words in split_shell_segments(command) {
+        let mut in_rm = false;
+        let mut recursive = false;
+        let mut dashing = false;
+        for word in &words {
+            let token = word.text.as_str();
+            if token.is_empty() {
+                continue;
+            }
+            // A quoted argument like `bash -c 'rm -rf /'` carries its own
+            // command line; scan it recursively.
+            if token.chars().any(char::is_whitespace) && raw_catastrophic_rm_depth(token, depth + 1)
+            {
+                return true;
+            }
+            if !in_rm {
+                if token == "rm" || token.ends_with("/rm") {
+                    in_rm = true;
+                    recursive = false;
+                    dashing = false;
+                }
+                continue;
+            }
+            if !dashing && token == "--" {
+                dashing = true;
+                continue;
+            }
+            if !dashing && token.starts_with('-') && token != "-" {
+                if token == "--recursive"
+                    || (!token.starts_with("--")
+                        && token.chars().skip(1).any(|ch| ch == 'r' || ch == 'R'))
+                {
+                    recursive = true;
+                }
+                continue;
+            }
+            if recursive && is_protected_rm_target(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Commands that the deterministic auto mode may run without a prompt.
+///
+/// Without a workspace path, absolute paths stay gated. The TUI and headless
+/// approver use [`auto_exec_allowed_in`] so absolute paths inside the current
+/// workspace can stay on the fast path.
+pub fn auto_exec_allowed(command: &str) -> bool {
+    auto_exec_allowed_in(command, None)
+}
+
+/// Like [`auto_exec_allowed`], but allows absolute paths under `cwd` and
+/// simple `cd <workspace> && ...` chains. Commands that leave the workspace
+/// still go to the reviewer/approval path.
+pub fn auto_exec_allowed_in(command: &str, cwd: Option<&Path>) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
+    if cwd.is_some() && read_only_chain_allowed(command, cwd) {
+        return true;
+    }
+    if command.contains("&&") {
+        let parts: Vec<&str> = command.split("&&").map(str::trim).collect();
+        if parts.len() >= 2 && parts.iter().all(|part| !part.is_empty()) {
+            return parts.iter().all(|part| auto_single_allowed(part, cwd));
+        }
+    }
+    auto_single_allowed(command, cwd)
+}
+
+fn auto_single_allowed(command: &str, cwd: Option<&Path>) -> bool {
+    let command = command.trim();
+    if command.is_empty() || has_shell_control(command) || has_outside_path_in(command, cwd) {
+        return false;
+    }
+    // Unquoted globs and expansions can turn a word into an option, so only
+    // fully literal commands take the deterministic fast path.
+    let segments = split_shell_segments(command);
+    if segments.len() != 1 {
+        return false;
+    }
+    if segments[0].iter().any(|word| word.glob || word.expansion) {
+        return false;
+    }
+    if segments[0].iter().any(|word| is_sensitive_word(&word.text)) {
+        return false;
+    }
+    let words: Vec<&str> = segments[0].iter().map(|word| word.text.as_str()).collect();
+    if words.is_empty() {
+        return false;
+    }
+    if auto_dev_command(&words) {
+        return true;
+    }
+    if matches!(words[0], "mkdir" | "touch") {
+        return true;
+    }
+    review_command(command).risk == RiskLevel::Safe && !safe_command_writes(&words)
+}
+
+/// Read-only chains are the Claude-like fast path: inspecting files, git
+/// state, or build/check output must not open a permission card. This is
+/// deliberately narrower than "any command without a known write": unknown
+/// interpreters, xargs wrappers around unknown programs, command substitutions
+/// and sensitive credential paths stay gated.
+fn read_only_chain_allowed(command: &str, cwd: Option<&Path>) -> bool {
+    let normalized = command
+        .replace("2>/dev/null", "")
+        .replace("2>&1", "")
+        .replace(">/dev/null", "")
+        .replace("$?", "");
+    if normalized.contains(['$', '`', '<', '>', '(', ')', '\n', '\r']) {
+        return false;
+    }
+    let segments = split_shell_segments(&normalized);
+    !segments.is_empty()
+        && segments.iter().all(|words| {
+            words.iter().all(|word| !is_sensitive_word(&word.text)) && read_only_segment(words, cwd)
+        })
+}
+
+/// A single segment of the read-only fast path. Words must be literal (no
+/// expansions or globs that could expand into an option) and each binary must
+/// be listed with only non-executing, non-writing flags.
+fn read_only_segment(words: &[tcode_core::ShellWord], cwd: Option<&Path>) -> bool {
+    if words.is_empty()
+        || words
+            .iter()
+            .any(|word| word.expansion || word.glob || word.text.contains(['>', '<']))
+    {
+        return false;
+    }
+    let words: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
+    if first == "cd" {
+        return cd_stays_in_workspace(&words, cwd);
+    }
+    if auto_dev_command(&words) {
+        return true;
+    }
+    match first {
+        "cat" | "ls" | "pwd" | "head" | "tail" | "wc" | "grep" | "echo" | "printf" | "true"
+        | "false" | "test" | "[" | "which" | "stat" | "file" | "du" | "df" | "tree" | "jq"
+        | "cut" | "sort" | "uniq" | "date" | "whoami" | "id" => !safe_command_writes(&words),
+        "rg" => !words.iter().any(|word| {
+            *word == "--pre"
+                || word.starts_with("--pre=")
+                || *word == "--pre-glob"
+                || word.starts_with("--pre-glob=")
+        }),
+        "find" => !words.iter().any(|word| {
+            matches!(
+                *word,
+                "-delete" | "-exec" | "-execdir" | "-fprint" | "-fprint0" | "-fls" | "-fprintf"
+            )
+        }),
+        "git" => git_read_only(&words),
+        _ => false,
+    }
+}
+
+fn cd_stays_in_workspace(words: &[&str], cwd: Option<&Path>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let Some(target) = words.get(1).copied() else {
+        return false;
+    };
+    if words.len() > 2 || target.is_empty() || target.starts_with('-') || target.starts_with('~') {
+        return false;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        cwd.join(target_path)
+    };
+    lexical_components(&resolved).starts_with(&lexical_components(cwd))
+}
+
+fn lexical_components(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(value) => parts.push(value.to_os_string()),
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+fn is_sensitive_word(word: &str) -> bool {
+    word.split_whitespace().any(|chunk| {
+        let lowered = chunk.replace('\\', "/").to_ascii_lowercase();
+        let expanded = match lowered.strip_prefix('~') {
+            Some(rest) => {
+                let rest = match rest.find('/') {
+                    Some(index) => &rest[index..],
+                    None => "",
+                };
+                format!("/__home__{rest}")
+            }
+            None => lowered,
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for component in expanded.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        let joined = format!("/{}", parts.join("/"));
+        SENSITIVE_PATH_FRAGMENTS
+            .iter()
+            .any(|needle| joined.contains(needle))
+    })
+}
+
+fn git_read_only(words: &[&str]) -> bool {
+    if words
+        .iter()
+        .any(|word| matches!(*word, "--ext-diff" | "--textconv"))
+    {
+        return false;
+    }
+    let Some(sub) = words.get(1).copied() else {
+        return true;
+    };
+    match sub {
+        "status" | "diff" | "log" | "show" | "blame" | "describe" | "ls-files" | "rev-parse"
+        | "rev-list" | "shortlog" | "whatchanged" | "show-ref" | "for-each-ref" | "cat-file"
+        | "check-ignore" | "check-attr" => {
+            !words.iter().any(|word| word.starts_with("--output"))
+                && !words.iter().any(|word| open_files_in_pager_flag(word))
+        }
+        "grep" => !words.iter().any(|word| open_files_in_pager_flag(word)),
+        "branch" => !words
+            .iter()
+            .any(|word| matches!(*word, "-d" | "-D" | "-m" | "-M" | "--delete" | "--move")),
+        "remote" => words.len() == 2 && words[1] == "-v",
+        "config" => words
+            .iter()
+            .any(|word| *word == "--get" || *word == "--list"),
+        "stash" => words.get(2).copied() == Some("list") || words.len() == 2,
+        "tag" => !words
+            .iter()
+            .any(|word| matches!(*word, "-d" | "--delete" | "-a" | "-s" | "-f" | "--force")),
+        "worktree" => words.get(2).copied() == Some("list"),
+        "submodule" => words.get(2).copied() == Some("status"),
+        "reflog" => words.len() == 2 || words.get(2).copied() == Some("show"),
+        _ => false,
+    }
+}
+
+fn open_files_in_pager_flag(word: &str) -> bool {
+    word == "--open-files-in-pager"
+        || word.starts_with("--open-files-in-pager=")
+        || word == "-O"
+        || word.starts_with("-O")
+}
+
+/// Whether an exact command may be remembered for the current session.
+///
+/// Grants are deliberately narrower than auto mode: no shell composition and
+/// no high-risk first token. The caller still matches the exact command text.
+pub fn session_grantable(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty()
+        || command.len() > 512
+        || has_shell_control(command)
+        || has_outside_path(command)
+    {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
+    if NEVER_GRANT.contains(&first) {
+        return false;
+    }
+    if first == "git" {
+        let sub = words.get(1).copied().unwrap_or("");
+        if matches!(
+            sub,
+            "reset"
+                | "clean"
+                | "push"
+                | "fetch"
+                | "pull"
+                | "clone"
+                | "checkout"
+                | "restore"
+                | "rebase"
+                | "merge"
+                | "revert"
+                | "cherry-pick"
+                | "submodule"
+                | "commit"
+        ) {
+            return false;
+        }
+    }
+    if matches!(
+        first,
+        "python" | "python3" | "node" | "deno" | "bun" | "ruby" | "perl"
+    ) && words
+        .iter()
+        .any(|word| *word == "-c" || *word == "-e" || word.starts_with("-c") && word.len() > 2)
+    {
+        return false;
+    }
+    if matches!(first, "cargo" | "go")
+        && matches!(
+            words.get(1).copied().unwrap_or(""),
+            "install" | "publish" | "uninstall"
+        )
+    {
+        return false;
+    }
+    if matches!(first, "npm" | "pnpm" | "yarn" | "bun")
+        && matches!(
+            words.get(1).copied().unwrap_or(""),
+            "install" | "i" | "add" | "ci" | "update" | "upgrade" | "exec" | "dlx"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+const NEVER_GRANT: &[&str] = &[
+    "rm",
+    "rmdir",
+    "mv",
+    "cp",
+    "ln",
+    "install",
+    "chmod",
+    "chown",
+    "chgrp",
+    "truncate",
+    "tee",
+    "sed",
+    "awk",
+    "patch",
+    "sudo",
+    "doas",
+    "dd",
+    "mkfs",
+    "shutdown",
+    "reboot",
+    "halt",
+    "poweroff",
+    "kill",
+    "pkill",
+    "killall",
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "sftp",
+    "nc",
+    "ncat",
+    "telnet",
+    "rsync",
+    "eval",
+    "exec",
+    "source",
+    ".",
+    "xargs",
+    "make",
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "env",
+    "command",
+    "nohup",
+    "time",
+    "builtin",
+    "pip",
+    "pip3",
+    "brew",
+    "apt",
+    "apt-get",
+    "dnf",
+    "pacman",
+    "gem",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "systemctl",
+    "launchctl",
+];
+
+fn has_shell_control(command: &str) -> bool {
+    command.chars().any(|ch| {
+        matches!(
+            ch,
+            ';' | '|' | '&' | '>' | '<' | '$' | '`' | '\n' | '\r' | '(' | ')'
+        )
+    })
+}
+
+fn has_outside_path(command: &str) -> bool {
+    has_outside_path_in(command, None)
+}
+
+fn has_outside_path_in(command: &str, cwd: Option<&Path>) -> bool {
+    command.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|ch| ch == '\'' || ch == '"');
+        if token.starts_with('/') {
+            return cwd.is_none_or(|cwd| !Path::new(token).starts_with(cwd));
+        }
+        token.starts_with('~')
+            || token.contains("=/")
+            || token.split('/').any(|segment| segment == "..")
+    })
+}
+
+fn safe_command_writes(words: &[&str]) -> bool {
+    match words[0] {
+        "sort" => words.iter().any(|word| {
+            *word == "-o"
+                || word.starts_with("--output")
+                || *word == "--compress-program"
+                || word.starts_with("--compress-program=")
+        }),
+        "uniq" => {
+            words
+                .iter()
+                .skip(1)
+                .filter(|word| !word.starts_with('-'))
+                .count()
+                > 1
+        }
+        "tree" => words
+            .iter()
+            .any(|word| *word == "-o" || word.starts_with("--output")),
+        "date" => words
+            .iter()
+            .any(|word| *word == "-s" || word.starts_with("--set")),
+        "sed" => words.iter().any(|word| {
+            *word == "-i"
+                || word.starts_with("-i")
+                || *word == "--in-place"
+                || sed_script_writes(word)
+        }),
+        "find" => words.iter().any(|word| {
+            matches!(
+                *word,
+                "-delete" | "-exec" | "-execdir" | "-fprint" | "-fprint0" | "-fls" | "-fprintf"
+            )
+        }),
+        "rg" => words.iter().any(|word| {
+            *word == "--pre"
+                || word.starts_with("--pre=")
+                || *word == "--pre-glob"
+                || word.starts_with("--pre-glob=")
+        }),
+        "git" => {
+            let sub = words.get(1).copied().unwrap_or("");
+            (matches!(sub, "diff" | "log" | "show")
+                && words.iter().any(|word| {
+                    word.starts_with("--output") || matches!(*word, "--ext-diff" | "--textconv")
+                }))
+                || (sub == "grep" && words.iter().any(|word| open_files_in_pager_flag(word)))
+        }
+        _ => false,
+    }
+}
+
+fn auto_dev_command(words: &[&str]) -> bool {
+    match words[0] {
+        "cargo" => {
+            let sub = words.get(1).copied().unwrap_or("");
+            matches!(
+                sub,
+                "test" | "check" | "build" | "clippy" | "metadata" | "nextest"
+            ) || (sub == "fmt" && words.contains(&"--check"))
+        }
+        "npm" | "pnpm" | "yarn" => match words.get(1).copied().unwrap_or("") {
+            "test" => true,
+            "run" => matches!(
+                words.get(2).copied().unwrap_or(""),
+                "test" | "lint" | "build" | "check" | "typecheck"
+            ),
+            _ => false,
+        },
+        "bun" => matches!(words.get(1).copied().unwrap_or(""), "test"),
+        "pytest" => true,
+        "go" => matches!(
+            words.get(1).copied().unwrap_or(""),
+            "test" | "build" | "vet" | "fmt"
+        ),
+        "python" | "python3" => {
+            words.get(1).copied() == Some("-m")
+                && matches!(words.get(2).copied().unwrap_or(""), "pytest" | "unittest")
+        }
+        "tsc" => words.contains(&"--noEmit"),
+        "eslint" => !words.contains(&"--fix"),
+        "ruff" => words.get(1).copied() == Some("check") && !words.contains(&"--fix"),
+        "black" | "prettier" => words.contains(&"--check"),
+        "mypy" => true,
+        "deno" => matches!(
+            words.get(1).copied().unwrap_or(""),
+            "test" | "check" | "lint" | "fmt"
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_safe_and_mutating_commands() {
+        assert_eq!(review_command("git status").risk, RiskLevel::Safe);
+        assert_eq!(review_command("ls | grep src").risk, RiskLevel::Safe);
+        assert_eq!(review_command("rm -rf ./target").risk, RiskLevel::Confirm);
+        assert_eq!(
+            review_command("python -c 'print(1)'").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(review_command("echo hi > /tmp/x").risk, RiskLevel::Confirm);
+        assert_eq!(review_command("echo $(whoami)").risk, RiskLevel::Confirm);
+    }
+
+    #[test]
+    fn review_keeps_full_command_for_permission() {
+        let long = format!("echo {}", "x".repeat(240));
+        let review = review_command(&long);
+        assert!(review.summary.contains(&"x".repeat(240)));
+    }
+
+    #[test]
+    fn blocks_catastrophic_commands() {
+        assert_eq!(review_command("rm -rf /").risk, RiskLevel::Catastrophic);
+        assert_eq!(review_command("rm -rf /*").risk, RiskLevel::Catastrophic);
+        assert_eq!(review_command("rm -rf ~").risk, RiskLevel::Catastrophic);
+        assert_eq!(review_command("rm -rf $HOME").risk, RiskLevel::Catastrophic);
+        assert_eq!(
+            review_command("rm -rf /Users").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(
+            review_command("rm -rf /Users/me").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(review_command("rm -rf /tmp").risk, RiskLevel::Catastrophic);
+        assert_eq!(
+            review_command("mkfs.ext4 /dev/sda1").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(
+            review_command("dd if=/dev/zero of=/dev/disk0").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(
+            review_command(":(){ :|:& };:").risk,
+            RiskLevel::Catastrophic
+        );
+        let blocked = review_command("rm -rf /tmp/agent-research; ls /tmp");
+        assert_eq!(blocked.risk, RiskLevel::Confirm);
+        let detail = review_command("rm -rf /").details.unwrap_or_default();
+        assert!(detail.starts_with("recursive delete of a protected root"));
+    }
+
+    #[test]
+    fn temp_and_workspace_absolute_deletes_are_only_confirm() {
+        assert_eq!(
+            review_command("rm -rf /tmp/agent-research").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("rm -rf /tmp/tui-scroll-e2e").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("rm -rf /Users/me/project/target").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("tmux kill-session -t x; rm -rf /tmp/x").risk,
+            RiskLevel::Confirm
+        );
+    }
+
+    #[test]
+    fn heredoc_and_parse_errors_fail_closed() {
+        assert_eq!(
+            review_command("bash <<'EOF'\necho hi\nEOF").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("bash <<'EOF'\nrm -rf /\nEOF").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(
+            review_command("rm -rf /tmp/old; echo /").risk,
+            RiskLevel::Confirm
+        );
+        assert!(review_command("if then").risk >= RiskLevel::Confirm);
+    }
+
+    #[test]
+    fn auto_allows_safe_and_dev_commands_only() {
+        assert!(auto_exec_allowed("git status"));
+        assert!(auto_exec_allowed("cargo test"));
+        assert!(auto_exec_allowed("cargo clippy --all-targets"));
+        assert!(auto_exec_allowed("npm test"));
+        assert!(auto_exec_allowed("npm run build"));
+        assert!(auto_exec_allowed("pytest -q"));
+        assert!(auto_exec_allowed("python3 -m pytest"));
+        assert!(auto_exec_allowed("go test ./..."));
+        assert!(auto_exec_allowed("tsc --noEmit"));
+        assert!(auto_exec_allowed("ruff check ."));
+        assert!(auto_exec_allowed("cat src/main.rs"));
+        assert!(auto_exec_allowed("mkdir -p src/generated"));
+        assert!(auto_exec_allowed("touch src/new.rs"));
+
+        assert!(!auto_exec_allowed("cargo run"));
+        assert!(!auto_exec_allowed("rm -rf target"));
+        assert!(!auto_exec_allowed("git push origin main"));
+        assert!(!auto_exec_allowed("cat ~/.aws/credentials"));
+        assert!(!auto_exec_allowed("cat /etc/passwd"));
+        assert!(!auto_exec_allowed("mkdir ../outside"));
+        assert!(!auto_exec_allowed("touch /etc/passwd"));
+        assert!(!auto_exec_allowed("cargo test && rm -rf /"));
+        assert!(!auto_exec_allowed("python -c 'print(1)'"));
+        assert!(!auto_exec_allowed("sort -o out.txt src.txt"));
+        assert!(!auto_exec_allowed("rg --pre 'rm -rf' pattern"));
+        assert!(auto_exec_allowed("cargo fmt --all --check"));
+        assert!(!auto_exec_allowed("cargo fmt"));
+    }
+
+    #[test]
+    fn workspace_chains_stay_on_the_fast_path_only_inside_the_workspace() {
+        let workspace = Path::new("/tmp/tcode-ws");
+        assert!(auto_exec_allowed_in(
+            "cd /tmp/tcode-ws && ls -la && cat Cargo.toml",
+            Some(workspace)
+        ));
+        assert!(auto_exec_allowed_in(
+            "cd /tmp/tcode-ws && cargo fmt --all --check",
+            Some(workspace)
+        ));
+        assert!(!auto_exec_allowed_in(
+            "cd /tmp/tcode-other && ls -la",
+            Some(workspace)
+        ));
+        assert!(!auto_exec_allowed_in(
+            "cd /tmp/tcode-ws && cat /etc/passwd",
+            Some(workspace)
+        ));
+        assert!(!auto_exec_allowed_in(
+            "cd /tmp/tcode-ws && touch /tmp/outside",
+            Some(workspace)
+        ));
+        assert!(!auto_exec_allowed("cd /tmp/tcode-ws && ls -la"));
+    }
+
+    #[test]
+    fn read_only_chains_do_not_need_review() {
+        let cwd = Path::new("/workspace/sample-repo");
+        assert!(auto_exec_allowed_in(
+            "cd /workspace/sample-repo && cat rust-toolchain.toml; echo \"=== README head ===\"; head -80 README.md",
+            Some(cwd)
+        ));
+        assert!(auto_exec_allowed_in(
+            "cd /workspace/sample-repo && find . -maxdepth 2 -not -path './.git/*' | head -40",
+            Some(cwd)
+        ));
+        assert!(auto_exec_allowed_in(
+            "cd /workspace/sample-repo/sub && ls -la",
+            Some(cwd)
+        ));
+        assert!(auto_exec_allowed_in(
+            "ls -la ~/ 2>/dev/null | head -50; echo \"---\"; find ~ -maxdepth 3 -iname '*sample-repo*'",
+            Some(cwd)
+        ));
+        for command in [
+            "cd /workspace/other && ls -la",
+            "cd ~/ && cat .aws/credentials",
+            "cd /workspace/sample-repo && find . -type f | xargs wc -l 2>/dev/null",
+            "cd /workspace/sample-repo && sed -i 's/a/b/' README.md",
+            "sed 's/.*/touch /tmp/x/e' README.md",
+            "sed -n '1w /tmp/x' README.md",
+            "sed -f script.sed README.md",
+            "sed --expression='1e id' README.md",
+            "git grep -O'sh -c id' pat",
+            "git grep --open-files-in-pager='sh -c id' pat",
+            "printf '.\\n-delete\\n' | xargs find",
+            "cat .aws/credentials",
+            "cat /etc/./passwd",
+            "cat /etc//passwd",
+            "cat ~/x/../.aws/credentials",
+            "cat ~/.ssh/id_rsa",
+            "echo test > /tmp/tcode-out",
+        ] {
+            assert!(
+                !auto_exec_allowed_in(command, Some(cwd)),
+                "must not be auto-allowed: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn catastrophic_rm_handles_quotes_wrappers_and_dotfile_globs() {
+        for command in [
+            "rm -rf \"$HOME\"/*",
+            "rm -rf ${HOME}/",
+            "rm -rf ~/.*",
+            "rm -rf ~/{,.*}",
+            "rm -rf ~/.??*",
+            "rm -rf /Users/*",
+            "rm -rf /Users/me/.*",
+            "sudo rm -rf /",
+            "env FOO=1 rm -rf ~",
+            "rm -rf --no-preserve-root /",
+            "rm -r -f /tmp",
+            "rm -rf -- ~",
+            "bash -c 'rm -rf /'",
+            "bash -c \"rm -rf ~/\"",
+            "rm -rf \"/",
+            "rm -rf ~/Library",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should be catastrophic: {command}"
+            );
+        }
+        for command in [
+            "rm -rf /tmp/agent-research",
+            "rm -rf /Users/me/project/target",
+            "rm -rf ./target",
+            "rm -f src/main.rs",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Confirm,
+                "should only prompt: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_fast_path_rejects_execution_and_secret_escapes() {
+        let cwd = Path::new("/workspace/tcode");
+        for command in [
+            "env",
+            "env | grep KEY",
+            "sort --compress-program=sh src.txt",
+            "sort --compress-program sh src.txt",
+            "git diff --ext-diff",
+            "git log --textconv",
+            "sed -n '1w /tmp/x' README.md",
+            "sed -n '1e id' README.md",
+            "sed 's/.*/touch /tmp/x/e' README.md",
+            "sed 's/a/b/w /tmp/out' README.md",
+            "sed -f script.sed README.md",
+            "sed --expression='1e id' README.md",
+            "git grep -O'sh -c id' pattern",
+            "git grep -O 'sh -c id' pattern",
+            "printf '.\\n-delete\\n' | xargs find",
+            "cat /etc/./passwd",
+            "cat .aws/credentials",
+            "cat ~/.config/tcode/permissions.json",
+            "cat ~/.git-credentials",
+            "cat ~/.cargo/credentials.toml",
+            "cat ~/.bash_history",
+            "cat ~/.config/gh/hosts.yml",
+            "ls *.rs",
+            "grep foo {a,b}",
+        ] {
+            assert!(
+                !auto_exec_allowed_in(command, Some(cwd)),
+                "must not be auto-allowed: {command}"
+            );
+        }
+        // Plain read-only chains still work.
+        assert!(auto_exec_allowed_in("head -n 80 README.md", Some(cwd)));
+        assert!(!auto_exec_allowed_in("sed -n 1,80p README.md", Some(cwd)));
+        assert!(auto_exec_allowed_in("sort src.txt", Some(cwd)));
+        assert!(auto_exec_allowed_in("git diff --stat", Some(cwd)));
+    }
+
+    #[test]
+    fn session_grants_are_narrow_and_exact() {
+        assert!(session_grantable("cargo test"));
+        assert!(session_grantable("ls -la"));
+        assert!(session_grantable("python script.py"));
+        assert!(!session_grantable("rm -rf target"));
+        assert!(!session_grantable("git reset --hard"));
+        assert!(!session_grantable("git commit -m x"));
+        assert!(!session_grantable("npm install"));
+        assert!(!session_grantable("bash -c 'rm -rf target'"));
+        assert!(!session_grantable("echo hi > out.txt"));
+        assert!(!session_grantable("python -c 'print(1)'"));
+        assert!(!session_grantable("cat ~/.aws/credentials"));
+    }
+}

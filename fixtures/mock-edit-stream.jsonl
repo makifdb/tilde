@@ -1,0 +1,6 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"edit","arguments":"{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"hello\",\"newText\":\"world\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

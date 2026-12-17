@@ -1,0 +1,14 @@
+{
+  "suite": "task_eval",
+  "mode": "deepseek",
+  "model": "deepseek-flash",
+  "date": "2026-12-14",
+  "tasks": 50,
+  "passed": 50,
+  "failed": 0,
+  "skipped": 0,
+  "elapsed_seconds": 209,
+  "max_turns": 16,
+  "command": "./scripts/eval_tasks.sh deepseek deepseek-flash",
+  "notes": "Real-model run with the local DeepSeek credential exported into the shell for one run; no keys are stored in the artifact."
+}

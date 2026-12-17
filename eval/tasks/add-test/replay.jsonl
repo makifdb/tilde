@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"    value * 2\\n}\",\"newText\":\"    value * 2\\n}\\n\\n#[cfg(test)]\\nmod tests {\\n    #[test]\\n    fn doubles() {\\n        assert_eq!(super::double(21), 42);\\n    }\\n}\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_test","name":"bash","arguments":"{\"command\":\"cargo test --quiet\",\"timeout_ms\":120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"added test"}
+{"Done":{"stop":"stop"}}

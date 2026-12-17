@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"hello.sh\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"hello.sh\",\"edits\":[{\"oldText\":\"echo hi\",\"newText\":\"echo hello\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_run","name":"bash","arguments":"{\"command\":\"bash hello.sh\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed shell output"}
+{"Done":{"stop":"stop"}}

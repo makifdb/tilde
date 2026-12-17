@@ -1,0 +1,40 @@
+{
+  "phase": "Phase 1t (TUI model selector + deepseek-flash default)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12290256,
+    "release_size_bytes": 9980960
+  },
+  "tcode": {
+    "wrapper": "~/.local/bin/tcode",
+    "default_model": "deepseek-flash",
+    "model_override_env": "TCODE_MODEL",
+    "provider": "deepseek",
+    "api_key_source": "macOS Keychain tcode-deepseek"
+  },
+  "tui_model_selector": {
+    "command": "/model <id>",
+    "show": "/model",
+    "examples": ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
+    "next_turn": true
+  },
+  "smoke": {
+    "command": "env -u DEEPSEEK_API_KEY ~/.local/bin/tcode",
+    "sequence": ["/model", "/model deepseek-chat", "/model deepseek-flash", "Reply with exactly: flash-ui-pong"],
+    "result": "flash-ui-pong",
+    "statusline": "deepseek-flash ready · 1073 in / 5 out / 896 cached",
+    "pass": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "69 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "tcode_no_env_smoke": "pass",
+    "tui_model_switch": "pass"
+  }
+}

@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"oldText\":\"sum(values[0])\",\"newText\":\"sum(values)\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"python3 -c 'from app import total; assert total(1, 2, 3) == 6'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"summed all arguments"}
+{"Done":{"stop":"stop"}}

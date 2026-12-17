@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"config.toml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"config.toml\",\"edits\":[{\"oldText\":\"port = 3000\\n\\n[server]\\nhost = \\\"localhost\\\"\",\"newText\":\"port = 3000\\nhost = \\\"localhost\\\"\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"python3 -c 'import tomllib; data = tomllib.load(open(\\\"config.toml\\\", \\\"rb\\\")); assert data[\\\"server\\\"][\\\"port\\\"] == 3000 and data[\\\"server\\\"][\\\"host\\\"] == \\\"localhost\\\"'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"merged toml table"}
+{"Done":{"stop":"stop"}}

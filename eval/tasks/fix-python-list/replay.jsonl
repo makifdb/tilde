@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.py\",\"edits\":[{\"oldText\":\"    return list(set(items))\",\"newText\":\"    seen = set()\\n    result = []\\n    for item in items:\\n        if item not in seen:\\n            seen.add(item)\\n            result.append(item)\\n    return result\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"python3 -c 'from app import unique; assert unique([3, 1, 3, 2, 1]) == [3, 1, 2]'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed list order"}
+{"Done":{"stop":"stop"}}

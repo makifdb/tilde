@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"bash","arguments":"{\"command\":\"printf tool-ran\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

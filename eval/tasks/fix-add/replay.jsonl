@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_read","name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_edit","name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"a - b\",\"newText\":\"a + b\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_test","name":"bash","arguments":"{\"command\":\"cargo test --quiet\",\"timeout_ms\":120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"fixed and verified"}
+{"Done":{"stop":"stop"}}

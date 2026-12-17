@@ -1,0 +1,27 @@
+{
+  "phase": "Phase 2f (darker user blocks, bordered composer)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12356912,
+    "release_size_bytes": 10014096
+  },
+  "ui": {
+    "user_background": "ANSI 48;5;235, darker than 48;5;8",
+    "full_line": "each user line is padded at draw time so the background reaches the line end",
+    "composer": "bordered input frame, no background fill",
+    "cursor": "inside the bordered input frame",
+    "ansi_verified": "48;5;235 user background"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "78 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "dark_user_bg_smoke": "pass",
+    "bordered_composer_smoke": "pass"
+  }
+}

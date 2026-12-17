@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"app.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"app.js\",\"edits\":[{\"oldText\":\"function triple(value) {\\n  return value * 3;\\n}\",\"newText\":\"function triple(value) {\\n  return value * 3;\\n}\\n\\nmodule.exports = { triple };\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"t","name":"bash","arguments":"{\"command\":\"node -e 'const { triple } = require(\\\"./app.js\\\"); if (triple(4) !== 12) process.exit(1);'\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"exported triple"}
+{"Done":{"stop":"stop"}}

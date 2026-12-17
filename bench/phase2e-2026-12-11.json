@@ -1,0 +1,27 @@
+{
+  "phase": "Phase 2e (Claude-style user blocks)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12356928,
+    "release_size_bytes": 10014112
+  },
+  "ui": {
+    "user_message_background": "ANSI 48;5;8 (DarkGray), white text",
+    "composer_background": "same block background; cyan › prompt",
+    "wrapping": "first line ›, continuation lines two-space indent",
+    "padding": "each user line padded to the full width so the block is continuous",
+    "ansi_verified": "48;5;8 background + 38;5;15 foreground"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "78 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "user_message_padding_test": "pass",
+    "ansi_capture": "pass"
+  }
+}

@@ -1,0 +1,1151 @@
+//! Online model catalog refresh (models.dev v2 shards + OpenRouter), with
+//! ETag/304 handling, hash verification, disk cache and bundled fallback.
+
+use crate::openrouter::{catalog_models, parse_models};
+use crate::retry::{parse_retry_after, RetryPolicy};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tcode_core::catalog::{
+    apply_override_files, load_catalog_cache, load_catalog_snapshot, merge_provider_models,
+    now_secs, save_catalog_cache, CatalogCache, CatalogOptions,
+};
+use tcode_core::{
+    bundled_models, set_catalog_snapshot, CatalogMeta, CatalogSnapshot, ModelInfo, ModelPricing,
+};
+
+/// (models.dev provider id, tcode provider kind)
+const BASE_PROVIDERS: [(&str, &str); 4] = [
+    ("deepseek", "deepseek"),
+    ("openai", "openai"),
+    ("anthropic", "anthropic"),
+    ("google", "gemini"),
+];
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Outcome of a refresh attempt, so callers stop reconstructing the state from
+/// two boolean flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogRefreshOutcome {
+    /// At least one model list changed (or a provider shard was downloaded fresh).
+    Updated,
+    /// The refresh was revalidated (304, or offline mode) and nothing changed.
+    Unchanged,
+    /// Nothing usable came back; the snapshot stays on cache/bundled data.
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogRefreshReport {
+    pub snapshot: CatalogSnapshot,
+    pub outcome: CatalogRefreshOutcome,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ModelsDevIndex {
+    #[serde(default)]
+    providers: BTreeMap<String, ModelsDevIndexEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ModelsDevIndexEntry {
+    #[serde(default)]
+    hash: String,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    doc: Option<String>,
+}
+
+use serde::Deserialize;
+
+enum GetResult {
+    NotModified,
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+enum GetError {
+    Retryable {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    Terminal(String),
+}
+
+struct CatalogClient {
+    client: reqwest::Client,
+    timeout: Duration,
+}
+
+impl CatalogClient {
+    fn new(timeout: Duration) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("tcode/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { client, timeout })
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<GetResult, String> {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(2),
+            ..RetryPolicy::default()
+        };
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.get_once(url, etag, max_bytes).await {
+                Ok(result) => return Ok(result),
+                Err(GetError::Terminal(message)) => return Err(message),
+                Err(GetError::Retryable {
+                    message,
+                    retry_after,
+                }) => {
+                    if attempt >= policy.max_attempts {
+                        return Err(message);
+                    }
+                    let delay = policy.wait_before(attempt, retry_after);
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    async fn get_once(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<GetResult, GetError> {
+        let mut request = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(etag) = etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let timeout = self.timeout;
+        let future = async {
+            let response = request.send().await.map_err(|error| GetError::Retryable {
+                message: format!("{url}: request failed: {error}"),
+                retry_after: None,
+            })?;
+            let status = response.status();
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok(GetResult::NotModified);
+            }
+            if status.as_u16() == 429 || status.is_server_error() {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_retry_after);
+                return Err(GetError::Retryable {
+                    message: format!("{url}: HTTP {status}"),
+                    retry_after,
+                });
+            }
+            if !status.is_success() {
+                return Err(GetError::Terminal(format!("{url}: HTTP {status}")));
+            }
+            if let Some(length) = response.content_length() {
+                if length > max_bytes as u64 {
+                    return Err(GetError::Terminal(format!(
+                        "{url}: response too large ({length} bytes)"
+                    )));
+                }
+            }
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| GetError::Retryable {
+                    message: format!("{url}: cannot read body: {error}"),
+                    retry_after: None,
+                })?;
+            if bytes.len() > max_bytes {
+                return Err(GetError::Terminal(format!(
+                    "{url}: response too large ({} bytes)",
+                    bytes.len()
+                )));
+            }
+            Ok(GetResult::Body {
+                bytes: bytes.to_vec(),
+                etag,
+            })
+        };
+        match tokio::time::timeout(timeout, future).await {
+            Ok(result) => result,
+            Err(_) => Err(GetError::Retryable {
+                message: format!("{url}: request timed out after {}s", timeout.as_secs()),
+                retry_after: None,
+            }),
+        }
+    }
+}
+
+fn parse_index(bytes: &[u8]) -> Result<ModelsDevIndex, String> {
+    serde_json::from_slice(bytes).map_err(|error| format!("invalid JSON: {error}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn verify_shard(provider: &str, bytes: &[u8], entry: &ModelsDevIndexEntry) -> Result<(), String> {
+    if entry.hash.is_empty() {
+        return Err(format!("{provider} index entry has no hash"));
+    }
+    if entry.bytes > 0 && bytes.len() as u64 != entry.bytes {
+        return Err(format!(
+            "{provider} shard size mismatch: expected {} bytes, got {}",
+            entry.bytes,
+            bytes.len()
+        ));
+    }
+    let expected = entry.hash.to_ascii_lowercase();
+    let actual = sha256_hex(bytes);
+    if !actual.starts_with(&expected) {
+        return Err(format!(
+            "{provider} shard hash mismatch: expected prefix {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+fn opt_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+fn model_pricing(cost: Option<&serde_json::Value>) -> ModelPricing {
+    let text = cost.and_then(|cost| cost.get("text"));
+    let input = text
+        .and_then(|text| text.pointer("/input/price"))
+        .and_then(|value| opt_f64(Some(value)))
+        .unwrap_or(0.0);
+    let cached_input = text
+        .and_then(|text| text.pointer("/input/cache/read"))
+        .and_then(|value| opt_f64(Some(value)))
+        .unwrap_or(0.0);
+    let output = text
+        .and_then(|text| text.pointer("/output/price"))
+        .and_then(|value| opt_f64(Some(value)))
+        .unwrap_or(0.0);
+    ModelPricing {
+        input,
+        cached_input,
+        output,
+    }
+}
+
+fn peak_pricing(cost: Option<&serde_json::Value>, off_peak: ModelPricing) -> ModelPricing {
+    let factor = cost
+        .and_then(|cost| cost.get("multipliers"))
+        .and_then(|value| value.as_array())
+        .and_then(|list| {
+            list.iter()
+                .find_map(|entry| entry.get("factor").and_then(|value| value.as_f64()))
+        })
+        .unwrap_or(1.0);
+    if factor > 0.0 && (factor - 1.0).abs() > f64::EPSILON {
+        off_peak.scaled(factor)
+    } else {
+        off_peak
+    }
+}
+
+/// Parses one models.dev v2 provider shard into catalog entries.
+pub fn parse_models_dev_provider(
+    provider_id: &str,
+    bytes: &[u8],
+    fallback_doc: &str,
+) -> Result<Vec<ModelInfo>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid JSON: {error}"))?;
+    let doc = value
+        .get("doc")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback_doc);
+    let models = value
+        .get("models")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "provider shard has no models object".to_string())?;
+    let mut out = Vec::new();
+    for (key, model) in models {
+        if model.get("type").and_then(serde_json::Value::as_str) != Some("chat") {
+            continue;
+        }
+        let id = model
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(key)
+            .to_string();
+        let name = model
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&id)
+            .to_string();
+        let context_window = model
+            .pointer("/limit/context")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                model
+                    .pointer("/limit/input")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or(0);
+        let max_output_tokens = model
+            .pointer("/limit/output")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let modalities: Vec<&str> = model
+            .pointer("/modalities/input")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let supports_vision = modalities.iter().any(|mode| mode.starts_with("image"));
+        let supports_pdf = modalities
+            .iter()
+            .any(|mode| *mode == "application/pdf" || *mode == "pdf");
+        let supports_tools = model
+            .pointer("/capabilities/tools/supported")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let reasoning = model.pointer("/capabilities/reasoning");
+        let reasoning_supported = reasoning
+            .and_then(|reasoning| reasoning.get("supported"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let effort_levels: Vec<String> = if reasoning_supported {
+            reasoning
+                .and_then(|reasoning| reasoning.get("effort"))
+                .and_then(serde_json::Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let default_effort = if reasoning_supported {
+            reasoning
+                .and_then(|reasoning| reasoning.get("default"))
+                .and_then(|default| default.get("value"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let cost = model.get("cost");
+        let off_peak = model_pricing(cost);
+        let peak = peak_pricing(cost, off_peak);
+        let status = model
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .filter(|status| !status.is_empty())
+            .map(str::to_string);
+        let updated = model
+            .get("last_updated")
+            .or_else(|| model.get("release_date"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push(ModelInfo {
+            provider: provider_id.to_string(),
+            id,
+            name,
+            context_window,
+            max_output_tokens,
+            supports_tools,
+            supports_vision,
+            supports_pdf,
+            off_peak,
+            peak,
+            effort_levels,
+            default_effort,
+            source: doc.to_string(),
+            updated,
+            status,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+fn base_models(cached: Option<&CatalogCache>) -> Vec<ModelInfo> {
+    let bundled = bundled_models();
+    match cached {
+        Some(cache) if !cache.models.is_empty() => {
+            let providers: BTreeMap<String, ()> = cache
+                .models
+                .iter()
+                .map(|model| (model.provider.clone(), ()))
+                .collect();
+            let list: Vec<String> = providers.into_keys().collect();
+            merge_provider_models(&bundled, &cache.models, &list)
+        }
+        _ => bundled,
+    }
+}
+
+fn cached_models_for(cached: Option<&CatalogCache>, provider: &str) -> Vec<ModelInfo> {
+    cached
+        .map(|cache| {
+            cache
+                .models
+                .iter()
+                .filter(|model| model.provider == provider)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+enum OpenRouterFetch {
+    NotModified,
+    Body {
+        models: Vec<ModelInfo>,
+        etag: Option<String>,
+    },
+}
+
+async fn fetch_openrouter(
+    client: &CatalogClient,
+    base_url: &str,
+    etag: Option<&str>,
+) -> Result<OpenRouterFetch, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    match client.get(&url, etag, MAX_BODY_BYTES).await? {
+        GetResult::NotModified => Ok(OpenRouterFetch::NotModified),
+        GetResult::Body { bytes, etag } => {
+            let text = String::from_utf8(bytes)
+                .map_err(|error| format!("openrouter catalog is not UTF-8: {error}"))?;
+            let remote = parse_models(&text)?;
+            let models = catalog_models(&remote, base_url);
+            Ok(OpenRouterFetch::Body { models, etag })
+        }
+    }
+}
+
+/// Fetches the latest catalog but does not install it globally.
+pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshReport {
+    if options.offline {
+        let mut snapshot = load_catalog_snapshot(options);
+        snapshot.meta.offline = true;
+        return CatalogRefreshReport {
+            snapshot,
+            outcome: CatalogRefreshOutcome::Unchanged,
+            errors: Vec::new(),
+        };
+    }
+
+    let mut errors = Vec::new();
+    let cached = match load_catalog_cache(&options.cache_path) {
+        Ok(cache) => cache,
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    };
+    let client = match CatalogClient::new(REQUEST_TIMEOUT) {
+        Ok(client) => client,
+        Err(error) => {
+            let mut snapshot = load_catalog_snapshot(options);
+            snapshot
+                .meta
+                .errors
+                .push(format!("catalog client: {error}"));
+            return CatalogRefreshReport {
+                snapshot,
+                outcome: CatalogRefreshOutcome::Failed,
+                errors: vec![format!("catalog client: {error}")],
+            };
+        }
+    };
+
+    let mut fetched_providers: Vec<String> = Vec::new();
+    let mut fetched_models: Vec<ModelInfo> = Vec::new();
+    let mut shard_etags = cached
+        .as_ref()
+        .map(|cache| cache.shard_etags.clone())
+        .unwrap_or_default();
+    let mut index_etag = cached.as_ref().and_then(|cache| cache.index_etag.clone());
+    let mut openrouter_etag = cached
+        .as_ref()
+        .and_then(|cache| cache.openrouter_etag.clone());
+    let mut models_dev_changed = false;
+    let mut models_dev_updated = false;
+    let base_url = options.models_dev_url.trim_end_matches('/');
+    let have_cached_base = BASE_PROVIDERS.iter().all(|(_, local)| {
+        cached
+            .as_ref()
+            .is_some_and(|cache| cache.models.iter().any(|model| model.provider == *local))
+    });
+    let index_url = format!("{base_url}/index.json");
+    let index_etag_to_send = if have_cached_base {
+        index_etag.as_deref()
+    } else {
+        None
+    };
+    match client
+        .get(&index_url, index_etag_to_send, MAX_BODY_BYTES)
+        .await
+    {
+        Ok(GetResult::NotModified) => {
+            models_dev_updated = true;
+        }
+        Ok(GetResult::Body { bytes, etag }) => {
+            if let Some(etag) = etag {
+                index_etag = Some(etag);
+            }
+            match parse_index(&bytes) {
+                Ok(index) => {
+                    models_dev_updated = true;
+                    for (remote, local) in BASE_PROVIDERS {
+                        let Some(entry) = index.providers.get(remote) else {
+                            errors.push(format!("models.dev index has no {remote} provider entry"));
+                            continue;
+                        };
+                        let cached_models = cached_models_for(cached.as_ref(), local);
+                        let shard_etag = if cached_models.is_empty() {
+                            None
+                        } else {
+                            shard_etags.get(remote).map(String::as_str)
+                        };
+                        let shard_url = format!("{base_url}/providers/{remote}.json");
+                        match client.get(&shard_url, shard_etag, MAX_BODY_BYTES).await {
+                            Ok(GetResult::NotModified) => {
+                                if cached_models.is_empty() {
+                                    errors.push(format!(
+                                        "{remote} shard returned 304 without cached models"
+                                    ));
+                                    continue;
+                                }
+                                fetched_providers.push(local.to_string());
+                                fetched_models.extend(cached_models);
+                            }
+                            Ok(GetResult::Body { bytes, etag }) => {
+                                if let Err(error) = verify_shard(remote, &bytes, entry) {
+                                    errors.push(error);
+                                    continue;
+                                }
+                                let doc = entry.doc.as_deref().unwrap_or("");
+                                match parse_models_dev_provider(local, &bytes, doc) {
+                                    Ok(models) => {
+                                        if let Some(etag) = etag {
+                                            shard_etags.insert(remote.to_string(), etag);
+                                        }
+                                        models_dev_changed = true;
+                                        fetched_providers.push(local.to_string());
+                                        fetched_models.extend(models);
+                                    }
+                                    Err(error) => {
+                                        errors.push(format!("{remote} shard: {error}"));
+                                    }
+                                }
+                            }
+                            Err(error) => errors.push(format!("{remote} shard: {error}")),
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("models.dev index: {error}")),
+            }
+        }
+        Err(error) => errors.push(format!("models.dev index: {error}")),
+    }
+
+    let mut openrouter_changed = false;
+    let mut openrouter_updated = false;
+    if let Some(base) = &options.openrouter_base_url {
+        let cached_openrouter = cached_models_for(cached.as_ref(), "openrouter");
+        let etag_to_send = if cached_openrouter.is_empty() {
+            None
+        } else {
+            openrouter_etag.as_deref()
+        };
+        match fetch_openrouter(&client, base, etag_to_send).await {
+            Ok(OpenRouterFetch::NotModified) => {
+                if cached_openrouter.is_empty() {
+                    errors.push("openrouter returned 304 without cached models".to_string());
+                } else {
+                    openrouter_updated = true;
+                    fetched_providers.push("openrouter".to_string());
+                    fetched_models.extend(cached_openrouter);
+                }
+            }
+            Ok(OpenRouterFetch::Body { models, etag }) => {
+                if let Some(etag) = etag {
+                    openrouter_etag = Some(etag);
+                }
+                fetched_providers.push("openrouter".to_string());
+                fetched_models.extend(models);
+                openrouter_changed = true;
+                openrouter_updated = true;
+            }
+            Err(error) => errors.push(format!("openrouter catalog: {error}")),
+        }
+    }
+
+    let remote_updated = models_dev_updated || openrouter_updated;
+    let changed = models_dev_changed || openrouter_changed;
+    if !remote_updated {
+        let mut snapshot = load_catalog_snapshot(options);
+        snapshot.meta.errors.extend(errors.clone());
+        return CatalogRefreshReport {
+            snapshot,
+            outcome: CatalogRefreshOutcome::Failed,
+            errors,
+        };
+    }
+
+    let base = base_models(cached.as_ref());
+    let merged = merge_provider_models(&base, &fetched_models, &fetched_providers);
+    let source = if options.openrouter_base_url.is_some()
+        || merged.iter().any(|model| model.provider == "openrouter")
+    {
+        "models.dev+openrouter"
+    } else {
+        "models.dev"
+    };
+    let now = now_secs();
+    let cache = CatalogCache::new(
+        now,
+        index_etag,
+        shard_etags,
+        openrouter_etag,
+        source.to_string(),
+        merged.clone(),
+    );
+    if let Err(error) = save_catalog_cache(&options.cache_path, &cache) {
+        errors.push(error);
+    }
+    let mut models = merged;
+    let mut meta = CatalogMeta {
+        source: source.to_string(),
+        fetched_at: Some(now),
+        offline: false,
+        stale: false,
+        cache_path: Some(options.cache_path.display().to_string()),
+        errors: errors.clone(),
+        ..CatalogMeta::default()
+    };
+    apply_override_files(&mut models, options, &mut meta);
+    models.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
+    let snapshot = CatalogSnapshot { models, meta };
+    CatalogRefreshReport {
+        snapshot,
+        // A revalidated refresh keeps the previous lists; partial errors are
+        // reported through `errors` without pretending the refresh failed.
+        outcome: if changed {
+            CatalogRefreshOutcome::Updated
+        } else {
+            CatalogRefreshOutcome::Unchanged
+        },
+        errors,
+    }
+}
+
+/// Fetches the latest catalog and installs it as the process-wide snapshot.
+pub async fn refresh_catalog(options: &CatalogOptions) -> CatalogRefreshReport {
+    let report = refresh_catalog_data(options).await;
+    set_catalog_snapshot(report.snapshot.clone());
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-provider-catalog-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const DEEPSEEK_SHARD: &str = r#"{
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "doc": "https://api-docs.deepseek.com/quick_start/pricing",
+      "env": ["DEEPSEEK_API_KEY"],
+      "models": {
+        "deepseek-flash": {
+          "id": "deepseek-flash",
+          "type": "chat",
+          "name": "DeepSeek V4.1 Flash 1214",
+          "last_updated": "2026-12-14",
+          "modalities": {"input": ["text", "image/jpeg", "application/pdf"], "output": ["text"]},
+          "capabilities": {
+            "tools": {"supported": true},
+            "reasoning": {"supported": true, "default": {"type": "effort", "value": "high"}, "toggle": true, "effort": ["low", "high", "max"]}
+          },
+          "limit": {"context": 1048576, "output": 393216},
+          "cost": {
+            "text": {
+              "input": {"price": 0.15, "cache": {"read": 0.003}},
+              "output": {"price": 0.6}
+            },
+            "multipliers": [{"when": {"utc_days": {"in": ["mon"]}}, "factor": 2}]
+          }
+        },
+        "old-model": {
+          "id": "old-model",
+          "type": "chat",
+          "name": "Old",
+          "status": "deprecated",
+          "modalities": {"input": ["text"], "output": ["text"]},
+          "capabilities": {"tools": {"supported": false}},
+          "limit": {"context": 128000, "output": 4096}
+        },
+        "embed": {
+          "id": "embed",
+          "type": "embedding",
+          "name": "Embedding",
+          "modalities": {"input": ["text"], "output": ["text"]},
+          "capabilities": {"tools": {"supported": false}}
+        }
+      }
+    }"#;
+
+    #[test]
+    fn parses_models_dev_shard_fields_and_multiplier_pricing() {
+        let models =
+            parse_models_dev_provider("deepseek", DEEPSEEK_SHARD.as_bytes(), "fallback").unwrap();
+        assert_eq!(models.len(), 2, "embedding model is skipped");
+        let flash = models.iter().find(|m| m.id == "deepseek-flash").unwrap();
+        assert_eq!(flash.provider, "deepseek");
+        assert_eq!(flash.name, "DeepSeek V4.1 Flash 1214");
+        assert_eq!(flash.context_window, 1_048_576);
+        assert_eq!(flash.max_output_tokens, 393_216);
+        assert!(flash.supports_tools);
+        assert!(flash.supports_vision);
+        assert!(flash.supports_pdf);
+        assert_eq!(flash.effort_levels, ["low", "high", "max"]);
+        assert_eq!(flash.default_effort.as_deref(), Some("high"));
+        assert_eq!(flash.off_peak.input, 0.15);
+        assert_eq!(flash.off_peak.cached_input, 0.003);
+        assert_eq!(flash.off_peak.output, 0.6);
+        assert_eq!(flash.peak.input, 0.30);
+        assert_eq!(flash.peak.output, 1.20);
+        assert_eq!(flash.updated, "2026-12-14");
+        assert_eq!(
+            flash.source,
+            "https://api-docs.deepseek.com/quick_start/pricing"
+        );
+        let old = models.iter().find(|m| m.id == "old-model").unwrap();
+        assert_eq!(old.status.as_deref(), Some("deprecated"));
+        assert!(!old.supports_tools);
+        assert_eq!(old.off_peak.input, 0.0);
+    }
+
+    #[test]
+    fn index_hash_validation_detects_size_and_digest_mismatch() {
+        let bytes = DEEPSEEK_SHARD.as_bytes();
+        let digest = sha256_hex(bytes);
+        let entry = ModelsDevIndexEntry {
+            hash: digest[..16].to_string(),
+            bytes: bytes.len() as u64,
+            doc: None,
+        };
+        assert!(verify_shard("deepseek", bytes, &entry).is_ok());
+        let bad_hash = ModelsDevIndexEntry {
+            hash: "0000000000000000".to_string(),
+            bytes: bytes.len() as u64,
+            doc: None,
+        };
+        assert!(verify_shard("deepseek", bytes, &bad_hash).is_err());
+        let bad_size = ModelsDevIndexEntry {
+            hash: digest[..16].to_string(),
+            bytes: bytes.len() as u64 + 1,
+            doc: None,
+        };
+        assert!(verify_shard("deepseek", bytes, &bad_size).is_err());
+    }
+
+    const INDEX_BODY: &str = r#"{
+      "version": 1,
+      "providers": {
+        "deepseek": {
+          "id": "deepseek",
+          "name": "DeepSeek",
+          "doc": "https://api-docs.deepseek.com/quick_start/pricing",
+          "hash": "PLACEHOLDER_HASH",
+          "bytes": PLACEHOLDER_BYTES,
+          "model_count": 3,
+          "types": ["chat"]
+        },
+        "openai": {
+          "id": "openai",
+          "name": "OpenAI",
+          "doc": "https://platform.openai.com/docs/models",
+          "hash": "PLACEHOLDER_HASH",
+          "bytes": PLACEHOLDER_BYTES,
+          "model_count": 3,
+          "types": ["chat"]
+        },
+        "anthropic": {
+          "id": "anthropic",
+          "name": "Anthropic",
+          "doc": "https://docs.anthropic.com",
+          "hash": "PLACEHOLDER_HASH",
+          "bytes": PLACEHOLDER_BYTES,
+          "model_count": 1,
+          "types": ["chat"]
+        },
+        "google": {
+          "id": "google",
+          "name": "Google",
+          "doc": "https://ai.google.dev",
+          "hash": "PLACEHOLDER_HASH",
+          "bytes": PLACEHOLDER_BYTES,
+          "model_count": 1,
+          "types": ["chat"]
+        }
+      }
+    }"#;
+
+    type MockResponse = (u16, Vec<(&'static str, String)>, String);
+
+    struct MockServer {
+        base_url: String,
+        handle: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    impl MockServer {
+        fn start(responses: Vec<MockResponse>, expect: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let responses = Mutex::new(responses.into_iter());
+            let handle = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for _ in 0..expect {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut buffer = [0u8; 16384];
+                    let read = socket.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let first_line = request.lines().next().unwrap_or("").to_string();
+                    seen.push(request);
+                    let (status, headers, body) = responses.lock().unwrap().next().unwrap_or((
+                        404,
+                        Vec::new(),
+                        String::new(),
+                    ));
+                    let reason = match status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
+                    for (name, value) in headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    if status != 304 {
+                        response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    }
+                    response.push_str("Connection: close\r\n\r\n");
+                    if status != 304 {
+                        response.push_str(&body);
+                    }
+                    let _ = socket.write_all(response.as_bytes());
+                    let _ = socket.flush();
+                    let _ = first_line;
+                }
+                seen
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                handle,
+            }
+        }
+    }
+
+    fn test_options(dir: &std::path::Path, base_url: String) -> CatalogOptions {
+        CatalogOptions {
+            models_dev_url: base_url,
+            openrouter_base_url: None,
+            ttl_secs: 60,
+            offline: false,
+            cache_path: dir.join("models.json"),
+            override_files: vec![dir.join("overrides.json")],
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_fetches_verifies_caches_and_revalidates_with_etag() {
+        let dir = temp_dir("refresh");
+        let shard_hash = sha256_hex(DEEPSEEK_SHARD.as_bytes());
+        let index_body = INDEX_BODY
+            .replace("PLACEHOLDER_HASH", &shard_hash[..16])
+            .replace("PLACEHOLDER_BYTES", &DEEPSEEK_SHARD.len().to_string());
+        let index_etag = "\"index-etag-1\"".to_string();
+        let shard_etag = "\"shard-etag-1\"".to_string();
+        let server = MockServer::start(
+            vec![
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", index_etag.clone()),
+                    ],
+                    index_body.clone(),
+                ),
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", shard_etag.clone()),
+                    ],
+                    DEEPSEEK_SHARD.to_string(),
+                ),
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", shard_etag.clone()),
+                    ],
+                    DEEPSEEK_SHARD.to_string(),
+                ),
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", shard_etag.clone()),
+                    ],
+                    DEEPSEEK_SHARD.to_string(),
+                ),
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", shard_etag.clone()),
+                    ],
+                    DEEPSEEK_SHARD.to_string(),
+                ),
+            ],
+            5,
+        );
+        let options = test_options(&dir, server.base_url.clone());
+        let report = refresh_catalog_data(&options).await;
+        let requests = server.handle.join().unwrap();
+        assert!(
+            requests[0].starts_with("GET /index.json "),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /providers/deepseek.json "),
+            "{}",
+            requests[1]
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.outcome, CatalogRefreshOutcome::Updated);
+        assert_eq!(report.snapshot.meta.source, "models.dev");
+        assert!(report
+            .snapshot
+            .models
+            .iter()
+            .any(|model| model.provider == "deepseek" && model.id == "deepseek-flash"));
+        let cache = load_catalog_cache(&options.cache_path).unwrap().unwrap();
+        assert_eq!(cache.index_etag.as_deref(), Some(index_etag.as_str()));
+        assert_eq!(
+            cache.shard_etags.get("deepseek").map(String::as_str),
+            Some(shard_etag.as_str())
+        );
+
+        // Second refresh: index 200, shards 304 -> cached models reused, no change.
+        let server = MockServer::start(
+            vec![
+                (
+                    200,
+                    vec![
+                        ("Content-Type", "application/json".to_string()),
+                        ("ETag", index_etag.clone()),
+                    ],
+                    index_body,
+                ),
+                (304, Vec::new(), String::new()),
+                (304, Vec::new(), String::new()),
+                (304, Vec::new(), String::new()),
+                (304, Vec::new(), String::new()),
+            ],
+            5,
+        );
+        let options = test_options(&dir, server.base_url.clone());
+        let report = refresh_catalog_data(&options).await;
+        let requests = server.handle.join().unwrap();
+        assert!(
+            requests[1]
+                .to_lowercase()
+                .contains("if-none-match: \"shard-etag-1\""),
+            "{}",
+            requests[1]
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.outcome, CatalogRefreshOutcome::Unchanged);
+        assert!(report
+            .snapshot
+            .models
+            .iter()
+            .any(|model| model.id == "deepseek-flash"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_bundled_fallback() {
+        let dir = temp_dir("failure");
+        let server = MockServer::start(
+            vec![
+                (500, Vec::new(), "oops".to_string()),
+                (500, Vec::new(), "oops".to_string()),
+                (500, Vec::new(), "oops".to_string()),
+            ],
+            3,
+        );
+        let options = test_options(&dir, server.base_url.clone());
+        let report = refresh_catalog_data(&options).await;
+        let _ = server.handle.join().unwrap();
+        assert!(!report.errors.is_empty());
+        assert_eq!(report.outcome, CatalogRefreshOutcome::Failed);
+        assert!(report
+            .snapshot
+            .models
+            .iter()
+            .any(|model| model.id == "deepseek-flash"));
+        assert!(!options.cache_path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn offline_refresh_skips_network() {
+        let dir = temp_dir("offline");
+        let options = CatalogOptions {
+            models_dev_url: "http://127.0.0.1:1".to_string(),
+            openrouter_base_url: None,
+            ttl_secs: 60,
+            offline: true,
+            cache_path: dir.join("models.json"),
+            override_files: Vec::new(),
+        };
+        let report = refresh_catalog_data(&options).await;
+        assert_eq!(report.outcome, CatalogRefreshOutcome::Unchanged);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.snapshot.meta.source, "bundled");
+        assert!(report.snapshot.meta.offline);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_merges_openrouter_catalog_with_models_dev() {
+        const OPENROUTER_BODY: &str = r#"{
+          "data": [
+            {
+              "id": "deepseek/deepseek-flash",
+              "name": "DeepSeek via OpenRouter",
+              "context_length": 128000,
+              "pricing": {
+                "prompt": "0.0000005",
+                "completion": "0.000001",
+                "input_cache_read": "0.0000001"
+              },
+              "architecture": {"input_modalities": ["text", "image"]},
+              "top_provider": {"context_length": 128000, "max_completion_tokens": 8192},
+              "supported_parameters": ["tools", "tool_choice"]
+            },
+            {"id": "no-tools", "supported_parameters": ["temperature"]}
+          ]
+        }"#;
+        let dir = temp_dir("openrouter");
+        let shard_hash = sha256_hex(DEEPSEEK_SHARD.as_bytes());
+        let index_body = INDEX_BODY
+            .replace("PLACEHOLDER_HASH", &shard_hash[..16])
+            .replace("PLACEHOLDER_BYTES", &DEEPSEEK_SHARD.len().to_string());
+        let json = || ("Content-Type", "application/json".to_string());
+        let server = MockServer::start(
+            vec![
+                (200, vec![json()], index_body),
+                (200, vec![json()], DEEPSEEK_SHARD.to_string()),
+                (200, vec![json()], DEEPSEEK_SHARD.to_string()),
+                (200, vec![json()], DEEPSEEK_SHARD.to_string()),
+                (200, vec![json()], DEEPSEEK_SHARD.to_string()),
+                (200, vec![json()], OPENROUTER_BODY.to_string()),
+            ],
+            6,
+        );
+        let mut options = test_options(&dir, server.base_url.clone());
+        options.openrouter_base_url = Some(format!("{}/openrouter", server.base_url));
+        let report = refresh_catalog_data(&options).await;
+        let requests = server.handle.join().unwrap();
+        assert!(
+            requests[5].starts_with("GET /openrouter/models "),
+            "{}",
+            requests[5]
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.snapshot.meta.source, "models.dev+openrouter");
+        let openrouter: Vec<_> = report
+            .snapshot
+            .models
+            .iter()
+            .filter(|model| model.provider == "openrouter")
+            .collect();
+        assert_eq!(openrouter.len(), 1);
+        assert_eq!(openrouter[0].id, "deepseek/deepseek-flash");
+        assert!(openrouter[0].supports_tools);
+        assert!(openrouter[0].supports_vision);
+        assert_eq!(openrouter[0].off_peak.input, 0.5);
+        assert!(report
+            .snapshot
+            .models
+            .iter()
+            .any(|model| model.provider == "deepseek" && model.id == "deepseek-flash"));
+        let cache = load_catalog_cache(&options.cache_path).unwrap().unwrap();
+        assert!(cache
+            .models
+            .iter()
+            .any(|model| model.provider == "openrouter"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

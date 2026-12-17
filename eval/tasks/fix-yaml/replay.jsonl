@@ -1,0 +1,6 @@
+{"ToolCallDelta":{"index":0,"id":"r","name":"read","arguments":"{\"path\":\"config.yaml\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"e","name":"edit","arguments":"{\"path\":\"config.yaml\",\"edits\":[{\"oldText\":\"port: 3000\",\"newText\":\"port: 8080\"}]}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"updated the YAML port"}
+{"Done":{"stop":"stop"}}

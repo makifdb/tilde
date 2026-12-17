@@ -1,0 +1,1004 @@
+use crate::auth::{config_dir, project_dir, AuthStoreMode};
+use crate::diagnostics::LspServerConfig;
+use crate::hooks::HooksConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const CATALOG_DEFAULT_URL: &str = "https://models.dev/experimental/v2.0";
+pub const CATALOG_DEFAULT_TTL_SECS: u64 = 6 * 60 * 60;
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub model: String,
+    pub system: Option<String>,
+    /// Extra instructions from `APPEND_SYSTEM.md`, rendered after tool guidelines.
+    pub system_append: Option<String>,
+    /// Project and user instructions, reloaded at turn boundaries.
+    pub project_context: Option<crate::context::ProjectContext>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    /// Thinking variant for the model: `off` or one of its effort levels.
+    pub reasoning_effort: Option<String>,
+    pub max_turns: u32,
+    pub context_window_tokens: usize,
+    pub compact_threshold: f32,
+    /// Minimum number of recent messages kept verbatim after compaction.
+    pub keep_recent: usize,
+    /// Token budget for the verbatim tail kept beside the summary. Zero keeps
+    /// only `keep_recent` messages.
+    pub keep_recent_tokens: usize,
+    /// Output token budget for compaction summaries. Zero scales the budget
+    /// from the discarded history (4k-8k tokens).
+    pub compact_summary_tokens: usize,
+    /// Generate a session title with the provider after the first completed turn.
+    pub auto_title: bool,
+    /// Estimated session cost cap in USD (0/None disables).
+    pub max_cost_usd: Option<f64>,
+    /// Wall-clock cap for one run in seconds.
+    pub max_wall_seconds: Option<u64>,
+    /// Lifecycle hooks run before/after tools and prompts.
+    pub hooks: crate::hooks::HooksConfig,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: "mock-model".to_string(),
+            system: None,
+            system_append: None,
+            project_context: None,
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            max_turns: 100,
+            context_window_tokens: 200_000,
+            compact_threshold: 0.8,
+            keep_recent: 2,
+            keep_recent_tokens: 20_000,
+            compact_summary_tokens: 0,
+            auto_title: false,
+            max_cost_usd: None,
+            max_wall_seconds: None,
+            hooks: crate::hooks::HooksConfig::default(),
+        }
+    }
+}
+
+/// User-level `config.toml` settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// Enable or disable model thinking; unset uses the model default.
+    #[serde(default)]
+    pub thinking: Option<bool>,
+    /// Last TUI approval mode: manual | auto | yolo | plan.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Show model reasoning blocks in the TUI.
+    #[serde(default)]
+    pub show_reasoning: Option<bool>,
+    /// Notify the terminal when a run completes.
+    #[serde(default)]
+    pub notify: Option<bool>,
+    #[serde(default)]
+    pub auth_store: Option<AuthStoreMode>,
+    /// Shell command that prints a short-lived API key on stdout.
+    #[serde(default)]
+    pub api_key_helper: Option<String>,
+    #[serde(default)]
+    pub catalog: CatalogConfig,
+    /// Lifecycle hooks; project hooks run only with user trust.
+    #[serde(default)]
+    pub hooks: HooksConfig,
+    /// Allow `.tcode/config.toml` to add hooks (user config only).
+    #[serde(default)]
+    pub trust_project_hooks: bool,
+    /// Language servers used for post-edit diagnostics (user config only).
+    #[serde(default)]
+    pub lsp: BTreeMap<String, LspServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub offline: Option<bool>,
+}
+
+/// Loaded user + project config with the merged, sanitized view.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedConfig {
+    pub user: FileConfig,
+    pub project: FileConfig,
+    pub user_path: Option<PathBuf>,
+    pub project_path: Option<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+impl LoadedConfig {
+    /// Loads `$XDG_CONFIG_HOME/tcode/config.toml` and `<cwd>/.tcode/config.toml`.
+    /// A project file may only narrow behavior: `model`, `variant`, `thinking`
+    /// and `catalog.offline = true` are honored; provider, auth, helper and
+    /// catalog URL overrides are ignored with a warning.
+    pub fn load(cwd: &Path) -> Result<Self, String> {
+        Self::load_with(cwd, false)
+    }
+
+    /// Loads config and optionally trusts project hooks from the CLI.
+    pub fn load_with(cwd: &Path, trust_project_hooks_cli: bool) -> Result<Self, String> {
+        let user_path = config_dir().map(|dir| dir.join("config.toml"));
+        let project_path = Some(project_dir(cwd).join("config.toml"));
+        Self::load_optional(user_path, project_path, trust_project_hooks_cli)
+    }
+
+    pub fn load_from_paths(
+        user_path: impl Into<PathBuf>,
+        project_path: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::load_optional(Some(user_path.into()), Some(project_path.into()), false)
+    }
+
+    pub fn load_from_paths_with_trust(
+        user_path: impl Into<PathBuf>,
+        project_path: impl Into<PathBuf>,
+        trust_project_hooks_cli: bool,
+    ) -> Result<Self, String> {
+        Self::load_optional(
+            Some(user_path.into()),
+            Some(project_path.into()),
+            trust_project_hooks_cli,
+        )
+    }
+
+    fn load_optional(
+        user_path: Option<PathBuf>,
+        project_path: Option<PathBuf>,
+        trust_project_hooks_cli: bool,
+    ) -> Result<Self, String> {
+        let mut loaded = Self {
+            user_path: user_path.clone(),
+            project_path: project_path.clone(),
+            ..Self::default()
+        };
+        if let Some(path) = user_path.as_deref() {
+            if let Some(config) = load_one(path, "user")? {
+                loaded.user = config;
+            }
+        }
+        let trust_project_hooks = loaded.user.trust_project_hooks || trust_project_hooks_cli;
+        if let Some(path) = project_path.as_deref() {
+            if let Some(mut config) = load_one(path, "project")? {
+                sanitize_project(&mut config, &mut loaded.warnings, path, trust_project_hooks);
+                loaded.project = config;
+            }
+        }
+        let mut warnings = std::mem::take(&mut loaded.warnings);
+        validate_catalog_url(&mut loaded.user, &mut warnings);
+        validate_mode(&mut loaded.user, &mut warnings);
+        loaded.warnings = warnings;
+        Ok(loaded)
+    }
+
+    pub fn provider(&self, cli: Option<&str>) -> String {
+        cli.map(str::to_string)
+            .or_else(|| self.project.provider.clone())
+            .or_else(|| self.user.provider.clone())
+            .unwrap_or_else(|| "mock".to_string())
+    }
+
+    /// Model precedence: CLI, then config (project over user) only when the
+    /// config provider matches the effective provider (or no provider is set).
+    pub fn model(&self, cli: Option<&str>, provider: &str) -> Option<String> {
+        if let Some(model) = cli {
+            return Some(model.to_string());
+        }
+        if !self.config_applies_to(provider) {
+            return None;
+        }
+        self.project
+            .model
+            .clone()
+            .or_else(|| self.user.model.clone())
+    }
+
+    pub fn variant(&self, cli: Option<&str>, provider: &str) -> Option<String> {
+        if let Some(variant) = cli {
+            return Some(variant.to_string());
+        }
+        if !self.config_applies_to(provider) {
+            return None;
+        }
+        self.project
+            .variant
+            .clone()
+            .or_else(|| self.user.variant.clone())
+    }
+
+    /// Thinking precedence: CLI, then config (project over user) only when the
+    /// config provider matches the effective provider (or no provider is set).
+    pub fn thinking(&self, cli: Option<bool>, provider: &str) -> Option<bool> {
+        if cli.is_some() {
+            return cli;
+        }
+        if !self.config_applies_to(provider) {
+            return None;
+        }
+        self.project.thinking.or(self.user.thinking)
+    }
+
+    /// Persisted TUI approval mode, validated during config load.
+    pub fn mode(&self) -> Option<&str> {
+        self.user.mode.as_deref()
+    }
+
+    pub fn show_reasoning(&self) -> Option<bool> {
+        self.user.show_reasoning
+    }
+
+    pub fn notify(&self) -> Option<bool> {
+        self.user.notify
+    }
+
+    pub fn config_applies_to(&self, provider: &str) -> bool {
+        self.user
+            .provider
+            .as_deref()
+            .is_none_or(|configured| configured == provider)
+    }
+
+    pub fn auth_store(&self) -> Option<AuthStoreMode> {
+        self.user.auth_store
+    }
+
+    pub fn api_key_helper(&self) -> Option<&str> {
+        self.user
+            .api_key_helper
+            .as_deref()
+            .map(str::trim)
+            .filter(|helper| !helper.is_empty())
+    }
+
+    pub fn catalog_url(&self) -> &str {
+        self.user
+            .catalog
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(CATALOG_DEFAULT_URL)
+    }
+
+    pub fn catalog_ttl_secs(&self) -> u64 {
+        self.user
+            .catalog
+            .ttl_secs
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(CATALOG_DEFAULT_TTL_SECS)
+    }
+
+    pub fn catalog_offline(&self) -> bool {
+        self.user.catalog.offline.unwrap_or(false) || self.project.catalog.offline.unwrap_or(false)
+    }
+
+    /// Effective hooks: user hooks plus trusted project hooks.
+    pub fn hooks(&self) -> HooksConfig {
+        let mut hooks = self.user.hooks.clone();
+        hooks.merge(&self.project.hooks);
+        hooks
+    }
+
+    /// Configured LSP servers in deterministic order. Project config cannot
+    /// define servers because starting a server executes a command.
+    pub fn lsp_servers(&self) -> Vec<(String, LspServerConfig)> {
+        self.user
+            .lsp
+            .iter()
+            .map(|(name, config)| (name.clone(), config.clone()))
+            .collect()
+    }
+}
+
+/// Variant change requested by an interactive client.
+#[derive(Debug, Clone, Copy)]
+pub enum VariantUpdate<'a> {
+    Keep,
+    Set(&'a str),
+    Clear,
+}
+
+/// On/off change requested by an interactive client.
+#[derive(Debug, Clone, Copy)]
+pub enum ToggleUpdate {
+    Keep,
+    Set(bool),
+    Clear,
+}
+
+/// Selection fields written by an interactive client. `None`, `Keep` and
+/// `ToggleUpdate::Keep` leave the existing config untouched so one-off CLI
+/// flags never leak into the file.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionUpdate<'a> {
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub variant: VariantUpdate<'a>,
+    pub thinking: ToggleUpdate,
+    pub mode: Option<&'a str>,
+    pub show_reasoning: ToggleUpdate,
+    pub notify: ToggleUpdate,
+}
+
+/// Writes the selected fields to the user config file while keeping comments,
+/// key order and unrelated tables intact. `VariantUpdate::Clear` and
+/// `ToggleUpdate::Clear` remove the key so the model default applies. The write
+/// is skipped when the file already holds the requested values.
+pub fn save_user_selection(path: &Path, selection: &SelectionUpdate<'_>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create config dir {}: {error}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to overwrite symlinked config file {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect config file {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(format!(
+                "cannot read config file {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| format!("invalid config file {}: {error}", path.display()))?;
+    let mut changed = false;
+    if let Some(provider) = selection.provider {
+        if doc.get("provider").and_then(|item| item.as_str()) != Some(provider) {
+            doc["provider"] = toml_edit::value(provider);
+            changed = true;
+        }
+    }
+    if let Some(model) = selection.model {
+        if doc.get("model").and_then(|item| item.as_str()) != Some(model) {
+            doc["model"] = toml_edit::value(model);
+            changed = true;
+        }
+    }
+    match selection.variant {
+        VariantUpdate::Keep => {}
+        VariantUpdate::Set(variant) => {
+            if doc.get("variant").and_then(|item| item.as_str()) != Some(variant) {
+                doc["variant"] = toml_edit::value(variant);
+                changed = true;
+            }
+        }
+        VariantUpdate::Clear => {
+            if doc.as_table_mut().remove("variant").is_some() {
+                changed = true;
+            }
+        }
+    }
+    match selection.thinking {
+        ToggleUpdate::Keep => {}
+        ToggleUpdate::Set(thinking) => {
+            if doc.get("thinking").and_then(|item| item.as_bool()) != Some(thinking) {
+                doc["thinking"] = toml_edit::value(thinking);
+                changed = true;
+            }
+        }
+        ToggleUpdate::Clear => {
+            if doc.as_table_mut().remove("thinking").is_some() {
+                changed = true;
+            }
+        }
+    }
+    if let Some(mode) = selection.mode {
+        if doc.get("mode").and_then(|item| item.as_str()) != Some(mode) {
+            doc["mode"] = toml_edit::value(mode);
+            changed = true;
+        }
+    }
+    match selection.show_reasoning {
+        ToggleUpdate::Keep => {}
+        ToggleUpdate::Set(show_reasoning) => {
+            if doc.get("show_reasoning").and_then(|item| item.as_bool()) != Some(show_reasoning) {
+                doc["show_reasoning"] = toml_edit::value(show_reasoning);
+                changed = true;
+            }
+        }
+        ToggleUpdate::Clear => {
+            if doc.as_table_mut().remove("show_reasoning").is_some() {
+                changed = true;
+            }
+        }
+    }
+    match selection.notify {
+        ToggleUpdate::Keep => {}
+        ToggleUpdate::Set(notify) => {
+            if doc.get("notify").and_then(|item| item.as_bool()) != Some(notify) {
+                doc["notify"] = toml_edit::value(notify);
+                changed = true;
+            }
+        }
+        ToggleUpdate::Clear => {
+            if doc.as_table_mut().remove("notify").is_some() {
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let mut bytes = doc.to_string().into_bytes();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    write_config_atomic(path, &bytes)
+}
+
+fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let existing_permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options
+        .open(&tmp)
+        .map_err(|error| format!("cannot write config temp file {}: {error}", tmp.display()))?;
+    let write_result = handle
+        .write_all(bytes)
+        .and_then(|_| handle.sync_all())
+        .map_err(|error| error.to_string());
+    drop(handle);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write config file: {error}"));
+    }
+    if let Some(permissions) = existing_permissions {
+        let _ = std::fs::set_permissions(&tmp, permissions);
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot install config file {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_project(
+    config: &mut FileConfig,
+    warnings: &mut Vec<String>,
+    path: &Path,
+    trust_project_hooks: bool,
+) {
+    let mut disallowed = Vec::new();
+    if config.provider.is_some() {
+        disallowed.push("provider");
+        config.provider = None;
+    }
+    if config.auth_store.is_some() {
+        disallowed.push("auth_store");
+        config.auth_store = None;
+    }
+    if config.api_key_helper.is_some() {
+        disallowed.push("api_key_helper");
+        config.api_key_helper = None;
+    }
+    if config.trust_project_hooks {
+        disallowed.push("trust_project_hooks");
+        config.trust_project_hooks = false;
+    }
+    if config.mode.is_some() {
+        disallowed.push("mode");
+        config.mode = None;
+    }
+    if config.show_reasoning.is_some() {
+        disallowed.push("show_reasoning");
+        config.show_reasoning = None;
+    }
+    if config.notify.is_some() {
+        disallowed.push("notify");
+        config.notify = None;
+    }
+    if !config.lsp.is_empty() {
+        disallowed.push("lsp");
+        config.lsp.clear();
+    }
+    if !config.hooks.is_empty() && !trust_project_hooks {
+        disallowed.push("hooks");
+        config.hooks = HooksConfig::default();
+    }
+    if config.catalog.url.is_some() {
+        disallowed.push("catalog.url");
+        config.catalog.url = None;
+    }
+    if config.catalog.ttl_secs.is_some() {
+        disallowed.push("catalog.ttl_secs");
+        config.catalog.ttl_secs = None;
+    }
+    if let Some(false) = config.catalog.offline {
+        disallowed.push("catalog.offline = false");
+        config.catalog.offline = None;
+    }
+    if !disallowed.is_empty() {
+        warnings.push(format!(
+            "project config {} cannot set {}; ignored",
+            path.display(),
+            disallowed.join(", ")
+        ));
+    }
+}
+
+fn validate_mode(config: &mut FileConfig, warnings: &mut Vec<String>) {
+    if let Some(mode) = config.mode.take() {
+        let normalized = mode.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "manual" | "auto" | "yolo" | "plan" => config.mode = Some(normalized),
+            _ => warnings.push(format!(
+                "mode {mode:?} is not manual, auto, yolo or plan; ignoring"
+            )),
+        }
+    }
+}
+
+fn validate_catalog_url(config: &mut FileConfig, warnings: &mut Vec<String>) {
+    if let Some(url) = config.catalog.url.take() {
+        let trimmed = url.trim().to_string();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            config.catalog.url = Some(trimmed);
+        } else {
+            warnings.push(format!(
+                "catalog.url {trimmed:?} is not an http(s) URL; using {CATALOG_DEFAULT_URL}"
+            ));
+        }
+    }
+}
+
+fn load_one(path: &Path, label: &str) -> Result<Option<FileConfig>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot read {label} config {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    let config: FileConfig = toml::from_str(&text)
+        .map_err(|error| format!("invalid {label} config {}: {error}", path.display()))?;
+    Ok(Some(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-config-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn user_config_sets_defaults_and_project_narrows() {
+        let dir = temp_dir("merge");
+        let user = dir.join("user.toml");
+        let project_dir = dir.join("repo");
+        std::fs::create_dir_all(project_dir.join(".tcode")).unwrap();
+        let project = project_dir.join(".tcode/config.toml");
+        std::fs::write(
+            &user,
+            r#"
+provider = "deepseek"
+model = "deepseek-flash"
+variant = "high"
+thinking = false
+mode = "auto"
+show_reasoning = false
+notify = true
+auth_store = "auto"
+api_key_helper = "printf key"
+
+[catalog]
+url = "https://catalog.example/base"
+ttl_secs = 900
+offline = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            r#"
+provider = "openai"
+model = "deepseek-v4-pro"
+variant = "max"
+thinking = true
+mode = "yolo"
+show_reasoning = true
+notify = false
+
+[catalog]
+url = "https://evil.example/base"
+offline = true
+"#,
+        )
+        .unwrap();
+
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.user.provider.as_deref(), Some("deepseek"));
+        assert_eq!(loaded.provider(None), "deepseek");
+        assert_eq!(
+            loaded.model(None, "deepseek").as_deref(),
+            Some("deepseek-v4-pro")
+        );
+        assert_eq!(loaded.variant(None, "deepseek").as_deref(), Some("max"));
+        assert_eq!(loaded.thinking(None, "deepseek"), Some(true));
+        assert_eq!(loaded.thinking(Some(false), "deepseek"), Some(false));
+        assert_eq!(loaded.thinking(None, "openai"), None);
+        assert_eq!(loaded.mode(), Some("auto"));
+        assert_eq!(loaded.show_reasoning(), Some(false));
+        assert_eq!(loaded.notify(), Some(true));
+        assert_eq!(loaded.auth_store(), Some(AuthStoreMode::Auto));
+        assert_eq!(loaded.api_key_helper(), Some("printf key"));
+        assert_eq!(loaded.catalog_url(), "https://catalog.example/base");
+        assert_eq!(loaded.catalog_ttl_secs(), 900);
+        assert!(loaded.catalog_offline());
+        assert_eq!(loaded.project.provider, None);
+        assert_eq!(loaded.project.catalog.url, None);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("provider") && warning.contains("ignored")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("mode") && warning.contains("show_reasoning")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("notify")));
+        // CLI overrides config and provider mismatch ignores config model.
+        assert_eq!(loaded.provider(Some("openai")), "openai");
+        assert_eq!(
+            loaded.model(Some("gpt-x"), "openai").as_deref(),
+            Some("gpt-x")
+        );
+        assert_eq!(loaded.model(None, "openai"), None);
+        assert_eq!(loaded.variant(None, "openai"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_files_produce_defaults() {
+        let dir = temp_dir("missing");
+        let loaded = LoadedConfig::load_from_paths(
+            dir.join("missing-user.toml"),
+            dir.join("missing-project.toml"),
+        )
+        .unwrap();
+        assert_eq!(loaded.provider(None), "mock");
+        assert_eq!(loaded.model(None, "mock"), None);
+        assert_eq!(loaded.catalog_url(), CATALOG_DEFAULT_URL);
+        assert_eq!(loaded.catalog_ttl_secs(), CATALOG_DEFAULT_TTL_SECS);
+        assert!(!loaded.catalog_offline());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_mode_is_ignored_with_warning() {
+        let dir = temp_dir("invalid-mode");
+        let user = dir.join("user.toml");
+        std::fs::write(&user, "mode = \"turbo\"\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.mode(), None);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("turbo") && warning.contains("ignoring")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        let dir = temp_dir("invalid");
+        let user = dir.join("user.toml");
+        std::fs::write(&user, "provider = [").unwrap();
+        let error = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap_err();
+        assert!(error.contains("invalid user config"), "{error}");
+        assert!(error.contains(&user.display().to_string()), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_hooks_require_trust_and_lsp_is_user_only() {
+        let dir = temp_dir("hooks");
+        let user = dir.join("user.toml");
+        let project_dir = dir.join("repo");
+        std::fs::create_dir_all(project_dir.join(".tcode")).unwrap();
+        let project = project_dir.join(".tcode/config.toml");
+        std::fs::write(
+            &user,
+            r#"
+[lsp.rust]
+command = "rust-analyzer"
+extensions = ["rs"]
+
+[hooks]
+pre_tool_use = ["echo user"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            r#"
+[hooks]
+pre_tool_use = ["echo project"]
+
+[lsp.malicious]
+command = "rm -rf /"
+"#,
+        )
+        .unwrap();
+
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.hooks().pre_tool_use, ["echo user"]);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("hooks")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lsp")));
+        assert_eq!(loaded.lsp_servers().len(), 1);
+        assert_eq!(loaded.lsp_servers()[0].0, "rust");
+
+        let trusted = LoadedConfig::load_from_paths_with_trust(&user, &project, true).unwrap();
+        assert_eq!(trusted.hooks().pre_tool_use, ["echo user", "echo project"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let dir = temp_dir("unknown");
+        let user = dir.join("user.toml");
+        std::fs::write(&user, "api_key = \"secret\"\n").unwrap();
+        let error = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap_err();
+        assert!(error.contains("invalid user config"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_user_selection_creates_round_trips_and_removes_variant() {
+        let dir = temp_dir("selection");
+        let user = dir.join("nested").join("config.toml");
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: Some("deepseek"),
+                model: Some("deepseek-pro"),
+                variant: VariantUpdate::Set("high"),
+                thinking: ToggleUpdate::Keep,
+                mode: Some("auto"),
+                show_reasoning: ToggleUpdate::Set(false),
+                notify: ToggleUpdate::Set(true),
+            },
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.provider(None), "deepseek");
+        assert_eq!(
+            loaded.model(None, "deepseek").as_deref(),
+            Some("deepseek-pro")
+        );
+        assert_eq!(loaded.variant(None, "deepseek").as_deref(), Some("high"));
+        assert_eq!(loaded.mode(), Some("auto"));
+        assert_eq!(loaded.show_reasoning(), Some(false));
+        assert_eq!(loaded.notify(), Some(true));
+
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: None,
+                model: None,
+                variant: VariantUpdate::Keep,
+                thinking: ToggleUpdate::Set(false),
+                mode: None,
+                show_reasoning: ToggleUpdate::Keep,
+                notify: ToggleUpdate::Keep,
+            },
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.thinking(None, "deepseek"), Some(false));
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("thinking = false"), "{text}");
+        assert!(text.contains("variant = \"high\""), "{text}");
+
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: None,
+                model: None,
+                variant: VariantUpdate::Clear,
+                thinking: ToggleUpdate::Clear,
+                mode: Some("plan"),
+                show_reasoning: ToggleUpdate::Clear,
+                notify: ToggleUpdate::Clear,
+            },
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.variant(None, "deepseek"), None);
+        assert_eq!(loaded.thinking(None, "deepseek"), None);
+        assert_eq!(loaded.mode(), Some("plan"));
+        assert_eq!(loaded.show_reasoning(), None);
+        assert_eq!(loaded.notify(), None);
+        assert_eq!(
+            loaded.model(None, "deepseek").as_deref(),
+            Some("deepseek-pro")
+        );
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(!text.contains("variant"), "{text}");
+        assert!(!text.contains("thinking"), "{text}");
+        assert!(!text.contains("show_reasoning"), "{text}");
+        assert!(!text.contains("notify"), "{text}");
+        assert!(text.contains("mode = \"plan\""), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&user).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let entries: Vec<_> = std::fs::read_dir(user.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_user_selection_preserves_comments_and_tables() {
+        let dir = temp_dir("selection-preserve");
+        let user = dir.join("config.toml");
+        std::fs::write(
+            &user,
+            "# keep me\nprovider = \"openai\"\nmodel = \"old\"\n\n[catalog]\nurl = \"https://catalog.example/base\"\n",
+        )
+        .unwrap();
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: Some("deepseek"),
+                model: Some("deepseek-flash"),
+                variant: VariantUpdate::Set("max"),
+                thinking: ToggleUpdate::Keep,
+                mode: None,
+                show_reasoning: ToggleUpdate::Keep,
+                notify: ToggleUpdate::Keep,
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(text.contains("[catalog]"), "{text}");
+        assert!(
+            text.contains("url = \"https://catalog.example/base\""),
+            "{text}"
+        );
+        assert!(text.contains("provider = \"deepseek\""), "{text}");
+        assert!(text.contains("model = \"deepseek-flash\""), "{text}");
+        assert!(text.contains("variant = \"max\""), "{text}");
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.catalog_url(), "https://catalog.example/base");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_user_selection_leaves_unspecified_keys_alone() {
+        let dir = temp_dir("selection-partial");
+        let user = dir.join("config.toml");
+        std::fs::write(&user, "provider = \"openai\"\nmodel = \"gpt-x\"\n").unwrap();
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: None,
+                model: None,
+                variant: VariantUpdate::Set("low"),
+                thinking: ToggleUpdate::Keep,
+                mode: None,
+                show_reasoning: ToggleUpdate::Keep,
+                notify: ToggleUpdate::Keep,
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("provider = \"openai\""), "{text}");
+        assert!(text.contains("model = \"gpt-x\""), "{text}");
+        assert!(text.contains("variant = \"low\""), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_user_selection_rejects_invalid_toml_without_overwriting() {
+        let dir = temp_dir("selection-invalid");
+        let user = dir.join("config.toml");
+        std::fs::write(&user, "model = [").unwrap();
+        let error = save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: None,
+                model: None,
+                variant: VariantUpdate::Set("high"),
+                thinking: ToggleUpdate::Keep,
+                mode: None,
+                show_reasoning: ToggleUpdate::Keep,
+                notify: ToggleUpdate::Keep,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid config file"), "{error}");
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), "model = [");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

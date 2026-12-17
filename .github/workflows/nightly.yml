@@ -1,0 +1,85 @@
+name: Nightly real-model eval
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "OpenRouter/OpenAI model override (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  deepseek:
+    name: DeepSeek 50-task eval + multi-agent eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p tcode
+      - name: Run task eval
+        if: env.DEEPSEEK_API_KEY != ''
+        env:
+          EVAL_JSON: bench/nightly/deepseek-tasks.json
+          MAX_COST_USD: "5.0"
+        run: |
+          mkdir -p bench/nightly
+          ./scripts/eval_tasks.sh deepseek deepseek-flash
+          python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --max-cost-usd 5.0
+      - name: Run multi-agent eval
+        if: env.DEEPSEEK_API_KEY != ''
+        env:
+          OUT: bench/nightly/deepseek-multi-agent.json
+        run: |
+          mkdir -p bench/nightly
+          ./scripts/eval_multi_agent.sh deepseek deepseek-flash
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-deepseek
+          path: bench/nightly/
+          if-no-files-found: ignore
+
+  openrouter:
+    name: OpenRouter 50-task eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p tcode
+      - name: Run task eval
+        if: env.OPENROUTER_API_KEY != ''
+        env:
+          EVAL_JSON: bench/nightly/openrouter-tasks.json
+          MAX_COST_USD: "5.0"
+          MODEL: ${{ inputs.model || 'openai/gpt-4o-mini' }}
+        run: |
+          mkdir -p bench/nightly
+          ./scripts/eval_tasks.sh openrouter "$MODEL"
+          python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --max-cost-usd 5.0
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-openrouter
+          path: bench/nightly/
+          if-no-files-found: ignore

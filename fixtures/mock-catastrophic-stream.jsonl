@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"bash","arguments":"{\"command\":\"dd if=/dev/zero of=/dev/null count=1\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"done"}
+{"Done":{"stop":"stop"}}

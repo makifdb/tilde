@@ -1,0 +1,565 @@
+use crate::message::{Modality, Usage};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, LazyLock, RwLock};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelPricing {
+    /// USD per 1M cache-miss input tokens.
+    #[serde(default)]
+    pub input: f64,
+    /// USD per 1M cache-hit input tokens.
+    #[serde(default)]
+    pub cached_input: f64,
+    /// USD per 1M output tokens.
+    #[serde(default)]
+    pub output: f64,
+}
+
+impl ModelPricing {
+    pub fn scaled(self, factor: f64) -> Self {
+        Self {
+            input: self.input * factor,
+            cached_input: self.cached_input * factor,
+            output: self.output * factor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub provider: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default)]
+    pub max_output_tokens: u64,
+    #[serde(default)]
+    pub supports_tools: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_pdf: bool,
+    #[serde(default)]
+    pub off_peak: ModelPricing,
+    #[serde(default)]
+    pub peak: ModelPricing,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub updated: String,
+    /// Catalog lifecycle status (`alpha`, `beta`, `deprecated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl ModelInfo {
+    pub fn context_label(&self) -> String {
+        token_label(self.context_window)
+    }
+
+    pub fn max_output_label(&self) -> String {
+        token_label(self.max_output_tokens)
+    }
+
+    pub fn off_peak_label(&self) -> String {
+        pricing_label(&self.off_peak)
+    }
+
+    pub fn peak_label(&self) -> String {
+        pricing_label(&self.peak)
+    }
+
+    pub fn deprecated(&self) -> bool {
+        self.status.as_deref() == Some("deprecated")
+    }
+}
+
+/// Metadata about how the active model catalog was assembled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogMeta {
+    /// `bundled`, `cache`, `models.dev`, `models.dev+openrouter`, ...
+    pub source: String,
+    /// Unix seconds when the cached catalog was last refreshed.
+    pub fetched_at: Option<u64>,
+    pub offline: bool,
+    pub stale: bool,
+    pub cache_path: Option<String>,
+    pub override_files: Vec<String>,
+    pub overridden_models: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub models: Vec<ModelInfo>,
+    pub meta: CatalogMeta,
+}
+
+pub fn bundled_models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            provider: "deepseek".to_string(),
+            id: "deepseek-flash".to_string(),
+            name: "DeepSeek-V4.1-Flash".to_string(),
+            context_window: 1_048_576,
+            max_output_tokens: 393_216,
+            supports_tools: true,
+            supports_vision: true,
+            supports_pdf: false,
+            off_peak: ModelPricing {
+                input: 0.15,
+                cached_input: 0.003,
+                output: 0.60,
+            },
+            peak: ModelPricing {
+                input: 0.30,
+                cached_input: 0.006,
+                output: 1.20,
+            },
+            effort_levels: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            default_effort: Some("high".to_string()),
+            source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
+            updated: "2026-12-11".to_string(),
+            status: None,
+        },
+        ModelInfo {
+            provider: "deepseek".to_string(),
+            id: "deepseek-v4-pro".to_string(),
+            name: "DeepSeek-V4-Pro".to_string(),
+            context_window: 1_048_576,
+            max_output_tokens: 393_216,
+            supports_tools: true,
+            supports_vision: false,
+            supports_pdf: false,
+            off_peak: ModelPricing {
+                input: 0.66,
+                cached_input: 0.022,
+                output: 1.98,
+            },
+            peak: ModelPricing {
+                input: 1.32,
+                cached_input: 0.044,
+                output: 3.96,
+            },
+            effort_levels: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            default_effort: Some("high".to_string()),
+            source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
+            updated: "2026-12-11".to_string(),
+            status: None,
+        },
+    ]
+}
+
+pub fn bundled_snapshot() -> CatalogSnapshot {
+    CatalogSnapshot {
+        models: bundled_models(),
+        meta: CatalogMeta {
+            source: "bundled".to_string(),
+            fetched_at: None,
+            offline: false,
+            stale: true,
+            ..CatalogMeta::default()
+        },
+    }
+}
+
+static CATALOG: LazyLock<RwLock<Arc<CatalogSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(bundled_snapshot())));
+
+fn catalog_cell() -> &'static RwLock<Arc<CatalogSnapshot>> {
+    &CATALOG
+}
+
+/// Active process-wide catalog snapshot used by core capability/pricing lookups.
+pub fn catalog_snapshot() -> Arc<CatalogSnapshot> {
+    catalog_cell()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// Installs a newly built catalog snapshot for subsequent lookups.
+pub fn set_catalog_snapshot(snapshot: CatalogSnapshot) {
+    *catalog_cell()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(snapshot);
+}
+
+/// Maps a runtime provider kind to the catalog provider id when they differ
+/// (the Responses API uses the OpenAI catalog).
+pub fn catalog_provider(provider: &str) -> &str {
+    match provider {
+        "openai-responses" => "openai",
+        other => other,
+    }
+}
+
+pub fn models_for(provider: &str) -> Vec<ModelInfo> {
+    let provider = catalog_provider(provider);
+    catalog_snapshot()
+        .models
+        .iter()
+        .filter(|model| model.provider == provider)
+        .cloned()
+        .collect()
+}
+
+/// A thinking variant that disables reasoning.
+pub const VARIANT_OFF: &str = "off";
+
+/// Selectable variants for a model: `off` plus the model's effort levels.
+pub fn variant_levels(model: &ModelInfo) -> Vec<&str> {
+    if model.effort_levels.is_empty() {
+        return Vec::new();
+    }
+    let mut levels = Vec::with_capacity(model.effort_levels.len() + 1);
+    levels.push(VARIANT_OFF);
+    levels.extend(model.effort_levels.iter().map(String::as_str));
+    levels
+}
+
+/// The selected variant when valid, otherwise the model's provider default.
+pub fn effective_variant<'a>(model: &'a ModelInfo, selected: Option<&str>) -> Option<&'a str> {
+    if selected == Some(VARIANT_OFF) {
+        return Some(VARIANT_OFF);
+    }
+    if let Some(selected) = selected {
+        if let Some(level) = model
+            .effort_levels
+            .iter()
+            .map(String::as_str)
+            .find(|level| *level == selected)
+        {
+            return Some(level);
+        }
+    }
+    model.default_effort.as_deref()
+}
+
+/// Applies a thinking on/off toggle to a selected variant. `false` disables
+/// thinking with `off`; `true` keeps a selected level and falls back to the
+/// model's default effort when thinking was off.
+pub fn thinking_variant(
+    provider: &str,
+    model: &str,
+    selected: Option<&str>,
+    thinking: bool,
+) -> Option<String> {
+    if !thinking {
+        return Some(VARIANT_OFF.to_string());
+    }
+    if let Some(selected) = selected {
+        if selected != VARIANT_OFF {
+            return Some(selected.to_string());
+        }
+    }
+    match lookup_model(provider, model) {
+        ModelLookup::Found(info) => info
+            .default_effort
+            .clone()
+            .or_else(|| info.effort_levels.first().cloned()),
+        ModelLookup::Missing | ModelLookup::UnknownProvider => None,
+    }
+}
+
+/// Next variant in `off -> levels -> off` order.
+pub fn next_variant<'a>(model: &'a ModelInfo, selected: Option<&str>) -> Option<&'a str> {
+    let levels = variant_levels(model);
+    if levels.is_empty() {
+        return None;
+    }
+    let current = effective_variant(model, selected);
+    let index = current
+        .and_then(|value| levels.iter().position(|level| *level == value))
+        .unwrap_or(levels.len() - 1);
+    Some(levels[(index + 1) % levels.len()])
+}
+
+pub fn estimate_cost(model: &ModelInfo, usage: Usage) -> f64 {
+    let pricing = model.off_peak;
+    let cached = usage.cache_read.min(usage.input);
+    let uncached = usage.input.saturating_sub(cached);
+    (uncached as f64 * pricing.input
+        + cached as f64 * pricing.cached_input
+        + usage.output as f64 * pricing.output)
+        / 1_000_000.0
+}
+
+/// Result of a catalog lookup. `Missing` and `UnknownProvider` are the same
+/// `None` for metadata-only lookups, but callers that warn or validate need to
+/// tell a retired model from a provider the catalog does not cover at all.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelLookup {
+    Found(Box<ModelInfo>),
+    /// The catalog lists models for this provider, but not this id.
+    Missing,
+    /// The catalog carries no models for this provider (mock, custom, unknown).
+    UnknownProvider,
+}
+
+pub fn lookup_model(provider: &str, id: &str) -> ModelLookup {
+    lookup_model_in(&catalog_snapshot(), provider, id)
+}
+
+pub fn lookup_model_in(snapshot: &CatalogSnapshot, provider: &str, id: &str) -> ModelLookup {
+    let provider = catalog_provider(provider);
+    let mut covered = false;
+    for model in snapshot.models.iter() {
+        if model.provider != provider {
+            continue;
+        }
+        covered = true;
+        if model.id == id {
+            return ModelLookup::Found(Box::new(model.clone()));
+        }
+    }
+    if covered {
+        ModelLookup::Missing
+    } else {
+        ModelLookup::UnknownProvider
+    }
+}
+
+/// Catalog metadata for `provider`/`id`; `None` collapses [`ModelLookup`]
+/// cases, so use [`lookup_model`] when the policy differs between them.
+pub fn find_model(provider: &str, id: &str) -> Option<ModelInfo> {
+    match lookup_model(provider, id) {
+        ModelLookup::Found(model) => Some(*model),
+        ModelLookup::Missing | ModelLookup::UnknownProvider => None,
+    }
+}
+
+/// Whether known catalog metadata allows `modality` for this model.
+/// `None` means the catalog has no opinion (remote or custom provider), so the
+/// caller allows the request and lets the provider validate it.
+pub fn supports_modality(provider: &str, model: &str, modality: Modality) -> Option<bool> {
+    match modality {
+        Modality::Image => find_model(provider, model).map(|info| info.supports_vision),
+        Modality::Document => find_model(provider, model).map(|info| info.supports_pdf),
+        _ => None,
+    }
+}
+
+pub fn all_models() -> Vec<ModelInfo> {
+    catalog_snapshot().models.clone()
+}
+
+pub fn pricing_note() -> &'static str {
+    "Peak: 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri, excluding Chinese public holidays; all other hours are off-peak. USD per 1M tokens."
+}
+
+/// Catalog hint for providers whose models are remote and not embedded.
+pub fn catalog_hint(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openrouter" | "openai" | "openai-responses" | "anthropic" | "gemini" => {
+            Some("run `tcode --list-models` or `/models refresh` to fetch the online catalog")
+        }
+        _ => None,
+    }
+}
+
+pub fn token_label(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let value = tokens as f64 / 1_000_000.0;
+        if (value.fract() - 0.0).abs() < f64::EPSILON {
+            format!("{value:.0}M")
+        } else {
+            format!("{value:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn pricing_label(pricing: &ModelPricing) -> String {
+    format!(
+        "in ${} / out ${} / cache ${}",
+        price(pricing.input),
+        price(pricing.output),
+        price(pricing.cached_input)
+    )
+}
+
+fn price(value: f64) -> String {
+    let mut text = format!("{value:.3}");
+    text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+    if let Some(dot) = text.find('.') {
+        let decimals = text.len() - dot - 1;
+        if decimals < 2 {
+            text.push_str(&"0".repeat(2 - decimals));
+        }
+    } else {
+        text.push_str(".00");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_catalog_has_current_models_and_prices() {
+        let flash = find_model("deepseek", "deepseek-flash").unwrap();
+        assert_eq!(flash.context_label(), "1.0M");
+        assert_eq!(flash.max_output_label(), "393K");
+        assert!(flash.supports_tools);
+        assert_eq!(flash.off_peak.input, 0.15);
+        assert_eq!(flash.peak.output, 1.20);
+        assert_eq!(flash.default_effort.as_deref(), Some("high"));
+        let pro = find_model("deepseek", "deepseek-v4-pro").unwrap();
+        assert_eq!(pro.off_peak.output, 1.98);
+        assert!(find_model("deepseek", "deepseek-chat").is_none());
+    }
+
+    #[test]
+    fn lookup_model_separates_retired_models_from_uncovered_providers() {
+        assert!(matches!(
+            lookup_model("deepseek", "deepseek-flash"),
+            ModelLookup::Found(_)
+        ));
+        assert_eq!(
+            lookup_model("deepseek", "deepseek-chat"),
+            ModelLookup::Missing
+        );
+        assert_eq!(
+            lookup_model("mock", "mock-model"),
+            ModelLookup::UnknownProvider
+        );
+        assert_eq!(find_model("deepseek", "deepseek-chat"), None);
+        assert_eq!(find_model("mock", "mock-model"), None);
+    }
+
+    #[test]
+    fn cost_estimate_accounts_for_cached_input() {
+        let model = find_model("deepseek", "deepseek-flash").unwrap();
+        let usage = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 500_000,
+            cache_write: 0,
+            cost_usd: None,
+        };
+        let expected =
+            0.5 * model.off_peak.input + 0.5 * model.off_peak.cached_input + model.off_peak.output;
+        assert!((estimate_cost(&model, usage) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn variants_start_with_off_and_cycle_through_efforts() {
+        let model = find_model("deepseek", "deepseek-flash").unwrap();
+        assert_eq!(variant_levels(&model), ["off", "low", "high", "max"]);
+        assert_eq!(effective_variant(&model, None), Some("high"));
+        assert_eq!(effective_variant(&model, Some("bogus")), Some("high"));
+        assert_eq!(effective_variant(&model, Some("max")), Some("max"));
+        assert_eq!(next_variant(&model, None), Some("max"));
+        assert_eq!(next_variant(&model, Some("max")), Some("off"));
+        assert_eq!(next_variant(&model, Some("off")), Some("low"));
+    }
+
+    #[test]
+    fn thinking_toggle_maps_to_variant() {
+        assert_eq!(
+            thinking_variant("deepseek", "deepseek-flash", Some("low"), false).as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            thinking_variant("deepseek", "deepseek-flash", Some("low"), true).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            thinking_variant("deepseek", "deepseek-flash", Some("off"), true).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            thinking_variant("deepseek", "deepseek-flash", None, true).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            thinking_variant("mock", "mock-model", Some("off"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_models_have_no_variants() {
+        let model = ModelInfo {
+            provider: "test".to_string(),
+            id: "plain".to_string(),
+            name: "Plain".to_string(),
+            context_window: 1_000,
+            max_output_tokens: 100,
+            supports_tools: true,
+            supports_vision: false,
+            supports_pdf: false,
+            off_peak: ModelPricing::default(),
+            peak: ModelPricing::default(),
+            effort_levels: Vec::new(),
+            default_effort: None,
+            source: String::new(),
+            updated: String::new(),
+            status: None,
+        };
+        assert!(variant_levels(&model).is_empty());
+        assert_eq!(effective_variant(&model, Some("high")), None);
+        assert_eq!(next_variant(&model, None), None);
+    }
+
+    #[test]
+    fn modality_support_uses_catalog_flags() {
+        assert_eq!(
+            supports_modality("deepseek", "deepseek-flash", Modality::Image),
+            Some(true)
+        );
+        assert_eq!(
+            supports_modality("deepseek", "deepseek-v4-pro", Modality::Image),
+            Some(false)
+        );
+        assert_eq!(
+            supports_modality("deepseek", "deepseek-flash", Modality::Document),
+            Some(false)
+        );
+        assert_eq!(
+            supports_modality("openai", "gpt-4o-mini", Modality::Image),
+            None
+        );
+        assert_eq!(
+            supports_modality("openai", "gpt-4o-mini", Modality::Document),
+            None
+        );
+        assert_eq!(
+            supports_modality("deepseek", "deepseek-flash", Modality::Audio),
+            None
+        );
+    }
+
+    #[test]
+    fn labels_are_readable() {
+        assert_eq!(token_label(1_048_576), "1.0M");
+        assert_eq!(token_label(393_216), "393K");
+        assert_eq!(
+            pricing_label(&ModelPricing {
+                input: 0.15,
+                cached_input: 0.003,
+                output: 0.60
+            }),
+            "in $0.15 / out $0.60 / cache $0.003"
+        );
+    }
+
+    #[test]
+    fn bundled_snapshot_metadata_marks_refresh_needed() {
+        let snapshot = bundled_snapshot();
+        assert_eq!(snapshot.meta.source, "bundled");
+        assert!(snapshot.meta.stale);
+        assert_eq!(snapshot.models.len(), 2);
+    }
+}

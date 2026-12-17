@@ -1,0 +1,36 @@
+{
+  "phase": "Phase 2a (slash command palette + single /models picker)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12356896,
+    "release_size_bytes": 10014096
+  },
+  "ui": {
+    "slash_palette": "typing / opens Commands above the composer",
+    "commands": [
+      "/models — Choose a model (list + prices)",
+      "/cache stats — Show token/cache usage",
+      "/help — Show local commands"
+    ],
+    "model_picker": "/models opens a single model list; ↑/↓ + Enter selects",
+    "removed": "/model <id>",
+    "keys": "↑/↓ select, Enter run/select, Esc close",
+    "inline_and_fullscreen": true
+  },
+  "smoke": {
+    "command_palette": "pass",
+    "model_palette": "pass",
+    "select_deepseek_v4_pro": "pass",
+    "no_separate_model_command": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "77 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass"
+  }
+}

@@ -1,0 +1,4 @@
+{"ToolCallDelta":{"index":0,"id":"w","name":"write","arguments":"{\"path\":\".gitignore\",\"content\":\"__pycache__/\\n*.log\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"created .gitignore"}
+{"Done":{"stop":"stop"}}

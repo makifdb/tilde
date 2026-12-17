@@ -1,0 +1,71 @@
+{
+  "phase": "Phase 1g (entry-ID session tree)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 7186288,
+      "version_ms": {
+        "runs": 20,
+        "median": 3.84,
+        "p95": 6.17,
+        "max": 270.38,
+        "note": "single cold-cache outlier"
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 3.75,
+        "p95": 4.29
+      },
+      "print_max_rss_bytes": 3637248,
+      "tui_idle_rss_kib": 3920,
+      "tui_after_prompt_rss_kib": 4256,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 18.34
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 17.44
+      }
+    },
+    "release-size": {
+      "binary_bytes": 4927216
+    }
+  },
+  "one_million_token_session": {
+    "synthetic_messages": 1000,
+    "estimated_tokens": 1000000,
+    "max_rss_bytes": 8830976,
+    "pass": true
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "62 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "pty_smoke_tmux": "pass",
+    "pty_approval_smoke_tmux": "pass",
+    "pty_guard_smoke_tmux": "pass",
+    "pty_diff_smoke_tmux": "pass",
+    "eval_smoke": "9/9 passed",
+    "entry_fork": "pass",
+    "old_session_compat": "pass"
+  },
+  "implemented": [
+    "Session messages carry id/parent/leaf records",
+    "Active branch reconstructed via parent chain",
+    "CLI --fork --entry <ID> forks root-to-entry path",
+    "--at message-index fork remains for compacted sessions",
+    "Entry fork rejected explicitly after compaction"
+  ],
+  "not_measured": [
+    "real provider network latency",
+    "full task-success eval",
+    "tree-aware compaction / leaf switching",
+    "default-off hybrid retrieval"
+  ]
+}

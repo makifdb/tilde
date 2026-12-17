@@ -1,0 +1,67 @@
+{
+  "phase": "Phase 1c (parallel reads, diff cards, compaction)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 7135584,
+      "version_ms": {
+        "runs": 20,
+        "median": 2.81,
+        "p95": 9.22,
+        "max": 250.73,
+        "note": "single cold-cache outlier"
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 3.00,
+        "p95": 3.36
+      },
+      "print_max_rss_bytes": 3538944,
+      "tui_idle_rss_kib": 3936,
+      "tui_after_prompt_rss_kib": 4256,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 17.52
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 17.41
+      }
+    },
+    "release-size": {
+      "binary_bytes": 4894032
+    }
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "53 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "pty_smoke_tmux": "pass",
+    "pty_approval_smoke_tmux": "pass",
+    "pty_guard_smoke_tmux": "pass",
+    "pty_diff_smoke_tmux": "pass",
+    "parallel_read_overlap": "pass",
+    "compaction_summary_resume": "pass"
+  },
+  "implemented": [
+    "read-only tools execute concurrently; write/exec stay serial",
+    "tool results stay in assistant source order",
+    "frozen tool specs for cache-stable requests",
+    "token estimate + threshold compaction with provider summary",
+    "session compaction record applied on resume",
+    "TUI diff cards for write/edit (colored +/- lines)",
+    "TUI compaction status lines"
+  ],
+  "not_measured": [
+    "1M-token session RSS",
+    "real provider network latency",
+    "session tree/fork (append+resume+compaction only)",
+    "blob recall for oversized tool outputs",
+    "eval harness"
+  ]
+}

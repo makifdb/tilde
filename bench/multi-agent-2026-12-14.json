@@ -1,0 +1,202 @@
+{
+  "suite": "multi_agent",
+  "date": "2026-12-14",
+  "mode": "deepseek",
+  "model": "deepseek-flash",
+  "scenarios": [
+    {
+      "name": "parallel-explorers",
+      "mode": "deepseek",
+      "model": "deepseek-flash",
+      "passed": true,
+      "agent_status": 0,
+      "check_status": 0,
+      "wall_ms": 6116,
+      "parent_runs": 3,
+      "wake_turns": 2,
+      "task_calls": 3,
+      "worker_calls": 0,
+      "task_result_calls": 0,
+      "task_result_wait_calls": 0,
+      "task_result_snapshot_calls": 0,
+      "parent_usage": {
+        "input": 19501,
+        "output": 711,
+        "cache_read": 18048,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "child_usage": {
+        "input": 14631,
+        "output": 801,
+        "cache_read": 12288,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "run_finished": [
+        "completed",
+        "completed",
+        "completed"
+      ],
+      "assistant_chars": 192,
+      "events": 432,
+      "timeline": [
+        "run_start",
+        "task:task: auth config",
+        "task:task: api config",
+        "task:task: web config",
+        "run_end:completed",
+        "run_start",
+        "run_end:completed",
+        "run_start",
+        "run_end:completed"
+      ],
+      "total_usage": {
+        "input": 34132,
+        "output": 1512,
+        "cache_read": 30336,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      }
+    },
+    {
+      "name": "parallel-workers",
+      "mode": "deepseek",
+      "model": "deepseek-flash",
+      "passed": true,
+      "agent_status": 0,
+      "check_status": 0,
+      "wall_ms": 4310,
+      "parent_runs": 3,
+      "wake_turns": 2,
+      "task_calls": 0,
+      "worker_calls": 3,
+      "task_result_calls": 0,
+      "task_result_wait_calls": 0,
+      "task_result_snapshot_calls": 0,
+      "parent_usage": {
+        "input": 14345,
+        "output": 418,
+        "cache_read": 13312,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "child_usage": {
+        "input": 16073,
+        "output": 497,
+        "cache_read": 14208,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "run_finished": [
+        "completed",
+        "completed",
+        "completed"
+      ],
+      "assistant_chars": 293,
+      "events": 169,
+      "timeline": [
+        "run_start",
+        "worker:worker: update alpha",
+        "worker:worker: update beta",
+        "worker:worker: update gamma",
+        "run_end:completed",
+        "run_start",
+        "run_end:completed",
+        "run_start",
+        "run_end:completed"
+      ],
+      "total_usage": {
+        "input": 30418,
+        "output": 915,
+        "cache_read": 27520,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      }
+    },
+    {
+      "name": "partial-resume-worker",
+      "mode": "deepseek",
+      "model": "deepseek-flash",
+      "passed": true,
+      "agent_status": 0,
+      "check_status": 0,
+      "wall_ms": 6680,
+      "parent_runs": 2,
+      "wake_turns": 1,
+      "task_calls": 0,
+      "worker_calls": 2,
+      "task_result_calls": 0,
+      "task_result_wait_calls": 0,
+      "task_result_snapshot_calls": 0,
+      "parent_usage": {
+        "input": 17829,
+        "output": 597,
+        "cache_read": 16768,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "child_usage": {
+        "input": 6106,
+        "output": 407,
+        "cache_read": 5248,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      },
+      "run_finished": [
+        "completed",
+        "completed"
+      ],
+      "assistant_chars": 280,
+      "events": 387,
+      "timeline": [
+        "run_start",
+        "worker:worker: Read facts.txt and write answer.txt containing the sum of alpha and beta",
+        "run_end:completed",
+        "run_start",
+        "worker:worker: Continue the task: read facts.txt and write the final integer sum to ans",
+        "run_end:completed"
+      ],
+      "total_usage": {
+        "input": 23935,
+        "output": 1004,
+        "cache_read": 22016,
+        "cache_write": 0,
+        "cost_usd": 0.0
+      }
+    }
+  ],
+  "totals": {
+    "passed": 3,
+    "failed": 0,
+    "wall_ms": 17106,
+    "parent_runs": 8,
+    "wake_turns": 5,
+    "task_calls": 3,
+    "worker_calls": 5,
+    "task_result_calls": 0,
+    "task_result_wait_calls": 0,
+    "task_result_snapshot_calls": 0,
+    "parent_usage": {
+      "input": 51675,
+      "output": 1726,
+      "cache_read": 48128,
+      "cache_write": 0,
+      "cost_usd": 0.0
+    },
+    "child_usage": {
+      "input": 36810,
+      "output": 1705,
+      "cache_read": 31744,
+      "cache_write": 0,
+      "cost_usd": 0.0
+    },
+    "total_usage": {
+      "input": 88485,
+      "output": 3431,
+      "cache_read": 79872,
+      "cache_write": 0,
+      "cost_usd": 0.0
+    }
+  }
+}

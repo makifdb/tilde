@@ -1,0 +1,65 @@
+{
+  "phase": "Phase 3a (parallel coordinated subagents, task manager, worktree isolation)",
+  "date": "2026-12-14",
+  "host": {
+    "os": "macOS 27.2.0",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "profiles": {
+    "release": {
+      "binary_bytes": 16283056,
+      "version_ms": {
+        "runs": 10,
+        "median": 5.28,
+        "p95": 12.19
+      },
+      "print_ms": {
+        "runs": 10,
+        "median": 4.46,
+        "p95": 4.94
+      },
+      "print_max_rss_bytes": 10223616,
+      "pty_first_frame_ms": {
+        "runs": 5,
+        "median": 28.43
+      },
+      "pty_first_input_ms": {
+        "runs": 5,
+        "median": 4.68
+      }
+    }
+  },
+  "one_million_token_session": {
+    "synthetic_messages": 1000,
+    "estimated_tokens": 1000000,
+    "max_rss_bytes": 15613952,
+    "target_bytes": 125829120,
+    "pass": true,
+    "note": "mock provider, no compaction (context-window 2M); session load + request clone"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "436 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "deterministic_task_eval": "50/50 passed",
+    "pty_smokes": "pass",
+    "eval_approval_sandbox_openai_smokes": "pass",
+    "tui_tasks_and_worker_smoke": "pass"
+  },
+  "implemented": [
+    "shared workspace activity log with line-range overlap notices and peer-named stale-edit errors",
+    "worker write scopes with early glob denial while reads stay unrestricted",
+    "parallel task/worker subagents with shared concurrency cap and queued cancellation",
+    "SubagentManager with live progress, background runs, steering, per-task cancel and task_result wait",
+    "TUI /tasks panel and status-bar tasks counter",
+    "optional worker git worktree isolation with base SHA, changed-file trailer and clean cleanup",
+    "per-call subagent model/variant overrides and live on_model_change propagation",
+    "shared coordinator undo snapshots for worker writes"
+  ],
+  "not_measured": [
+    "real provider network latency",
+    "multi-agent real-model task-success benchmark",
+    "worktree creation cost on very large repositories"
+  ]
+}

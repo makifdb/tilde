@@ -1,0 +1,56 @@
+{
+  "phase": "Phase 1l (expanded task-success eval)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 7202960,
+    "release_size_bytes": 4943760,
+    "note": "unchanged from Phase 1k; eval tasks/fixtures only"
+  },
+  "task_eval": {
+    "tasks": [
+      "fix-add: read/edit a failing Rust add function, run cargo test",
+      "fix-multiply: read/edit a failing Rust multiply function, run cargo test",
+      "rename-symbol: rename old_name to new_name, run cargo test",
+      "find-port: locate config port 3000 and change only it to 8080",
+      "write-greeting: write greeting.txt and verify content"
+    ],
+    "deterministic": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0,
+      "wall_seconds": 22.27
+    }
+  },
+  "provider": {
+    "kind": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "note": "session-only key; not written to the repository"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "68 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass",
+    "eval_smoke": "10/10 passed",
+    "eval_tasks_deterministic": "5/5 passed",
+    "eval_tasks_deepseek": "5/5 passed",
+    "real_provider_tool_loop": "write+read passed"
+  },
+  "next": [
+    "grow task eval to 30-50 tasks",
+    "OpenAI provider smoke",
+    "default-off hybrid retrieval"
+  ]
+}

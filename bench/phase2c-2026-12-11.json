@@ -1,0 +1,29 @@
+{
+  "phase": "Phase 2c (full-width palette + status spacing)",
+  "date": "2026-12-11",
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "rustc": "1.96.1"
+  },
+  "binary": {
+    "release_bytes": 12356896,
+    "release_size_bytes": 10014096
+  },
+  "ui": {
+    "palette_width": "full terminal width (restored)",
+    "status_spacing": "model badge + one raw space + spinner/state",
+    "status_example": "deepseek-flash  ● ready · 0 in / 0 out / 0 cached",
+    "current_model_marker": "●",
+    "single_model_command": "/models"
+  },
+  "smoke": {
+    "full_width_palette": "pass",
+    "status_spacing": "pass"
+  },
+  "checks": {
+    "cargo_fmt_check": "pass",
+    "cargo_test_workspace": "77 tests passed",
+    "cargo_clippy_all_targets_deny_warnings": "pass"
+  }
+}
