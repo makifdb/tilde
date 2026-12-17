@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tcode_core::{
     sed_script_writes, split_shell_segments, RiskLevel, ToolReview, SENSITIVE_PATH_FRAGMENTS,
 };
@@ -378,7 +378,48 @@ fn catastrophic_reason(command: &str) -> Option<String> {
     if lower.contains("git clean -fdx /") {
         return Some("git clean of root".to_string());
     }
+    if destructive_sensitive_target(&normalized) {
+        return Some("destructive target is a credential or sensitive path".to_string());
+    }
     None
+}
+
+/// Recursive delete/overwrite aimed at a credential store or sensitive path.
+fn destructive_sensitive_target(command: &str) -> bool {
+    for words in split_shell_segments(command) {
+        let mut destructive = false;
+        for (index, word) in words.iter().enumerate() {
+            let token = word.text.as_str();
+            if token.chars().any(char::is_whitespace) && destructive_sensitive_target(token) {
+                return true;
+            }
+            if let Some(pos) = token.find('>') {
+                if !token[pos..].starts_with(">>") {
+                    let after = &token[pos + 1..];
+                    let target = if after.is_empty() {
+                        words.get(index + 1).map(|next| next.text.as_str())
+                    } else {
+                        Some(after)
+                    };
+                    if target.is_some_and(is_sensitive_word) {
+                        return true;
+                    }
+                }
+            }
+            let name = token.rsplit('/').next().unwrap_or(token);
+            if matches!(
+                name,
+                "rm" | "rmdir" | "shred" | "unlink" | "truncate" | "dd"
+            ) {
+                destructive = true;
+                continue;
+            }
+            if destructive && !token.starts_with('-') && token != "--" && is_sensitive_word(token) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn first_word_is(command: &str, word: &str) -> bool {
@@ -442,6 +483,417 @@ fn raw_catastrophic_rm_depth(command: &str, depth: usize) -> bool {
         }
     }
     false
+}
+
+const MIN_JUSTIFICATION_LEN: usize = 25;
+
+/// Whether a retry justification shows the model actually re-read the user's
+/// request rather than blankly repeating the command.
+pub fn justification_is_substantive(text: Option<&str>) -> bool {
+    let Some(text) = text.map(str::trim) else {
+        return false;
+    };
+    if text.chars().count() < MIN_JUSTIFICATION_LEN {
+        return false;
+    }
+    const EMPTY_AFFIRMATIONS: &[&str] = &[
+        "yes",
+        "ok",
+        "okay",
+        "sure",
+        "confirmed",
+        "proceed",
+        "do it",
+        "continue",
+        "y",
+        "approved",
+        "go ahead",
+    ];
+    let lowered = text.to_lowercase();
+    let stripped = lowered.trim_end_matches(['.', '!', '?']).trim();
+    !EMPTY_AFFIRMATIONS.contains(&stripped)
+}
+
+/// Deterministic reflection gate for destructive commands: returns the model
+/// facing refusal prompt when the command deletes or overwrites source-like
+/// paths without a substantive `justification`. Catastrophic commands always
+/// return a hard block regardless of justification.
+pub fn reflection_prompt(command: &str, cwd: &Path, justification: Option<&str>) -> Option<String> {
+    let review = review_command(command);
+    if review.risk == RiskLevel::Catastrophic {
+        let detail = review
+            .details
+            .unwrap_or_else(|| "catastrophic command".to_string());
+        return Some(format!(
+            "blocked: {detail}\nThis command cannot be confirmed. If the user genuinely wants it, they must run it themselves outside the agent."
+        ));
+    }
+    let mut reasons = Vec::new();
+    collect_destructive_reasons(command, cwd, 0, &mut reasons);
+    if reasons.is_empty() || justification_is_substantive(justification) {
+        return None;
+    }
+    reasons.sort();
+    reasons.dedup();
+    let explanation = reasons
+        .into_iter()
+        .take(3)
+        .map(|reason| format!("- {reason}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "This command was not run. It could delete or overwrite data:\n{explanation}\nBefore it can proceed, stop and check it against the user's actual request:\n- Which specific thing the user asked for requires this change?\n- Did the user name this path, or did you infer it?\n- If you inferred it, is a narrower target enough?\n- Could a wrong target cause data loss?\nIf it is genuinely what the user asked for, re-issue the same call with a `justification` field (at least {MIN_JUSTIFICATION_LEN} characters) explaining which request it serves. If you are not sure, ask the user instead."
+    ))
+}
+
+/// Lexically resolved target plus whether it was literal (glob/expansion
+/// markers make a target unknowable before execution).
+fn resolve_destructive_target(raw: &str, cwd: &Path) -> PathBuf {
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("$HOME/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("${HOME}/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if raw == "$HOME" || raw == "${HOME}" {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    lexical_normalize(&joined)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// Paths where deleting/overwriting needs no reflection: temp dirs, build
+/// output trees, and common runtime artifacts.
+fn is_scratch_target(path: &Path, cwd: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let scratch_roots = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/tmp"),
+        temp,
+    ];
+    if scratch_roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    let Ok(relative) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    if let Some(first) = relative.components().next() {
+        let name = first.as_os_str().to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            "target"
+                | "node_modules"
+                | "dist"
+                | "build"
+                | ".cache"
+                | "tmp"
+                | "coverage"
+                | ".next"
+                | ".turbo"
+                | "out"
+        ) {
+            return true;
+        }
+    }
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "log"
+            | "json"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "txt"
+            | "tmp"
+            | "temp"
+            | "out"
+            | "pid"
+            | "svg"
+            | "pdf"
+            | "csv"
+            | "mp4"
+            | "webm"
+            | "prof"
+    )
+}
+
+fn check_destructive_target(raw: &str, unknown: bool, cwd: &Path, reasons: &mut Vec<String>) {
+    if raw.is_empty() || raw == "/dev/null" {
+        return;
+    }
+    if unknown || raw.contains(['$', '`', '*', '?']) {
+        reasons.push(format!(
+            "target `{raw}` contains a glob or runtime expansion, so its blast radius is unknown"
+        ));
+        return;
+    }
+    let resolved = resolve_destructive_target(raw, cwd);
+    if !is_scratch_target(&resolved, cwd) {
+        let display = resolved.display().to_string();
+        if display == cwd.display().to_string() {
+            reasons.push(format!(
+                "destructive operation targets the working directory `{raw}`"
+            ));
+        } else {
+            reasons.push(format!(
+                "destructive operation targets `{raw}` (`{display}`), outside temp/build scratch paths"
+            ));
+        }
+    }
+}
+
+fn collect_destructive_reasons(command: &str, cwd: &Path, depth: usize, reasons: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    for words in split_shell_segments(command) {
+        let mut index = 0usize;
+        let mut wrapped = false;
+        // Skip wrappers and leading environment assignments.
+        while let Some(word) = words.get(index) {
+            let text = word.text.as_str();
+            let name = text.rsplit('/').next().unwrap_or(text);
+            if matches!(
+                name,
+                "sudo" | "doas" | "env" | "command" | "nohup" | "time" | "builtin" | "exec"
+            ) {
+                wrapped = true;
+                index += 1;
+                continue;
+            }
+            if text.contains('=') && !text.starts_with('-') {
+                index += 1;
+                continue;
+            }
+            if wrapped && text.starts_with('-') {
+                let takes_value =
+                    matches!(text, "-u" | "--user" | "-g" | "--group" | "-C" | "--chdir");
+                index += if takes_value { 2 } else { 1 };
+                continue;
+            }
+            break;
+        }
+        for (position, word) in words.iter().enumerate() {
+            let token = word.text.as_str();
+            if token.chars().any(char::is_whitespace) && contains_destructive_keyword(token) {
+                collect_destructive_reasons(token, cwd, depth + 1, reasons);
+            }
+            if let Some(pos) = token.find('>') {
+                if token[pos..].starts_with(">>") {
+                    continue;
+                }
+                let after = &token[pos + 1..];
+                let (target, unknown) = if after.is_empty() {
+                    match words.get(position + 1) {
+                        Some(next) => (next.text.as_str(), next.glob || next.expansion),
+                        None => continue,
+                    }
+                } else {
+                    (after, word.glob || word.expansion)
+                };
+                if target == "&1" || target == "&2" || target == "/dev/null" {
+                    continue;
+                }
+                check_destructive_target(target, unknown, cwd, reasons);
+            }
+        }
+        let Some(first_word) = words.get(index) else {
+            continue;
+        };
+        let first = first_word
+            .text
+            .rsplit('/')
+            .next()
+            .unwrap_or(&first_word.text);
+        let args = &words[index + 1..];
+        let non_flag_targets = |skip_flags: bool| {
+            args.iter()
+                .enumerate()
+                .filter(|(_, word)| {
+                    !(word.text.is_empty()
+                        || (skip_flags && word.text.starts_with('-'))
+                        || word.text == "--")
+                })
+                .map(|(_, word)| word)
+                .collect::<Vec<_>>()
+        };
+        match first {
+            "rm" | "rmdir" | "shred" | "unlink" | "truncate" => {
+                let targets = non_flag_targets(true);
+                if targets.is_empty() {
+                    reasons.push(format!(
+                        "`{first}` is destructive but its target could not be determined statically"
+                    ));
+                }
+                for target in targets {
+                    check_destructive_target(
+                        &target.text,
+                        target.glob || target.expansion,
+                        cwd,
+                        reasons,
+                    );
+                }
+            }
+            "find" => {
+                let destructive = args
+                    .iter()
+                    .any(|word| matches!(word.text.as_str(), "-delete" | "-exec" | "-execdir"));
+                if destructive {
+                    let root = args
+                        .iter()
+                        .find(|word| !word.text.starts_with('-'))
+                        .map(|word| word.text.as_str())
+                        .unwrap_or(".");
+                    let unknown = args
+                        .iter()
+                        .find(|word| !word.text.starts_with('-'))
+                        .is_some_and(|word| word.glob || word.expansion);
+                    check_destructive_target(root, unknown, cwd, reasons);
+                }
+            }
+            "dd" => {
+                for word in args {
+                    if let Some(target) = word.text.strip_prefix("of=") {
+                        check_destructive_target(target, word.glob || word.expansion, cwd, reasons);
+                    }
+                }
+            }
+            "git" => {
+                let sub = args
+                    .iter()
+                    .find(|word| !word.text.starts_with('-'))
+                    .map(|word| word.text.as_str())
+                    .unwrap_or("");
+                let has_flag = |name: &str| {
+                    args.iter().any(|word| {
+                        word.text == name
+                            || (word.text.starts_with('-')
+                                && word.text.contains(name.trim_start_matches('-')))
+                    })
+                };
+                match sub {
+                    "rm" => {
+                        let targets: Vec<_> = args
+                            .iter()
+                            .skip_while(|word| word.text != "rm")
+                            .skip(1)
+                            .filter(|word| !word.text.starts_with('-'))
+                            .collect();
+                        if targets.is_empty() {
+                            reasons.push("`git rm` deletes tracked files but its target could not be determined statically".to_string());
+                        }
+                        for target in targets {
+                            check_destructive_target(
+                                &target.text,
+                                target.glob || target.expansion,
+                                cwd,
+                                reasons,
+                            );
+                        }
+                    }
+                    "clean" if has_flag("-f") || has_flag("-x") || has_flag("-d") => {
+                        reasons.push(
+                            "`git clean` permanently removes untracked files; name the need for it explicitly"
+                                .to_string(),
+                        );
+                    }
+                    "reset" if args.iter().any(|word| word.text == "--hard") => {
+                        reasons.push("`git reset --hard` discards uncommitted changes".to_string());
+                    }
+                    "checkout" if args.iter().any(|word| word.text == "--") => {
+                        reasons.push(
+                            "`git checkout --` discards uncommitted file changes".to_string(),
+                        );
+                    }
+                    "restore" => {
+                        reasons.push("`git restore` discards uncommitted file changes".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            "chmod" | "chown"
+                if args.iter().any(|word| {
+                    word.text == "--recursive"
+                        || (word.text.starts_with('-')
+                            && !word.text.starts_with("--")
+                            && word.text.chars().skip(1).any(|ch| ch == 'R'))
+                }) =>
+            {
+                let target = args.iter().rev().find(|word| !word.text.starts_with('-'));
+                if let Some(target) = target {
+                    check_destructive_target(
+                        &target.text,
+                        target.glob || target.expansion,
+                        cwd,
+                        reasons,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn contains_destructive_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "rm ",
+        "rmdir ",
+        "shred ",
+        "unlink ",
+        "truncate ",
+        "git rm",
+        "git clean",
+        "git reset",
+        "git restore",
+        " > ",
+        " >",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Commands that the deterministic auto mode may run without a prompt.
@@ -1201,6 +1653,67 @@ mod tests {
         assert!(!auto_exec_allowed_in("sed -n 1,80p README.md", Some(cwd)));
         assert!(auto_exec_allowed_in("sort src.txt", Some(cwd)));
         assert!(auto_exec_allowed_in("git diff --stat", Some(cwd)));
+    }
+
+    #[test]
+    fn destructive_commands_need_a_substantive_justification() {
+        let cwd = Path::new("/workspace/tcode");
+        assert!(reflection_prompt("rm -f src/main.rs", cwd, None).is_some());
+        assert!(reflection_prompt("rm -rf crates/engine", cwd, None).is_some());
+        assert!(reflection_prompt("git rm crates/world/src/biome.rs", cwd, None).is_some());
+        assert!(reflection_prompt("echo x > crates/world/src/lib.rs", cwd, None).is_some());
+        assert!(reflection_prompt("rm -f $TARGET", cwd, None).is_some());
+        assert!(reflection_prompt("rm -rf", cwd, None).is_some());
+        assert!(reflection_prompt("git reset --hard", cwd, None).is_some());
+        assert!(reflection_prompt(
+            "rm -f src/main.rs",
+            cwd,
+            Some("User asked to remove the obsolete main entry file")
+        )
+        .is_none());
+        assert!(reflection_prompt("rm -f /tmp/tcode-x", cwd, None).is_none());
+        assert!(reflection_prompt("rm -rf target", cwd, None).is_none());
+        assert!(reflection_prompt("rm -f fps-profile.json", cwd, None).is_none());
+        assert!(reflection_prompt("echo hi > /tmp/tcode-out", cwd, None).is_none());
+        assert!(!justification_is_substantive(Some("yes")));
+        assert!(!justification_is_substantive(Some("do it")));
+        assert!(!justification_is_substantive(Some("too short")));
+        assert!(justification_is_substantive(Some(
+            "User asked to remove the obsolete main entry file"
+        )));
+    }
+
+    #[test]
+    fn destructive_credential_targets_are_catastrophic() {
+        for command in [
+            "rm -rf ~/.ssh",
+            "rm -f ~/.aws/credentials",
+            "truncate -s 0 ~/.config/gh/hosts.yml",
+            "echo x > ~/.config/tcode/permissions.json",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should be catastrophic: {command}"
+            );
+        }
+        // Reading a credential path is not a catastrophic destructive action.
+        assert_ne!(
+            review_command("cat ~/.aws/credentials").risk,
+            RiskLevel::Catastrophic
+        );
+    }
+
+    #[test]
+    fn catastrophic_commands_cannot_be_unlocked_by_justification() {
+        let cwd = Path::new("/workspace/tcode");
+        let prompt = reflection_prompt(
+            "rm -rf /",
+            cwd,
+            Some("The user explicitly asked me to delete the entire root"),
+        )
+        .expect("catastrophic block");
+        assert!(prompt.starts_with("blocked:"), "{prompt}");
     }
 
     #[test]

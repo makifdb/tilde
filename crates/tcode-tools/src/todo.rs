@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tcode_core::{TodoItem, TodoStatus, Tool, ToolContext, ToolError, ToolOutput, ToolTier};
 use tokio_util::sync::CancellationToken;
@@ -14,8 +15,35 @@ struct TodoArgs {
 #[derive(Debug, Deserialize)]
 struct TodoInput {
     text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_status")]
     status: Option<TodoStatus>,
+}
+
+/// Accepts the common status synonyms models emit instead of rejecting them
+/// with an invalid-args error: completed/complete/finished map to done,
+/// in-progress maps to in_progress, cancelled maps to done.
+fn deserialize_status<'de, D>(deserializer: D) -> Result<Option<TodoStatus>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let status = Option::<String>::deserialize(deserializer)?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let normalized = status.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    let parsed = match normalized.as_str() {
+        "pending" => TodoStatus::Pending,
+        "in_progress" | "inprogress" => TodoStatus::InProgress,
+        "done" | "complete" | "completed" | "finished" | "cancelled" | "canceled" => {
+            TodoStatus::Done
+        }
+        other => {
+            return Err(D::Error::custom(format!(
+                "unknown status `{other}`; expected one of pending, in_progress, done"
+            )))
+        }
+    };
+    Ok(Some(parsed))
 }
 
 pub struct TodoTool;
@@ -27,11 +55,11 @@ impl Tool for TodoTool {
     }
 
     fn description(&self) -> &str {
-        "Replace the session todo list. At most one item may be in_progress."
+        "Replace the session todo list. At most one item may be in_progress. Status aliases such as completed, finished, and in-progress are accepted."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
-        &["Use todo for multi-step tasks to keep progress visible; keep at most one item in progress, mark items done as soon as they finish, and skip it for trivial tasks."]
+        &["Use todo for multi-step tasks to keep progress visible; keep at most one item in progress, mark items done as soon as they finish, and skip it for trivial tasks. Keep items accurate: incomplete items trigger automatic continuation until they are marked done or removed."]
     }
 
     fn schema(&self) -> Value {
@@ -46,7 +74,8 @@ impl Tool for TodoTool {
                             "text": { "type": "string" },
                             "status": {
                                 "type": "string",
-                                "enum": ["pending", "in_progress", "done"]
+                                "enum": ["pending", "in_progress", "done"],
+                                "description": "Canonical values pending, in_progress, done; aliases completed, finished, in-progress are accepted"
                             }
                         },
                         "required": ["text"],

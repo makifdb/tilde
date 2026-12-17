@@ -28,7 +28,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a UTF-8 text file, a blob://<hash> handle, an image (PNG/JPEG/WebP/GIF) or a PDF document, returned as an attachment. Text supports optional 1-based line offset/limit; a full read unlocks write and any read unlocks edit."
+        "Read a UTF-8 text file, a blob://<hash> handle, an image (PNG/JPEG/WebP/GIF) or a PDF document, returned as an attachment. Text supports optional 1-based line offset/limit; a full read unlocks write, while edit reads fresh file content itself."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {

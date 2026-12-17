@@ -449,6 +449,41 @@ impl Drop for SessionlessStorage {
     }
 }
 
+/// Enforces `restricted_folders` in front of a headless approver that has no
+/// prompt channel: every call touching a restricted folder is denied.
+struct RestrictedApprover {
+    inner: Arc<dyn Approver>,
+    rules: RuleStore,
+    cwd: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Approver for RestrictedApprover {
+    async fn approve(
+        &self,
+        request: ApprovalRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> ApprovalOutcome {
+        if cancel.is_cancelled() {
+            return ApprovalOutcome::deny("approval cancelled");
+        }
+        if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
+            return ApprovalOutcome::deny(format!(
+                "restricted folder requires explicit approval: {folder}"
+            ));
+        }
+        self.inner.approve(request, cancel).await
+    }
+
+    fn needs_context(&self) -> bool {
+        self.inner.needs_context()
+    }
+
+    fn system_instruction(&self) -> Option<&'static str> {
+        self.inner.system_instruction()
+    }
+}
+
 /// Headless auto mode has no UI to prompt, so actions outside the deterministic
 /// allowlist or reviewer allow are denied.
 struct AutoApprover {
@@ -510,6 +545,11 @@ impl Approver for AutoApprover {
                 return ApprovalOutcome::deny("auto mode has no prompt; action requires approval");
             }
             _ => {}
+        }
+        if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
+            return ApprovalOutcome::deny(format!(
+                "restricted folder requires explicit approval: {folder}"
+            ));
         }
         let allow_by_rule = effect == Some(RuleEffect::Allow);
         match request.tier {
@@ -1208,7 +1248,8 @@ async fn run(args: Args) -> Result<ExitCode, String> {
         (None, None)
     };
 
-    let setup = build_setup(
+    let wrap_restricted = approver_override.is_none() && rules.has_restricted_folders();
+    let mut setup = build_setup(
         &args,
         &settings,
         provider,
@@ -1218,6 +1259,13 @@ async fn run(args: Args) -> Result<ExitCode, String> {
         &loaded_config,
     )
     .await?;
+    if wrap_restricted {
+        setup.approver = Arc::new(RestrictedApprover {
+            inner: setup.approver.clone(),
+            rules: rules.clone(),
+            cwd: cwd.clone(),
+        });
+    }
     let _sessionless_guard = SessionlessStorage::new(setup.sessionless_root.clone());
 
     if args.gc {

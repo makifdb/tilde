@@ -228,6 +228,14 @@ pub trait Tool: Send + Sync {
         Ok(ToolReview::new(args.to_string(), RiskLevel::Confirm))
     }
 
+    /// Deterministic gate that runs before approval. Returning an error hands
+    /// the message back to the model as the tool result without prompting or
+    /// reviewing the call (for example a destructive command that needs a
+    /// justification retry).
+    fn preflight(&self, _ctx: &ToolContext, _args: &Value) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     async fn execute(
         &self,
         ctx: &ToolContext,

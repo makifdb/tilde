@@ -11,6 +11,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::helpers::{lossy, parse_args};
+
+const SHELL_FILE_EDIT_HINT: &str = "Note: this command edits files in place. Next time use `edit` (exact replacements, all-or-nothing, pass `edits` for several) or `write` (complete rewrites); they report a reviewable diff and reject ambiguous matches.";
 use crate::jobs::JobManager;
 use crate::minimizer::{minimize_command, normalize_terminal_text};
 use crate::sandbox::Sandbox;
@@ -34,6 +36,9 @@ struct BashArgs {
     timeout_ms: Option<u64>,
     #[serde(default)]
     background: bool,
+    /// Required only when re-issuing a destructive command after reflection.
+    #[serde(default)]
+    justification: Option<String>,
 }
 
 #[derive(Default)]
@@ -65,29 +70,41 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run a foreground bash command in the workspace. Output is capped; the process group is killed on timeout or cancel. timeout_ms defaults to 30000 and must be between 100 and 300000; use background: true for longer commands."
+        if self.jobs.is_some() {
+            "Run a foreground bash command in the workspace. Output is capped; on timeout the running command is promoted to a background job instead of being killed. timeout_ms defaults to 30000 and must be between 100 and 300000; use background: true to start a job directly."
+        } else {
+            "Run a foreground bash command in the workspace. Output is capped; the process group is killed on timeout or cancel. timeout_ms defaults to 30000 and must be between 100 and 300000."
+        }
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
         if self.jobs.is_some() {
             &[
-                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read and does not satisfy the edit guard.",
-                "Do not edit source files with shell commands (sed, python heredocs, patches); shell writes are not tracked as reads and later edit calls fail with a stale-read error.",
-                "Prefer foreground commands; start a background job only when you need to keep working while it runs and have tools to manage it. Foreground commands time out after timeout_ms (default 30000, max 300000).",
+                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read.",
+                "Do not edit source files with shell commands (sed, python heredocs, patches); prefer edit/write so changes are tracked and diffs are reviewable.",
+                "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
+                "Prefer foreground commands. A foreground command that exceeds timeout_ms continues as a background job; use job action output or wait to read its progress, and job_kill to stop it. Do not rerun a promoted command; use job wait instead of sleep loops.",
             ]
         } else {
             &[
-                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read and does not satisfy the edit guard.",
-                "Do not edit source files with shell commands (sed, python heredocs, patches); shell writes are not tracked as reads and later edit calls fail with a stale-read error.",
+                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read.",
+                "Do not edit source files with shell commands (sed, python heredocs, patches); prefer edit/write so changes are tracked and diffs are reviewable.",
+                "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
                 "Foreground commands time out after timeout_ms (default 30000, max 300000).",
             ]
         }
     }
 
     fn schema(&self) -> Value {
+        let timeout_description = if self.jobs.is_some() {
+            "Timeout in milliseconds (default 30000, max 300000); a command still running at the deadline continues as a background job"
+        } else {
+            "Timeout in milliseconds (default 30000, max 300000)"
+        };
         let mut properties = json!({
             "command": { "type": "string" },
-            "timeout_ms": { "type": "integer", "minimum": MIN_TIMEOUT_MS, "maximum": MAX_TIMEOUT_MS, "description": "Timeout in milliseconds (default 30000, max 300000); use background: true for longer commands" }
+            "timeout_ms": { "type": "integer", "minimum": MIN_TIMEOUT_MS, "maximum": MAX_TIMEOUT_MS, "description": timeout_description },
+            "justification": { "type": "string", "description": "Only when re-issuing a destructive command refused for missing justification: explain which user request it serves (at least 25 characters)" }
         });
         if self.jobs.is_some() {
             properties["background"] = json!({
@@ -110,6 +127,21 @@ impl Tool for BashTool {
     fn review(&self, args: &Value) -> Result<ToolReview, ToolError> {
         let args: BashArgs = parse_args(args.clone())?;
         Ok(crate::bash_review::review_command(&args.command))
+    }
+
+    fn preflight(&self, ctx: &ToolContext, args: &Value) -> Result<(), ToolError> {
+        let args: BashArgs = parse_args(args.clone())?;
+        if args.command.trim().is_empty() {
+            return Ok(());
+        }
+        match crate::bash_review::reflection_prompt(
+            &args.command,
+            ctx.cwd(),
+            args.justification.as_deref(),
+        ) {
+            Some(prompt) => Err(ToolError::Message(prompt)),
+            None => Ok(()),
+        }
     }
 
     async fn execute(
@@ -174,6 +206,7 @@ impl Tool for BashTool {
         #[cfg(unix)]
         command.process_group(0);
 
+        let started = std::time::Instant::now();
         let mut child = command
             .spawn()
             .map_err(|error| ToolError::Message(format!("cannot spawn command: {error}")))?;
@@ -251,7 +284,44 @@ impl Tool for BashTool {
             }
         }
 
+        let mut promotion_note = None;
         if timed_out {
+            if !child_done {
+                if let Some(jobs) = &self.jobs {
+                    match jobs.adopt(
+                        &args.command,
+                        child,
+                        Arc::clone(&stdout_capture),
+                        Arc::clone(&stderr_capture),
+                        started,
+                    ) {
+                        Ok(id) => {
+                            // Capture tasks keep reading the pipes; dropping
+                            // their handles detaches them.
+                            drop(stdout_task);
+                            drop(stderr_task);
+                            let content = format!(
+                                "command exceeded foreground timeout after {} ms and is continuing in background (not killed).\njob: #{id}\ncommand: {}\nUse job action output or wait with id {id} to read progress; job_kill stops it.\nThe timeout_ms parameter is in milliseconds; pass a larger value or omit it for commands expected to take longer.",
+                                timeout.as_millis(),
+                                args.command
+                            );
+                            return Ok(ToolOutput::new(
+                                content,
+                                format!("bash promoted to job #{id}"),
+                            )
+                            .with_ui(ToolUi::Job {
+                                id: Some(id),
+                                status: "running".to_string(),
+                            }));
+                        }
+                        Err(boxed) => {
+                            let (reason, returned_child) = *boxed;
+                            child = returned_child;
+                            promotion_note = Some(reason);
+                        }
+                    }
+                }
+            }
             // Kill the group even when the shell already exited: on Unix that
             // still reaches background descendants holding the pipes.
             kill_group(pid);
@@ -288,8 +358,12 @@ impl Tool for BashTool {
             let out = lossy(&stdout);
             let err = lossy(&stderr);
             let mut raw = format!(
-                "exit_code: 124\ncommand timed out after {} ms\n",
-                timeout.as_millis()
+                "exit_code: 124\ncommand timed out after {} ms{}\n",
+                timeout.as_millis(),
+                promotion_note
+                    .as_deref()
+                    .map(|note| format!(" (not promoted to background: {note})"))
+                    .unwrap_or_default()
             );
             if !out.is_empty() {
                 raw.push_str("stdout:\n");
@@ -339,6 +413,10 @@ impl Tool for BashTool {
             content
         };
         let mut content = format_content(&minimized.stdout, &minimized.stderr);
+        if let Some(hint) = shell_file_edit_hint(&args.command) {
+            content.push_str(hint);
+            content.push('\n');
+        }
         if abandoned_output {
             content.push_str(
                 "[shell exited; background process kept output open; stopped reading after 100 ms]\n",
@@ -362,6 +440,36 @@ impl Tool for BashTool {
         });
         Ok(output)
     }
+}
+
+/// Detect shell commands that rewrite source files in place, where a missed
+/// match can silently do nothing. The command still runs; the model is nudged
+/// toward the tracked edit/write tools next time.
+fn shell_file_edit_hint(command: &str) -> Option<&'static str> {
+    let compact = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sed_in_place = compact.split(['|', ';', '&']).any(|segment| {
+        let mut words = segment.split_whitespace();
+        words.next() == Some("sed")
+            && words.any(|word| {
+                word == "--in-place"
+                    || word.starts_with("--in-place=")
+                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('i'))
+            })
+    });
+    let perl_in_place = compact
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0] == "perl" && pair[1].starts_with('-') && pair[1].contains('i'));
+    let script_rewrite = (compact.contains("python") || compact.contains("node "))
+        && (compact.contains(".replace(") || compact.contains("re.sub("))
+        && (compact.contains(",'w')")
+            || compact.contains(",\"w\")")
+            || compact.contains(", 'w')")
+            || compact.contains(", \"w\")")
+            || compact.contains("write_text(")
+            || compact.contains("writeFileSync("));
+    (sed_in_place || perl_in_place || script_rewrite).then_some(SHELL_FILE_EDIT_HINT)
 }
 
 /// Output of a `!` shell command the TUI ran directly, outside the agent loop.
@@ -633,6 +741,17 @@ fn shell_invocation(command: &str) -> (std::path::PathBuf, Vec<String>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shell_in_place_edits_get_a_tracked_tool_hint() {
+        assert!(shell_file_edit_hint("sed -i 's/a/b/' src/lib.rs").is_some());
+        assert!(shell_file_edit_hint(
+            "python3 -c \"p='x'; open(p,'w').write(p.replace('a','b'))\""
+        )
+        .is_some());
+        assert!(shell_file_edit_hint("cargo test").is_none());
+        assert!(shell_file_edit_hint("git status").is_none());
+    }
+
     #[tokio::test]
     async fn timeout_above_schema_max_is_rejected() {
         let tool = BashTool::new(None);
@@ -688,6 +807,65 @@ mod tests {
             .content
             .contains("background process kept output open"));
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn preflight_requires_justification_for_destructive_commands() {
+        let workspace = std::env::current_dir().unwrap();
+        let ctx = ToolContext::new(&workspace, &[]).unwrap();
+        let tool = BashTool::default();
+        let refused = tool
+            .preflight(&ctx, &json!({"command": "rm -f src/main.rs"}))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("re-issue"), "{refused}");
+        assert!(refused.contains("justification"), "{refused}");
+        tool.preflight(
+            &ctx,
+            &json!({
+                "command": "rm -f src/main.rs",
+                "justification": "User asked to delete the obsolete entry file"
+            }),
+        )
+        .unwrap();
+        tool.preflight(&ctx, &json!({"command": "rm -f /tmp/tcode-scratch"}))
+            .unwrap();
+        let blocked = tool
+            .preflight(&ctx, &json!({"command": "rm -rf /"}))
+            .unwrap_err()
+            .to_string();
+        assert!(blocked.starts_with("blocked:"), "{blocked}");
+    }
+
+    #[tokio::test]
+    async fn timeout_promotes_running_command_to_a_background_job() {
+        let jobs = Arc::new(JobManager::new(None));
+        let tool = BashTool::with_jobs(None, jobs.clone());
+        let ctx = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+        let started = std::time::Instant::now();
+        let output = tool
+            .execute(
+                &ctx,
+                json!({"command": "sleep 30", "timeout_ms": 150}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error, "{}", output.content);
+        assert!(
+            output.content.contains("continuing in background"),
+            "{}",
+            output.content
+        );
+        let job = jobs.list().into_iter().next().expect("promoted job");
+        assert!(job.running, "{:?}", job);
+        assert!(
+            output.content.contains(&format!("job: #{}", job.id)),
+            "{}",
+            output.content
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        jobs.kill(job.id).unwrap();
     }
 
     #[tokio::test]

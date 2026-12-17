@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tcode_core::{
     RiskLevel, Tool, ToolContext, ToolError, ToolOutput, ToolReview, ToolTier, ToolUi,
 };
@@ -209,6 +209,97 @@ impl JobManager {
         Ok(id)
     }
 
+    /// Take ownership of a command that already outlived its foreground
+    /// timeout, keeping its process, output captures and status observable as a
+    /// normal background job. On failure the child is returned so the caller
+    /// can fall back to killing it.
+    pub(crate) fn adopt(
+        &self,
+        command: &str,
+        child: tokio::process::Child,
+        stdout: Arc<Mutex<BoundedCapture>>,
+        stderr: Arc<Mutex<BoundedCapture>>,
+        started: Instant,
+    ) -> Result<u64, Box<(String, tokio::process::Child)>> {
+        let inner = Arc::clone(&self.inner);
+        let mut guard = match inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err(Box::new(("job manager lock poisoned".to_string(), child))),
+        };
+        let live = guard.jobs.values().filter(|job| job.is_running()).count();
+        if live >= MAX_LIVE_JOBS {
+            return Err(Box::new((
+                format!("job limit reached ({MAX_LIVE_JOBS} running)"),
+                child,
+            )));
+        }
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1);
+        let pid = child.id();
+        let state = Arc::new(Mutex::new(JobState::running()));
+        let state_task = Arc::clone(&state);
+        let inner_task = Arc::clone(&inner);
+        let mut child = child;
+        tokio::spawn(async move {
+            let result = child.wait().await;
+            if let Ok(mut current) = state_task.lock() {
+                if current.is_running() {
+                    current.finish(match result {
+                        Ok(status) => JobStatus::Exited(status.code().unwrap_or(-1)),
+                        Err(_) => JobStatus::Error,
+                    });
+                }
+            }
+            if let Ok(mut guard) = inner_task.lock() {
+                prune_finished(&mut guard);
+            }
+        });
+        guard.jobs.insert(
+            id,
+            Job {
+                id,
+                command: command.to_string(),
+                pid,
+                state,
+                stdout,
+                stderr,
+                started,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Wait for `id` to finish (or `timeout` to elapse) and return its output.
+    pub async fn wait_output(&self, id: u64, timeout: Duration) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let running = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "job manager lock poisoned".to_string())?;
+                let job = guard
+                    .jobs
+                    .get(&id)
+                    .ok_or_else(|| format!("job {id} not found"))?;
+                job.is_running()
+            };
+            if !running || tokio::time::Instant::now() >= deadline {
+                let mut output = self
+                    .output(id)
+                    .ok_or_else(|| format!("job {id} not found"))?;
+                if running {
+                    output.push_str(&format!(
+                        "\n[still running after {} ms; use job action wait again or job_kill]\n",
+                        timeout.as_millis()
+                    ));
+                }
+                return Ok(output);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// The sandbox jobs run under; callers that execute a command themselves
     /// (the TUI's `!` prefix) wrap it the same way.
     pub fn sandbox(&self) -> Option<Sandbox> {
@@ -387,6 +478,8 @@ struct JobArgs {
     action: String,
     #[serde(default)]
     id: Option<u64>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -396,19 +489,20 @@ impl Tool for JobTool {
     }
 
     fn description(&self) -> &str {
-        "List background jobs or read a job's capped stdout/stderr. Use job_kill to stop one."
+        "List background jobs, read a job's capped stdout/stderr, or wait until a job finishes. Use job_kill to stop one."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
-        &["Use job to inspect background bash jobs and job_kill to stop them when they are no longer needed."]
+        &["Use job to inspect background bash jobs, wait for a job's outcome, and job_kill to stop one when it is no longer needed. Do not poll with sleep loops; use job action wait instead."]
     }
 
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "output"] },
-                "id": { "type": "integer", "minimum": 1 }
+                "action": { "type": "string", "enum": ["list", "output", "wait"] },
+                "id": { "type": "integer", "minimum": 1 },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "description": "For action wait: maximum time to wait (default 30000, max 300000)" }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -462,8 +556,31 @@ impl Tool for JobTool {
                 })
                 .ok_or_else(|| ToolError::Message(format!("job {id} not found")));
         }
+        if args.action == "wait" {
+            let id = args
+                .id
+                .ok_or_else(|| ToolError::Message("job wait requires an id".to_string()))?;
+            let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+            let content = self
+                .manager
+                .wait_output(id, Duration::from_millis(timeout_ms))
+                .await
+                .map_err(ToolError::Message)?;
+            let status = content
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix(&format!("job #{id} ")))
+                .unwrap_or("unknown")
+                .to_string();
+            return Ok(
+                ToolOutput::new(content, format!("job {id} {status}")).with_ui(ToolUi::Job {
+                    id: Some(id),
+                    status,
+                }),
+            );
+        }
         Err(ToolError::Message(
-            "action must be list or output".to_string(),
+            "action must be list, output or wait".to_string(),
         ))
     }
 }

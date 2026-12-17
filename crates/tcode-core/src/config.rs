@@ -10,6 +10,54 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const CATALOG_DEFAULT_URL: &str = "https://models.dev/experimental/v2.0";
 pub const CATALOG_DEFAULT_TTL_SECS: u64 = 6 * 60 * 60;
 
+/// Fraction of the context window reserved below the compaction threshold for
+/// the next prompt and its output, mirroring omp's proportional reserve.
+const COMPACT_RESERVE_FRACTION: f32 = 0.15;
+/// Minimum reserve when the proportional reserve is small.
+const COMPACT_MIN_RESERVE_TOKENS: usize = 16_384;
+/// Absolute compaction trigger ceiling for very large windows: a 1M-class
+/// window re-reads the whole cached prefix on every turn, so letting it run to
+/// the percentage threshold wastes tokens and risks provider overflow.
+const COMPACT_THRESHOLD_CEILING_TOKENS: usize = 690_000;
+/// Emergency threshold: compact synchronously before a request even when the
+/// regular thrash guard would defer it.
+const CRITICAL_COMPACT_FRACTION: f32 = 0.95;
+
+/// Tokens reserved below the context window for the next prompt and output.
+pub fn compact_reserve_tokens(context_window_tokens: usize) -> usize {
+    let proportional =
+        ((context_window_tokens as f32 * COMPACT_RESERVE_FRACTION).floor() as usize).max(1);
+    let reserve = proportional.max(COMPACT_MIN_RESERVE_TOKENS);
+    if reserve >= context_window_tokens {
+        proportional
+    } else {
+        reserve
+    }
+}
+
+/// Effective token threshold where automatic compaction starts. Takes the
+/// minimum of the configured percentage, the window minus a proportional
+/// reserve, and an absolute ceiling for large windows, so the compaction
+/// trigger always fires before a provider context overflow.
+pub fn compact_threshold_tokens(context_window_tokens: usize, compact_threshold: f32) -> usize {
+    if context_window_tokens == 0 {
+        return 0;
+    }
+    let percent = ((context_window_tokens as f32) * compact_threshold.max(0.01)) as usize;
+    let budget = context_window_tokens
+        .saturating_sub(compact_reserve_tokens(context_window_tokens))
+        .max(1);
+    percent
+        .max(1)
+        .min(budget)
+        .min(COMPACT_THRESHOLD_CEILING_TOKENS)
+}
+
+/// Emergency compaction threshold that bypasses the thrash guard.
+pub fn critical_compact_threshold_tokens(context_window_tokens: usize) -> usize {
+    ((context_window_tokens as f32) * CRITICAL_COMPACT_FRACTION) as usize
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub model: String,

@@ -41,6 +41,7 @@ pub use catalog::{
     CATALOG_TTL_ENV, CATALOG_URL_ENV, OFFLINE_ENV,
 };
 pub use config::{
+    compact_reserve_tokens, compact_threshold_tokens, critical_compact_threshold_tokens,
     save_user_selection, AgentConfig, CatalogConfig, FileConfig, LoadedConfig, SelectionUpdate,
     ToggleUpdate, VariantUpdate, CATALOG_DEFAULT_TTL_SECS, CATALOG_DEFAULT_URL,
 };

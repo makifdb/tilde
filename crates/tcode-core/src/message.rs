@@ -16,6 +16,8 @@ pub enum MessageKind {
     /// Mid-session system prompt section change delivered as a trailing
     /// message so the system prompt and earlier history stay cache-stable.
     PromptUpdate,
+    /// Synthetic continuation reminding the model that todo items remain.
+    TodoContinuation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

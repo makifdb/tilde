@@ -15,7 +15,8 @@ use crate::review::ReviewContext;
 use crate::session::{HistoryPage, Session};
 use crate::tool::{
     coerce_tool_arguments, is_protected_resolved_write, is_protected_write, parse_arguments,
-    RiskLevel, ToolCallAccumulator, ToolContext, ToolError, ToolRegistry, ToolReview, ToolUi,
+    RiskLevel, TodoItem, TodoStatus, ToolCallAccumulator, ToolContext, ToolError, ToolRegistry,
+    ToolReview, ToolUi,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -39,6 +40,55 @@ const SUMMARY_DISCARDED_PER_TOKEN: usize = 6;
 /// Extra output headroom for thinking modes so reasoning tokens do not
 /// truncate the summary before the configured budget is used.
 const SUMMARY_REASONING_HEADROOM: usize = 4_096;
+/// Maximum synthetic todo continuations per user run before yielding.
+const MAX_TODO_CONTINUATIONS: u32 = 5;
+/// Longest list of named todos a continuation reminder spells out.
+const TODO_CONTINUATION_NAMED_LIMIT: usize = 6;
+
+fn incomplete_todos(tool_context: &ToolContext) -> Vec<TodoItem> {
+    tool_context.with_state(|state| {
+        state
+            .todos
+            .iter()
+            .filter(|item| item.status != TodoStatus::Done)
+            .cloned()
+            .collect()
+    })
+}
+
+fn todo_fingerprint(items: &[TodoItem]) -> String {
+    items
+        .iter()
+        .map(|item| format!("{}:{}:{:?}", item.id, item.text, item.status))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn todo_continuation_prompt(items: &[TodoItem]) -> Arc<str> {
+    let mut ordered: Vec<&TodoItem> = items.iter().collect();
+    ordered.sort_by_key(|item| item.status != TodoStatus::InProgress);
+    let count = ordered.len();
+    let mut text = format!(
+        "<system-reminder>\nAutomated continuation from tcode, not a message from the user.\nYou have {count} incomplete todo{}. Keep working on them.\nActionable todos:\n",
+        if count == 1 { "" } else { "s" }
+    );
+    for item in ordered.iter().take(TODO_CONTINUATION_NAMED_LIMIT) {
+        let status = match item.status {
+            TodoStatus::Pending => "pending",
+            TodoStatus::InProgress => "in_progress",
+            TodoStatus::Done => "done",
+        };
+        text.push_str(&format!("- [{status}] {}. {}\n", item.id, item.text));
+    }
+    if count > TODO_CONTINUATION_NAMED_LIMIT {
+        text.push_str(&format!(
+            "- … +{} more\n",
+            count - TODO_CONTINUATION_NAMED_LIMIT
+        ));
+    }
+    text.push_str("</system-reminder>");
+    Arc::from(text)
+}
 
 pub struct Agent {
     provider: Arc<dyn Provider>,
@@ -67,6 +117,9 @@ pub struct Agent {
     review_context: Option<(usize, Arc<ReviewContext>)>,
     /// Message count right after the last compaction (thrash guard).
     last_compaction_at: Option<usize>,
+    /// Learned ratio between provider-reported prompt tokens and the local
+    /// trailing estimate; never below 1.0 so undercounts self-correct.
+    estimate_calibration: f32,
     /// Number of compactions that rewrote the transcript in memory.
     compaction_count: u64,
     /// False for child agents so their writes join the coordinator's current
@@ -153,6 +206,7 @@ impl Agent {
             total_usage: Usage::default(),
             review_context: None,
             last_compaction_at: None,
+            estimate_calibration: 1.0,
             compaction_count: 0,
             own_undo_turn: true,
             hooks_started: false,
@@ -905,6 +959,8 @@ impl Agent {
         let budget_started = Instant::now();
         let mut overflow_retry_used = false;
         let mut length_recovery_used = false;
+        let mut todo_continuations = 0u32;
+        let mut last_todo_fingerprint: Option<String> = None;
 
         let configured_turns = self.config.max_turns;
         let max_turns = if configured_turns == 0 {
@@ -921,20 +977,22 @@ impl Agent {
                 return Ok(RunEnd::Budget);
             }
             self.refresh_project_context();
-            if self.compaction_due() {
+            let critical = self.critical_compaction_due();
+            if critical || self.compaction_due() {
+                let reason = if critical { "critical" } else { "threshold" };
                 // Replaying the pinned prefix lets provider caching price the
                 // summary against cached input; pruning old tool output first
                 // would mutate that prefix and destroy the cache hit. Prune
                 // only when no prefix can be replayed or nothing is compactable.
                 if self.prompt_baseline.is_some() && self.can_compact() {
-                    if !self.compact("threshold", None, &cancel).await {
+                    if !self.compact(reason, None, &cancel).await {
                         self.finish(RunEnd::Aborted);
                         return Ok(RunEnd::Aborted);
                     }
                 } else {
                     let pruned = self.prune_old_tool_results();
-                    if (pruned == 0 || self.should_compact())
-                        && !self.compact("threshold", None, &cancel).await
+                    if (pruned == 0 || self.should_compact() || critical)
+                        && !self.compact(reason, None, &cancel).await
                     {
                         self.finish(RunEnd::Aborted);
                         return Ok(RunEnd::Aborted);
@@ -1033,6 +1091,12 @@ impl Agent {
                 stop,
                 tool_calls,
             } = streamed;
+            if usage.input > 0 {
+                // Messages are unchanged between the request and this point, so
+                // the current estimate is the one the provider just answered.
+                let request_estimate = self.estimate_tokens();
+                self.learn_estimate_calibration(request_estimate, usage.input as usize);
+            }
             let tool_calls = if last_turn { Vec::new() } else { tool_calls };
             let mut blocks: Vec<ContentBlock> = Vec::new();
             if !reasoning.is_empty() && (!text.is_empty() || !tool_calls.is_empty()) {
@@ -1115,6 +1179,25 @@ impl Agent {
                         return Ok(RunEnd::Aborted);
                     }
                     continue;
+                }
+                let incomplete = incomplete_todos(&self.tool_context);
+                if !incomplete.is_empty() && todo_continuations < MAX_TODO_CONTINUATIONS {
+                    let fingerprint = todo_fingerprint(&incomplete);
+                    if last_todo_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+                        todo_continuations += 1;
+                        last_todo_fingerprint = Some(fingerprint);
+                        self.emit(AgentEvent::Notice {
+                            message: format!(
+                                "continuing: {} incomplete todo item(s)",
+                                incomplete.len()
+                            ),
+                        });
+                        self.append(Message::synthetic_user(
+                            MessageKind::TodoContinuation,
+                            todo_continuation_prompt(&incomplete),
+                        ));
+                        continue;
+                    }
                 }
                 self.finish(RunEnd::Completed);
                 return Ok(RunEnd::Completed);
@@ -1408,6 +1491,9 @@ impl Agent {
     /// images use an area-based tile estimate instead.
     fn message_tokens(message: &Message) -> usize {
         let mut chars = message.text().len() + 32;
+        if let Some(reasoning) = message.reasoning() {
+            chars += reasoning.len();
+        }
         for call in message.tool_calls() {
             chars += call.name.len() + call.arguments.len();
         }
@@ -1444,6 +1530,9 @@ impl Agent {
                     && message.usage.input > 0)
                     .then_some(index)
             });
+        let calibrate = |tokens: usize| -> usize {
+            ((tokens as f32) * self.estimate_calibration).round() as usize
+        };
         match measured {
             Some(index) => {
                 let base = self.messages[index].usage.input as usize;
@@ -1451,17 +1540,28 @@ impl Agent {
                     .iter()
                     .map(Self::message_tokens)
                     .sum();
-                base + since + 32
+                base + calibrate(since) + 32
             }
-            None => {
+            None => calibrate(
                 self.fixed_prefix_tokens()
                     + self
                         .messages
                         .iter()
                         .map(Self::message_tokens)
-                        .sum::<usize>()
-            }
+                        .sum::<usize>(),
+            ),
         }
+    }
+
+    /// Learn how far the local estimate undercounts the provider's reported
+    /// prompt tokens. Ratios below 1 are clamped away: the provider number is
+    /// the exact base, so only trailing-estimate inflation is needed.
+    fn learn_estimate_calibration(&mut self, raw_estimate: usize, observed_prompt: usize) {
+        if raw_estimate < 2_000 || observed_prompt == 0 {
+            return;
+        }
+        let ratio = (observed_prompt as f32 / raw_estimate as f32).clamp(1.0, 3.0);
+        self.estimate_calibration = ratio;
     }
 
     fn compaction_summary_budget(&self, discarded_tokens: usize) -> usize {
@@ -1478,7 +1578,10 @@ impl Agent {
     }
 
     fn compact_threshold_tokens(&self) -> usize {
-        (self.config.context_window_tokens as f32 * self.config.compact_threshold) as usize
+        crate::config::compact_threshold_tokens(
+            self.config.context_window_tokens,
+            self.config.compact_threshold,
+        )
     }
 
     fn should_compact(&self) -> bool {
@@ -1486,6 +1589,15 @@ impl Agent {
             return false;
         }
         self.estimate_tokens() >= self.compact_threshold_tokens()
+    }
+
+    /// Emergency pressure check that bypasses the thrash guard.
+    fn critical_compaction_due(&self) -> bool {
+        if self.config.context_window_tokens == 0 {
+            return false;
+        }
+        self.estimate_tokens()
+            >= crate::config::critical_compact_threshold_tokens(self.config.context_window_tokens)
     }
 
     /// True when the threshold is crossed and the thrash guard allows another
@@ -1984,6 +2096,10 @@ impl Agent {
                 }
             };
             coerce_tool_arguments(&tool.schema(), &mut args);
+            if let Err(error) = tool.preflight(&self.tool_context, &args) {
+                outcomes[index] = Some(error_outcome(&call, error.to_string()));
+                continue;
+            }
             let review = tool.review(&args).unwrap_or_else(|error| {
                 ToolReview::new(preview_tool_call(&call.name, &args), RiskLevel::Confirm)
                     .with_details(error.to_string())
@@ -6205,5 +6321,172 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "cancel waited for the full retry-after delay"
         );
+    }
+
+    #[test]
+    fn compaction_threshold_reserves_output_and_caps_large_windows() {
+        let threshold = |window: usize| {
+            compaction_agent(
+                AgentConfig {
+                    context_window_tokens: window,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .compact_threshold_tokens()
+        };
+        // 0.8 * 200k stays under the 15% reserve budget (170k).
+        assert_eq!(threshold(200_000), 160_000);
+        // A 1M window compacts at the absolute ceiling instead of 839k.
+        assert_eq!(threshold(1_048_576), 690_000);
+        // Tiny test windows still get a usable threshold below the window.
+        assert_eq!(threshold(10), 8);
+    }
+
+    #[test]
+    fn estimate_counts_replayed_reasoning_and_learns_calibration() {
+        let reasoning = Message::assistant_blocks(
+            vec![ContentBlock::Reasoning(Arc::from("r".repeat(4_000)))],
+            Usage::default(),
+            StopReason::Stop,
+        );
+        assert!(
+            Agent::message_tokens(&reasoning) >= 1_000,
+            "reasoning replay must count toward the context estimate"
+        );
+
+        let mut agent = compaction_agent(
+            AgentConfig::default(),
+            vec![
+                Message::assistant(
+                    "done",
+                    Usage {
+                        input: 5_000,
+                        ..Default::default()
+                    },
+                    StopReason::Stop,
+                ),
+                Message::user("x".repeat(4_000)),
+            ],
+        );
+        let before = agent.estimate_tokens();
+        agent.learn_estimate_calibration(2_000, 3_000);
+        assert!((agent.estimate_calibration - 1.5).abs() < 0.001);
+        assert!(agent.estimate_tokens() > before);
+        agent.learn_estimate_calibration(1_000, 9_000);
+        assert_eq!(agent.estimate_calibration, 1.5);
+    }
+
+    struct TodoContinuationProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TodoContinuationProvider {
+        fn name(&self) -> &str {
+            "todo-continuation-test"
+        }
+
+        async fn stream(
+            &self,
+            _request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ProviderEvent::Text(Arc::from("still working"))),
+                Ok(ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_todos_trigger_a_bounded_auto_continuation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+        context.with_state(|state| {
+            state.todos = vec![
+                TodoItem {
+                    id: 1,
+                    text: "finish implementation".to_string(),
+                    status: TodoStatus::InProgress,
+                },
+                TodoItem {
+                    id: 2,
+                    text: "run checks".to_string(),
+                    status: TodoStatus::Pending,
+                },
+            ];
+        });
+        let mut agent = Agent::new(
+            Arc::new(TodoContinuationProvider {
+                calls: calls.clone(),
+            }),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            context,
+            tx,
+        );
+        let end = agent
+            .run("finish the work".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(end, RunEnd::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let continuation = agent
+            .messages()
+            .iter()
+            .find(|message| message.kind == Some(MessageKind::TodoContinuation))
+            .expect("todo continuation message");
+        let text = continuation.text();
+        assert!(text.contains("2 incomplete todos"), "{text}");
+        assert!(
+            text.contains("[in_progress] 1. finish implementation"),
+            "{text}"
+        );
+        assert!(text.contains("not a message from the user"), "{text}");
+        assert!(
+            agent
+                .messages()
+                .iter()
+                .filter(|message| message.kind == Some(MessageKind::TodoContinuation))
+                .count()
+                == 1,
+            "an unchanged todo list must not be poked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_todos_do_not_trigger_auto_continuation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let context = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+        context.with_state(|state| {
+            state.todos = vec![TodoItem {
+                id: 1,
+                text: "done already".to_string(),
+                status: TodoStatus::Done,
+            }];
+        });
+        let mut agent = Agent::new(
+            Arc::new(TodoContinuationProvider {
+                calls: calls.clone(),
+            }),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            context,
+            tx,
+        );
+        agent
+            .run("finish the work".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

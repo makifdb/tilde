@@ -383,6 +383,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 pub struct RuleSet {
     rules: Vec<ApprovalRule>,
     warnings: Vec<String>,
+    restricted_folders: Vec<String>,
 }
 
 impl RuleSet {
@@ -428,7 +429,23 @@ impl RuleSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.restricted_folders.is_empty()
+    }
+
+    fn add_restricted_folder(&mut self, raw: impl Into<String>) {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.warnings.push("empty restricted folder".to_string());
+            return;
+        }
+        if !self
+            .restricted_folders
+            .iter()
+            .any(|existing| existing == trimmed)
+        {
+            self.restricted_folders.push(trimmed.to_string());
+        }
     }
 
     pub fn rules(&self) -> &[ApprovalRule] {
@@ -440,10 +457,17 @@ impl RuleSet {
     }
 
     fn describe(&self, scope: &str) -> Vec<String> {
-        self.rules
+        let mut out: Vec<String> = self
+            .rules
             .iter()
             .map(|rule| format!("{scope} {} {}", effect_label(rule.effect), rule.raw))
-            .collect()
+            .collect();
+        out.extend(
+            self.restricted_folders
+                .iter()
+                .map(|folder| format!("{scope} restricted-folder {folder}")),
+        );
+        out
     }
 
     fn to_file(&self) -> RuleFile {
@@ -455,6 +479,7 @@ impl RuleSet {
                 RuleEffect::Deny => file.deny.push(rule.raw.clone()),
             }
         }
+        file.restricted_folders = self.restricted_folders.clone();
         file
     }
 }
@@ -475,6 +500,10 @@ struct RuleFile {
     ask: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
+    /// Folders where every action requires explicit approval, regardless of
+    /// approval mode or remembered grants (omp restrictedFolders semantics).
+    #[serde(default)]
+    restricted_folders: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -537,6 +566,49 @@ impl RuleStore {
     pub fn add_user(&self, effect: RuleEffect, raw: impl Into<String>) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|_| "rule store poisoned")?;
         inner.user.add(effect, raw)
+    }
+
+    /// Adds a restricted folder from CLI or tests (user-scoped).
+    pub fn add_restricted_folder(&self, raw: impl Into<String>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.user.add_restricted_folder(raw);
+        }
+    }
+
+    pub fn has_restricted_folders(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| {
+                !inner.user.restricted_folders.is_empty()
+                    || !inner.project.restricted_folders.is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns the restricted folder that covers this request's target path,
+    /// or the working directory for tools that name no path.
+    pub fn restricted_hit(&self, request: &ApprovalRequest, cwd: &Path) -> Option<String> {
+        let target_raw = request
+            .args
+            .get("path")
+            .or_else(|| request.args.get("file_path"))
+            .and_then(Value::as_str);
+        let target = match target_raw {
+            Some(path) => normalize_absolute_path(path, cwd),
+            None => normalize_absolute_path(&cwd.to_string_lossy(), cwd),
+        };
+        let Ok(inner) = self.inner.lock() else {
+            return Some("restricted folder check unavailable".to_string());
+        };
+        for set in [&inner.project, &inner.user] {
+            for folder in &set.restricted_folders {
+                let normalized = normalize_absolute_path(folder, cwd);
+                if path_is_within(&target, &normalized) {
+                    return Some(folder.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn evaluate(&self, request: &ApprovalRequest) -> Option<RuleEffect> {
@@ -611,7 +683,31 @@ fn rules_from_file(file: RuleFile, project: bool) -> RuleSet {
             let _ = rules.add(effect, raw);
         }
     }
+    for folder in file.restricted_folders {
+        rules.add_restricted_folder(folder);
+    }
     rules
+}
+
+fn normalize_absolute_path(value: &str, cwd: &Path) -> String {
+    let expanded = expand_home(&value.trim().replace('\\', "/"));
+    let joined = if expanded.starts_with('/') {
+        expanded
+    } else {
+        format!(
+            "{}/{}",
+            cwd.display().to_string().replace('\\', "/"),
+            expanded
+        )
+    };
+    normalize_rule_path(&joined)
+}
+
+fn path_is_within(path: &str, folder: &str) -> bool {
+    if folder == "/" {
+        return path.starts_with('/');
+    }
+    path == folder || path.starts_with(&format!("{folder}/"))
 }
 
 fn load_rule_file(path: &Path) -> Result<Option<RuleFile>, String> {
@@ -754,6 +850,63 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("Bash(cargo test)"));
         assert_eq!(store.evaluate(&bash("cargo test")), Some(RuleEffect::Allow));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restricted_folders_cover_paths_and_survive_allow_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-rules-restricted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cwd = dir.join("repo");
+        std::fs::create_dir_all(cwd.join(".tcode")).unwrap();
+        let user_path = dir.join("user.json");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(locked.join("sub")).unwrap();
+        let locked_text = locked.to_string_lossy().replace('\\', "/");
+        let user_json = json!({
+            "restricted_folders": ["secrets", "~/private", locked_text]
+        });
+        std::fs::write(&user_path, serde_json::to_string(&user_json).unwrap()).unwrap();
+        std::fs::write(
+            cwd.join(".tcode/permissions.json"),
+            r#"{"restricted_folders":["vendor"]}"#,
+        )
+        .unwrap();
+        let store = RuleStore::load(
+            Some(user_path.clone()),
+            Some(cwd.join(".tcode/permissions.json")),
+        );
+        assert!(store.has_restricted_folders());
+
+        let in_secret = request("write", ToolTier::Write, json!({"path": "secrets/key.txt"}));
+        assert_eq!(
+            store.restricted_hit(&in_secret, &cwd).as_deref(),
+            Some("secrets")
+        );
+        let in_vendor = request("edit", ToolTier::Write, json!({"path": "vendor/lib.rs"}));
+        assert_eq!(
+            store.restricted_hit(&in_vendor, &cwd).as_deref(),
+            Some("vendor")
+        );
+        let open = request("write", ToolTier::Write, json!({"path": "src/main.rs"}));
+        assert!(store.restricted_hit(&open, &cwd).is_none());
+        // Tools without a path are matched by their working directory.
+        assert!(store.restricted_hit(&bash("cargo test"), &cwd).is_none());
+        assert!(store
+            .restricted_hit(&bash("cargo test"), &locked.join("sub"))
+            .is_some());
+
+        let stored = store.add_persistent_allow(&bash("cargo test")).unwrap();
+        assert_eq!(stored, "Bash(cargo test)");
+        let text = std::fs::read_to_string(&user_path).unwrap();
+        assert!(text.contains("restricted_folders"), "{text}");
+        assert!(text.contains("secrets"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

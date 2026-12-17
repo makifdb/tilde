@@ -1327,14 +1327,19 @@ impl Approver for TuiApprover {
             return ApprovalOutcome::deny("denied by approval rule");
         }
         let mode = self.mode.get();
-        if mode == ApprovalMode::Yolo {
-            return ApprovalOutcome::allow();
-        }
         if mode == ApprovalMode::Plan && request.tool == "plan" {
             return ApprovalOutcome::allow();
         }
         if mode == ApprovalMode::Plan && request.tier != ToolTier::Read {
             return ApprovalOutcome::deny("approval mode denies writes and exec");
+        }
+        if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
+            let mut request = request;
+            request.summary = format!("{} · restricted folder: {folder}", request.summary);
+            return self.prompt(request, cancel).await;
+        }
+        if mode == ApprovalMode::Yolo {
+            return ApprovalOutcome::allow();
         }
         if effect == Some(RuleEffect::Ask) {
             return self.prompt(request, cancel).await;
@@ -9580,7 +9585,7 @@ impl App {
         } else {
             tcode_core::context_window_tokens(&self.provider, &self.model, None)
         };
-        let threshold = (window as f32 * self.compact_threshold) as usize;
+        let threshold = tcode_core::compact_threshold_tokens(window, self.compact_threshold);
         let used = if window == 0 {
             0.0
         } else {
@@ -9619,7 +9624,11 @@ impl App {
             } else {
                 tcode_core::token_label(threshold as u64)
             },
-            (self.compact_threshold * 100.0).round() as u32,
+            if window == 0 {
+                0
+            } else {
+                (threshold as f64 / window as f64 * 100.0).round() as u32
+            },
             self.max_wall_seconds
                 .map(|seconds| format!("{seconds}s per run"))
                 .unwrap_or_else(|| "none".to_string()),

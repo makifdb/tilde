@@ -341,10 +341,9 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert!(error.to_string().contains("oldText not found"), "{error}");
         assert!(
-            error
-                .to_string()
-                .contains("changed by agent worker-2 (edited)"),
+            error.to_string().contains("last edited by agent worker-2"),
             "{error}"
         );
 
@@ -497,7 +496,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_only_needs_the_file_read_once() {
+    async fn edit_reads_fresh_content_without_a_prior_read() {
         let dir = tempfile::tempdir().unwrap();
         let body = (0..5000)
             .map(|index| format!("line {index}"))
@@ -506,23 +505,7 @@ mod tests {
         std::fs::write(dir.path().join("big.txt"), &body).unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
 
-        let error = run(
-            &edit::EditTool,
-            &ctx,
-            json!({"path": "big.txt", "edits": [{"oldText": "line 4000", "newText": "x"}]}),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("read"), "{error}");
-
-        // Reading one page is enough to edit anywhere in the file.
-        run(
-            &read::ReadTool,
-            &ctx,
-            json!({"path": "big.txt", "limit": 20}),
-        )
-        .await
-        .unwrap();
+        // No prior read is needed: edit reads the file fresh.
         run(
             &edit::EditTool,
             &ctx,
@@ -536,16 +519,79 @@ mod tests {
             "edit did not apply"
         );
 
-        // A shell write invalidates the read and has to be re-read.
-        std::fs::write(dir.path().join("big.txt"), format!("{body}\nlate")).unwrap();
+        // An external formatter rewriting unrelated lines does not block the
+        // edit as long as the anchor still matches fresh content.
+        std::fs::write(
+            dir.path().join("big.txt"),
+            format!("{}\nlate", text.replace("line 10\n", "line 10   \n")),
+        )
+        .unwrap();
+        run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "big.txt", "edits": [{"oldText": "line 100\n", "newText": "y\n"}]}),
+        )
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("big.txt")).unwrap();
+        assert!(
+            text.contains("\nline 99\ny\nline 101\n"),
+            "edit did not apply"
+        );
+
+        // A stale anchor now fails with a re-read hint instead of a stale-file error.
         let error = run(
             &edit::EditTool,
             &ctx,
-            json!({"path": "big.txt", "edits": [{"oldText": "line 100", "newText": "y"}]}),
+            json!({"path": "big.txt", "edits": [{"oldText": "line 4000\n", "newText": "z\n"}]}),
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(error.to_string().contains("oldText not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn edit_accepts_common_argument_shapes_and_unicode_punctuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "let label = \u{201c}hello\u{201d};\n").unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+
+        let out = run(
+            &edit::EditTool,
+            &ctx,
+            json!({
+                "file_path": "a.txt",
+                "oldText": "let label = \"hello\";",
+                "newText": "let label = \"bye\";"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.content.contains("normalized Unicode punctuation"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let label = \"bye\";\n"
+        );
+
+        run(
+            &edit::EditTool,
+            &ctx,
+            json!({
+                "path": "a.txt",
+                "edits": [{"old_text": "bye", "new_text": "done"}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let label = \"done\";\n"
+        );
     }
 
     #[tokio::test]
@@ -919,6 +965,19 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("at most one"));
+
+        let out = run(
+            &todo::TodoTool,
+            &ctx,
+            json!({"items": [
+                {"text": "finished", "status": "completed"},
+                {"text": "working", "status": "in-progress"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert!(out.content.contains("[x] 1. finished"), "{}", out.content);
+        assert!(out.content.contains("[~] 2. working"), "{}", out.content);
     }
 
     const TINY_PNG: &[u8] = &[

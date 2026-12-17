@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::post_edit_diagnostics;
 use crate::helpers::{
-    display_relative, format_change_diff, lock_file, lossy, parse_args, record_read, utf8,
-    verify_fresh, write_atomic,
+    display_relative, format_change_diff, lock_file, lossy, parse_args, read_bytes, record_read,
+    utf8, write_atomic,
 };
 
 const EDIT_DIFF_MAX_LINES: usize = 120;
@@ -36,13 +36,13 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Apply exact unique text replacements to a file that has not changed since it was read. The file must have been read with the read tool. Matching falls back to whole lines ignoring trailing whitespace; ambiguous or missing matches report line numbers."
+        "Apply exact unique text replacements to a file. The file is read fresh at edit time, so a prior read or external formatter is not required. Matching falls back to whole lines ignoring trailing whitespace, then indentation, then equivalent Unicode punctuation/whitespace; ambiguous or missing matches report line numbers."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
         &[
-            "Use edit for file changes; shell writes are not tracked as reads. Read the file before editing. If a file changed since it was read, re-read it and retry.",
-            "Keep each oldText unique and minimal; batch disjoint edits to the same file in one call.",
+            "Use edit for targeted file changes; it reads the file fresh, so a prior read or external formatter does not block editing.",
+            "Keep each oldText unique and minimal; batch disjoint edits to the same file in one call. If edit reports oldText not found, re-read the file and copy the current text instead of retrying the same anchor.",
         ]
     }
 
@@ -80,13 +80,13 @@ impl Tool for EditTool {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        let args: EditArgs = parse_args(args)?;
+        let args: EditArgs = parse_args(normalize_edit_args(args))?;
         if args.edits.is_empty() {
             return Err(ToolError::Message("edits must not be empty".to_string()));
         }
         let path = ctx.resolve(&args.path, true)?;
         let _lock = lock_file(&path).await;
-        let original_bytes = verify_fresh(ctx, &path)?;
+        let original_bytes = read_bytes(&path)?;
         ctx.snapshots().snapshot_before_write(&path)?;
 
         let has_bom = original_bytes.starts_with(b"\xEF\xBB\xBF");
@@ -103,14 +103,17 @@ impl Tool for EditTool {
         let mut spans = Vec::with_capacity(args.edits.len());
         let mut loose = false;
         let mut indent_loose = false;
+        let mut punctuation_loose = false;
         for edit in &args.edits {
             if edit.old_text.is_empty() {
                 return Err(ToolError::Message("oldText must not be empty".to_string()));
             }
-            let (start, end, tier) = resolve_edit(&normalized, &lines, edit, &display)?;
+            let (start, end, tier) = resolve_edit(&normalized, &lines, edit, &display)
+                .map_err(|error| with_peer_note(ctx, &path, &display, error))?;
             match tier {
                 MatchTier::Whitespace => loose = true,
                 MatchTier::Indentation => indent_loose = true,
+                MatchTier::Punctuation => punctuation_loose = true,
                 MatchTier::Exact => {}
             }
             spans.push((start, end, edit.new_text.clone()));
@@ -165,6 +168,9 @@ impl Tool for EditTool {
         }
         if indent_loose {
             content.push_str(" (line matching ignored indentation)");
+        }
+        if punctuation_loose {
+            content.push_str(" (line matching normalized Unicode punctuation/whitespace)");
         }
         if let Some(diff) =
             format_change_diff(&before, &after, EDIT_DIFF_MAX_LINES, EDIT_DIFF_MAX_BYTES)
@@ -240,6 +246,102 @@ enum MatchTier {
     Exact,
     Whitespace,
     Indentation,
+    Punctuation,
+}
+
+/// Accepts the argument shapes models commonly emit for edits: legacy
+/// top-level `oldText`/`newText`, snake_case keys, a JSON-string `edits`, or a
+/// single edit object instead of an array.
+fn normalize_edit_args(mut args: Value) -> Value {
+    let Some(object) = args.as_object_mut() else {
+        return args;
+    };
+    if !object.contains_key("path") {
+        if let Some(path) = object
+            .get("file_path")
+            .or_else(|| object.get("filePath"))
+            .cloned()
+        {
+            object.insert("path".to_string(), path);
+        }
+    }
+    let mut edits: Vec<Value> = match object.get("edits") {
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(parsed) => collect_edit_values(parsed),
+            Err(_) => return args,
+        },
+        Some(value) => collect_edit_values(value.clone()),
+        None => Vec::new(),
+    };
+    if let (Some(old), Some(new)) = (object.remove("oldText"), object.remove("newText")) {
+        edits.push(json!({ "oldText": old, "newText": new }));
+    }
+    if let (Some(old), Some(new)) = (object.remove("old_text"), object.remove("new_text")) {
+        edits.push(json!({ "oldText": old, "newText": new }));
+    }
+    if edits.is_empty() {
+        return args;
+    }
+    let edits = edits
+        .into_iter()
+        .map(normalize_edit_entry)
+        .collect::<Vec<_>>();
+    if let Some(object) = args.as_object_mut() {
+        object.insert("edits".to_string(), Value::Array(edits));
+    }
+    args
+}
+
+fn collect_edit_values(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        Value::Object(_) => vec![value],
+        _ => Vec::new(),
+    }
+}
+
+fn normalize_edit_entry(mut entry: Value) -> Value {
+    let Some(object) = entry.as_object_mut() else {
+        return entry;
+    };
+    let old = object
+        .remove("oldText")
+        .or_else(|| object.remove("old_text"))
+        .or_else(|| object.remove("old_string"))
+        .or_else(|| object.remove("oldString"));
+    let new = object
+        .remove("newText")
+        .or_else(|| object.remove("new_text"))
+        .or_else(|| object.remove("new_string"))
+        .or_else(|| object.remove("newString"));
+    let mut normalized = serde_json::Map::new();
+    if let Some(old) = old {
+        normalized.insert("oldText".to_string(), old);
+    }
+    if let Some(new) = new {
+        normalized.insert("newText".to_string(), new);
+    }
+    Value::Object(normalized)
+}
+
+fn with_peer_note(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    display: &str,
+    error: ToolError,
+) -> ToolError {
+    let message = error.to_string();
+    if !message.contains("oldText not found") {
+        return ToolError::Message(message);
+    }
+    match ctx.last_peer_write(path) {
+        Some(touch) => ToolError::Message(format!(
+            "{message}\nnote: {display} was last {} by agent {}; the file changed since your copy",
+            touch.op.verb(),
+            touch.agent
+        )),
+        None => ToolError::Message(message),
+    }
 }
 
 fn resolve_edit(
@@ -260,7 +362,14 @@ fn resolve_edit(
                 0 => {
                     let indent = line_matches_indent(source, lines, &edit.old_text);
                     match indent.len() {
-                        0 => Err(not_found(source, lines, path, &edit.old_text)),
+                        0 => {
+                            let normalized = line_matches_normalized(source, lines, &edit.old_text);
+                            match normalized.len() {
+                                0 => Err(not_found(source, lines, path, &edit.old_text)),
+                                1 => Ok((normalized[0].0, normalized[0].1, MatchTier::Punctuation)),
+                                _ => Err(ambiguous(path, &normalized, lines)),
+                            }
+                        }
                         1 => Ok((indent[0].0, indent[0].1, MatchTier::Indentation)),
                         _ => Err(ambiguous(path, &indent, lines)),
                     }
@@ -334,6 +443,49 @@ fn line_matches_indent(source: &str, lines: &LineIndex, old_text: &str) -> Vec<(
     found
 }
 
+/// Whole-line matching after normalizing common Unicode punctuation (dashes,
+/// curly quotes) and whitespace to ASCII, mirroring `git apply` tolerance.
+fn line_matches_normalized(source: &str, lines: &LineIndex, old_text: &str) -> Vec<(usize, usize)> {
+    let trailing_newline = old_text.ends_with('\n');
+    let mut expected: Vec<String> = old_text.split('\n').map(normalize_punctuation).collect();
+    if trailing_newline {
+        expected.pop();
+    }
+    if expected.is_empty() || lines.len() < expected.len() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for start in 0..=lines.len() - expected.len() {
+        let matched = expected.iter().enumerate().all(|(offset, wanted)| {
+            normalize_punctuation(lines.text(source, start + offset)) == *wanted
+        });
+        if !matched {
+            continue;
+        }
+        let last = start + expected.len() - 1;
+        let end = if trailing_newline {
+            lines.end(source, last)
+        } else {
+            lines.start(last) + lines.text(source, last).trim_end().len()
+        };
+        found.push((lines.start(start), end));
+    }
+    found
+}
+
+fn normalize_punctuation(line: &str) -> String {
+    line.trim()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{2018}'..='\u{201B}' => '\'',
+            '\u{201C}'..='\u{201F}' => '"',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 fn ambiguous(path: &str, matches: &[(usize, usize)], lines: &LineIndex) -> ToolError {
     const SHOWN: usize = 5;
     let total = matches.len();
@@ -360,7 +512,7 @@ fn not_found(source: &str, lines: &LineIndex, path: &str, old_text: &str) -> Too
         .trim();
     match closest_line(source, lines, probe) {
         Some(line) => ToolError::Message(format!(
-            "oldText not found in {path}; closest region:\n{}\ncopy oldText from it after reading",
+            "oldText not found in {path}; closest region:\n{}\nre-read the file and copy oldText from the current contents",
             context_block(source, lines, line, 2)
         )),
         None => ToolError::Message(format!(
