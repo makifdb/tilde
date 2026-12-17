@@ -552,6 +552,23 @@ impl Agent {
         provider_messages(&self.messages)
     }
 
+    /// Records the active model and variant into the session log when the
+    /// file has none yet, so resumed and forked sessions keep the selection.
+    pub fn record_session_metadata(&mut self) -> std::io::Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if session.recorded_model().is_none() {
+            session.record_model(&self.config.model)?;
+        }
+        if session.recorded_variant().is_none() {
+            if let Some(effort) = self.config.reasoning_effort.as_deref() {
+                session.record_variant(Some(effort))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Records child-agent usage whose result was delivered automatically
     /// (outside a tool result), keeping `/usage` and budget caps in sync.
     pub fn record_subagent_usage(&mut self, usage: Usage) {

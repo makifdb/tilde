@@ -548,6 +548,7 @@ async fn run_loop(
     if let Some(session) = session {
         agent = agent.with_session(session);
     }
+    record_session_metadata(&mut agent, &event_tx);
     let steering = agent.steering_queue();
     if !agent.messages().is_empty() || agent.session_path().is_some() {
         emit_session_changed(&agent, &event_tx, "session");
@@ -1029,6 +1030,12 @@ fn emit_session_changed(agent: &Agent, events: &mpsc::UnboundedSender<AgentEvent
         last_assistant_text,
         subagent_usage: agent.subagent_usage(),
     });
+}
+
+fn record_session_metadata(agent: &mut Agent, events: &mpsc::UnboundedSender<AgentEvent>) {
+    if let Err(error) = agent.record_session_metadata() {
+        emit_notice(events, format!("session metadata append failed: {error}"));
+    }
 }
 
 fn emit_notice(events: &mpsc::UnboundedSender<AgentEvent>, message: impl Into<String>) {
@@ -1533,9 +1540,12 @@ async fn handle_btw_promote(
         ..
     } = materialized;
     agent.replace_session(Some(session), full_messages);
-    if agent.reasoning_effort().map(str::to_string) != variant {
-        agent.set_reasoning_effort(variant);
+    if let Some(variant) = variant {
+        if agent.reasoning_effort() != Some(variant.as_str()) {
+            agent.set_reasoning_effort(Some(variant));
+        }
     }
+    record_session_metadata(agent, events);
     notify_session_switch(agent, hook);
     emit_session_changed(agent, events, "btw-promote");
 }
@@ -1579,6 +1589,7 @@ fn ensure_lazy_session(
     }
     match agent.attach_session(session) {
         Ok(()) => {
+            record_session_metadata(agent, events);
             notify_session_switch(agent, hook);
             let _ = events.send(AgentEvent::SessionAttached {
                 path: path.display().to_string(),
@@ -1625,6 +1636,7 @@ fn handle_new_session(
         None => None,
     };
     agent.reset_session(session);
+    record_session_metadata(agent, events);
     notify_session_switch(agent, hook);
     emit_session_changed(agent, events, "new");
 }
@@ -1673,6 +1685,7 @@ fn rotate_session(
         return false;
     }
     agent.replace_session(Some(session), messages);
+    record_session_metadata(agent, events);
     true
 }
 
@@ -1747,6 +1760,7 @@ fn handle_fork(
                 return;
             }
             agent.replace_session(Some(session), messages);
+            record_session_metadata(agent, events);
             if let Some(title) = title {
                 let fork_title = format!("{title} (fork)");
                 if let Err(error) = agent.rename_session(&fork_title) {
@@ -1798,9 +1812,14 @@ fn handle_resume(
             }
             let variant = session.recorded_variant().map(str::to_string);
             agent.replace_session(Some(session), messages.clone());
-            if agent.reasoning_effort().map(str::to_string) != variant {
-                agent.set_reasoning_effort(variant);
+            // Sessions without a recorded variant keep the current selection
+            // instead of silently falling back to the model default.
+            if let Some(variant) = variant {
+                if agent.reasoning_effort() != Some(variant.as_str()) {
+                    agent.set_reasoning_effort(Some(variant));
+                }
             }
+            record_session_metadata(agent, events);
             notify_session_switch(agent, hook);
             emit_session_changed(agent, events, "resume");
         }

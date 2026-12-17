@@ -248,6 +248,136 @@ async fn resume_rebases_tool_context_and_calls_hook() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn resume_keeps_selected_variant_when_session_has_none() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-resume-variant-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session_path = dir.join("resume-variant.jsonl");
+    {
+        let (mut session, _) = Session::open(&session_path).unwrap();
+        session.append(&Message::user("old prompt")).unwrap();
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::Text("ok".into()),
+        ProviderEvent::Done {
+            stop: StopReason::Stop,
+        },
+    ]]));
+    let context =
+        ToolContext::new_with_blob_dir(&dir, &[], session_path.with_extension("blobs")).unwrap();
+    let config = AgentConfig {
+        reasoning_effort: Some("max".to_string()),
+        ..AgentConfig::default()
+    };
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider.clone(),
+        config,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        None,
+        Vec::new(),
+    );
+
+    handle.resume(session_path.clone());
+    let variant = loop {
+        match events.recv().await.expect("event channel") {
+            AgentEvent::SessionWindow {
+                reason, variant, ..
+            } if reason == "resume" => break variant,
+            _ => {}
+        }
+    };
+    assert_eq!(variant.as_deref(), Some("max"));
+
+    handle.prompt("next");
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].reasoning_effort.as_deref(), Some("max"));
+    handle.shutdown();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let reopened = loop {
+        match Session::open(&session_path) {
+            Ok((session, _)) => break session,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("cannot reopen session: {error}"),
+        }
+    };
+    assert_eq!(reopened.recorded_variant(), Some("max"));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resume_restores_recorded_variant() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-resume-recorded-variant-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session_path = dir.join("resume-recorded.jsonl");
+    {
+        let (mut session, _) = Session::open(&session_path).unwrap();
+        session.record_variant(Some("high")).unwrap();
+        session.append(&Message::user("old prompt")).unwrap();
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::Text("ok".into()),
+        ProviderEvent::Done {
+            stop: StopReason::Stop,
+        },
+    ]]));
+    let context =
+        ToolContext::new_with_blob_dir(&dir, &[], session_path.with_extension("blobs")).unwrap();
+    let config = AgentConfig {
+        reasoning_effort: Some("max".to_string()),
+        ..AgentConfig::default()
+    };
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider.clone(),
+        config,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        None,
+        Vec::new(),
+    );
+
+    handle.resume(session_path);
+    let variant = loop {
+        match events.recv().await.expect("event channel") {
+            AgentEvent::SessionWindow {
+                reason, variant, ..
+            } if reason == "resume" => break variant,
+            _ => {}
+        }
+    };
+    assert_eq!(variant.as_deref(), Some("high"));
+    handle.prompt("next");
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].reasoning_effort.as_deref(), Some("high"));
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn wait_for_session_reason(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     reason: &str,
