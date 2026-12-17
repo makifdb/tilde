@@ -61,9 +61,10 @@ pub use models::{
     all_models, bundled_models, bundled_snapshot, catalog_hint, catalog_provider, catalog_snapshot,
     context_window_tokens, effective_variant, estimate_cost, estimate_cost_at, find_model,
     is_peak_at, lookup_model, lookup_model_in, models_for, next_variant, pricing_at, pricing_note,
-    pricing_tier, set_catalog_snapshot, supports_modality, thinking_variant, token_label,
-    variant_levels, with_estimated_cost, with_estimated_cost_at, CatalogMeta, CatalogSnapshot,
-    ModelInfo, ModelLookup, ModelPricing, DEFAULT_CONTEXT_WINDOW_TOKENS, VARIANT_OFF,
+    pricing_tier, request_max_tokens, set_catalog_snapshot, supports_modality, thinking_variant,
+    token_label, variant_levels, with_estimated_cost, with_estimated_cost_at, CatalogMeta,
+    CatalogSnapshot, ModelInfo, ModelLookup, ModelPricing, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    VARIANT_OFF,
 };
 pub use output::{
     bytes_to_tokens, fit_tool_body, tool_output_usage, FittedBody, OutputBudget, ToolUsageStat,

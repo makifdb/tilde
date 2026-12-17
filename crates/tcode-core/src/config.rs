@@ -18,6 +18,8 @@ pub struct AgentConfig {
     pub system_append: Option<String>,
     /// Project and user instructions, reloaded at turn boundaries.
     pub project_context: Option<crate::context::ProjectContext>,
+    /// Explicit output limit per provider response; `None` resolves from the
+    /// model catalog at request time, capped to the remaining context.
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     /// Thinking variant for the model: `off` or one of its effort levels.

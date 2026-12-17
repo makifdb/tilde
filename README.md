@@ -387,11 +387,14 @@ be passed with `--model-catalog-file`:
 Environment overrides: `TCODE_MODEL_CATALOG_URL`,
 `TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`,
 `TCODE_OFFLINE`. CLI flags: `--model-catalog-url`, `--model-catalog-file`,
-`--offline`, `--auth-store`. `/doctor` reports the catalog source, fetch age,
-staleness, cache path, override files and warnings; `/usage` shows cost
-recorded per request (provider-reported when available, otherwise the catalog
-estimate at that call's peak/off-peak tier); older sessions without recorded
-costs still fall back to an estimate labeled with the catalog source and age.
+`--offline`, `--auth-store`. When `--max-tokens` is omitted, each request uses
+the catalog's output limit clamped to the remaining context window (models
+outside the catalog keep the provider default). `/doctor` reports the catalog
+source, fetch age, staleness, cache path, override files and warnings; `/usage`
+shows cost recorded per request (provider-reported when available, otherwise
+the catalog estimate at that call's peak/off-peak tier); older sessions without
+recorded costs still fall back to an estimate labeled with the catalog source
+and age.
 
 Transport failures are classified instead of surfaced as strings. A connect
 error, a 429 or a 5xx is retried up to 4 attempts with 400 ms → 8 s exponential

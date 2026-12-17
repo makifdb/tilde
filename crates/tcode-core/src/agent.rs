@@ -1100,12 +1100,20 @@ impl Agent {
                 "messages": messages.len(),
             }),
         );
+        let max_tokens = self.config.max_tokens.or_else(|| {
+            crate::models::request_max_tokens(
+                &self.provider.resolved_name(),
+                &self.config.model,
+                self.config.context_window_tokens,
+                self.estimate_tokens(),
+            )
+        });
         let request = CompletionRequest {
             model: self.config.model.clone(),
             system,
             messages,
             tools,
-            max_tokens: self.config.max_tokens,
+            max_tokens,
             temperature: self.config.temperature,
             reasoning_effort: self.config.reasoning_effort.clone(),
             json_mode: false,
@@ -2953,6 +2961,32 @@ mod tests {
         }
     }
 
+    struct MaxTokensProvider {
+        seen: Arc<Mutex<Vec<Option<u32>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for MaxTokensProvider {
+        fn name(&self) -> &str {
+            "deepseek"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            self.seen.lock().unwrap().push(request.max_tokens);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ProviderEvent::Text(Arc::from("done"))),
+                Ok(ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                }),
+            ])))
+        }
+    }
+
     struct GuidelineTool;
 
     #[async_trait::async_trait]
@@ -4079,6 +4113,51 @@ mod tests {
         assert!(agent.messages()[0]
             .text()
             .contains("cached threshold summary"));
+    }
+
+    #[tokio::test]
+    async fn request_max_tokens_defaults_to_catalog_and_honors_override() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(MaxTokensProvider { seen: seen.clone() }),
+            AgentConfig {
+                model: "deepseek-flash".to_string(),
+                context_window_tokens: 1_048_576,
+                max_tokens: None,
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent
+            .run("hi".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some(393_216)]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(MaxTokensProvider { seen: seen.clone() }),
+            AgentConfig {
+                model: "deepseek-flash".to_string(),
+                context_window_tokens: 1_048_576,
+                max_tokens: Some(1_234),
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent
+            .run("hi".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some(1_234)]);
     }
 
     #[test]

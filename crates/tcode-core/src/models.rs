@@ -5,6 +5,11 @@ use std::sync::{Arc, LazyLock, RwLock};
 /// Fallback compaction window when the catalog has no window for a model.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 200_000;
 
+/// Headroom kept when clamping `max_tokens` to the remaining context window.
+const OUTPUT_CONTEXT_RESERVE_TOKENS: usize = 1_024;
+/// Smallest positive output budget returned when the context is nearly full.
+const MIN_REQUEST_MAX_TOKENS: u32 = 256;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     /// USD per 1M cache-miss input tokens.
@@ -410,6 +415,36 @@ pub fn context_window_tokens(provider: &str, model: &str, override_tokens: Optio
     })
 }
 
+/// Default per-request output limit when the user did not pass `--max-tokens`:
+/// the catalog's output limit clipped to the context remaining after the
+/// estimated prompt and a small safety reserve. Returns `None` for models the
+/// catalog does not cover so providers keep their own default.
+pub fn request_max_tokens(
+    provider: &str,
+    model: &str,
+    context_window_tokens: usize,
+    estimated_input_tokens: usize,
+) -> Option<u32> {
+    let info = find_model(provider, model)?;
+    let catalog_max = info.max_output_tokens.min(u64::from(u32::MAX)) as u32;
+    if catalog_max == 0 {
+        return None;
+    }
+    let context = if context_window_tokens > 0 {
+        context_window_tokens
+    } else {
+        info.context_window as usize
+    };
+    if context == 0 {
+        return Some(catalog_max);
+    }
+    let remaining = context
+        .saturating_sub(estimated_input_tokens)
+        .saturating_sub(OUTPUT_CONTEXT_RESERVE_TOKENS);
+    let budget = remaining.min(catalog_max as usize) as u32;
+    Some(budget.max(MIN_REQUEST_MAX_TOKENS.min(catalog_max)))
+}
+
 /// Whether known catalog metadata allows `modality` for this model.
 /// `None` means the catalog has no opinion (remote or custom provider), so the
 /// caller allows the request and lets the provider validate it.
@@ -511,6 +546,31 @@ mod tests {
         );
         assert_eq!(find_model("deepseek", "deepseek-chat"), None);
         assert_eq!(find_model("mock", "mock-model"), None);
+    }
+
+    #[test]
+    fn max_tokens_follows_catalog_and_remaining_context() {
+        assert_eq!(
+            request_max_tokens("deepseek", "deepseek-flash", 1_048_576, 1_000),
+            Some(393_216)
+        );
+        assert_eq!(
+            request_max_tokens("deepseek", "deepseek-flash", 1_048_576, 1_040_000),
+            Some(7_552)
+        );
+        assert_eq!(
+            request_max_tokens("deepseek", "deepseek-flash", 128_000, 100_000),
+            Some(26_976)
+        );
+        assert_eq!(
+            request_max_tokens("deepseek", "deepseek-flash", 0, 1_000_000),
+            Some(47_552)
+        );
+        assert_eq!(
+            request_max_tokens("deepseek", "deepseek-flash", 1_048_576, 1_048_576),
+            Some(256)
+        );
+        assert_eq!(request_max_tokens("mock", "mock-model", 200_000, 0), None);
     }
 
     #[test]

@@ -326,7 +326,9 @@ struct Args {
     #[arg(long, help_heading = "Tools & context")]
     system: Option<String>,
 
-    /// Maximum output tokens per provider response (provider default when omitted).
+    /// Maximum output tokens per provider response (model catalog limit when
+    /// omitted, capped to the remaining context; provider default for models
+    /// outside the catalog).
     #[arg(long, help_heading = "Model & provider")]
     max_tokens: Option<u32>,
 
