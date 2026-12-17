@@ -33,11 +33,11 @@ use ratatui::{Frame, Terminal};
 use tcode_core::auth::{mask_key, AuthStoreMode, CredentialStore};
 use tcode_core::{
     ActionReviewer, AgentEvent, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Approver,
-    AttachmentBlock, CatalogOptions, CatalogSnapshot, Message, MessageKind, Modality, ProviderSlot,
-    ReviewVerdict, RiskLevel, Role, RuleEffect, RuleStore, RunEnd, StopReason, ToolCall,
-    ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage, UserPrompt, AUTO_MODE_INSTRUCTION,
-    HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID, INITIAL_HISTORY_MESSAGES,
-    YOLO_MODE_INSTRUCTION,
+    AttachmentBlock, CatalogOptions, CatalogSnapshot, EditDiffStyle, Message, MessageKind,
+    Modality, ProviderSlot, ReviewVerdict, RiskLevel, Role, RuleEffect, RuleStore, RunEnd,
+    StopReason, ToolCall, ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage, UserPrompt,
+    AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID,
+    INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
 };
 use tcode_host::AgentHandle;
 use tcode_providers::auth::{
@@ -461,6 +461,13 @@ const COMMANDS: &[CommandSpec] = &[
             },
         ],
         hidden: true,
+    },
+    CommandSpec {
+        name: "/settings",
+        category: CommandCategory::Tools,
+        summary: "Configure TUI settings",
+        subcommands: &[],
+        hidden: false,
     },
     CommandSpec {
         name: "/usage",
@@ -928,6 +935,8 @@ pub struct TuiConfig {
     pub show_reasoning: bool,
     /// Terminal notification when a run completes.
     pub notify: bool,
+    /// Diff card rendering style for `edit`/`write` tool results.
+    pub edit_diff_style: EditDiffStyle,
     pub mode_state: ModeState,
     pub mode_editable: bool,
     pub sandbox: String,
@@ -939,8 +948,8 @@ pub struct TuiConfig {
     pub blocked: BlockedActions,
     pub auto_review: bool,
     pub session: Option<String>,
-    /// User config file updated when model, variant, thinking, mode or
-    /// reasoning visibility changes.
+    /// User config file updated when model, variant, thinking, mode,
+    /// reasoning visibility, notifications, or edit diff style changes.
     pub config_path: Option<PathBuf>,
     pub context_window: usize,
     /// True when the window came from an explicit CLI override instead of the
@@ -1833,6 +1842,8 @@ enum PaletteKind {
     Files,
     Sessions,
     Diff,
+    Settings,
+    EditDiffStyles,
 }
 
 #[derive(Debug)]
@@ -2608,6 +2619,7 @@ struct App {
     last_thinking_variant: Option<String>,
     show_reasoning: bool,
     notify: bool,
+    edit_diff_style: EditDiffStyle,
     provider: String,
     mode: String,
     mode_state: ModeState,
@@ -3350,6 +3362,7 @@ fn btw_tail_parts(
     expanded: bool,
     verbosity: ToolVerbosity,
     show_reasoning: bool,
+    edit_diff_style: EditDiffStyle,
 ) -> Vec<TailPart> {
     let mut parts = Vec::new();
     let reading_tail = modal.scroll.reading_tail_kind();
@@ -3402,7 +3415,7 @@ fn btw_tail_parts(
         parts.push(TailPart::from_rc(TailKind::BtwLive, lines, true));
     }
     for (index, tool) in modal.tools.iter().enumerate() {
-        let lines = tool_entry_lines(tool, width, expanded, verbosity);
+        let lines = tool_entry_lines(tool, width, expanded, verbosity, edit_diff_style);
         if !lines.is_empty() {
             parts.push(TailPart::new(TailKind::BtwTool(index), lines, true));
         }
@@ -3410,6 +3423,7 @@ fn btw_tail_parts(
     parts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_btw_modal(
     frame: &mut Frame,
     area: Rect,
@@ -3418,6 +3432,7 @@ fn render_btw_modal(
     expanded: bool,
     verbosity: ToolVerbosity,
     show_reasoning: bool,
+    edit_diff_style: EditDiffStyle,
 ) -> (Rect, Vec<String>, bool, bool, bool) {
     if area.height < 4 || area.width < 12 {
         return (Rect::new(0, 0, 0, 0), Vec::new(), false, false, false);
@@ -3482,8 +3497,16 @@ fn render_btw_modal(
         expanded,
         verbosity,
         show_reasoning,
+        edit_diff_style,
     };
-    let tail = btw_tail_parts(modal, inner_width, expanded, verbosity, show_reasoning);
+    let tail = btw_tail_parts(
+        modal,
+        inner_width,
+        expanded,
+        verbosity,
+        show_reasoning,
+        edit_diff_style,
+    );
     let tail_candidate = tail
         .iter()
         .find(|part| matches!(part.kind, TailKind::BtwReasoning | TailKind::BtwLive))
@@ -4109,6 +4132,7 @@ impl App {
             }),
             show_reasoning: config.show_reasoning,
             notify: config.notify,
+            edit_diff_style: config.edit_diff_style,
             provider: config.provider,
             mode: config.mode,
             mode_state: config.mode_state,
@@ -5354,6 +5378,8 @@ impl App {
                     | PaletteKind::Models
                     | PaletteKind::Modes
                     | PaletteKind::Sessions
+                    | PaletteKind::Settings
+                    | PaletteKind::EditDiffStyles
             )
         ) {
             return;
@@ -5516,6 +5542,7 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
         };
         self.save_selection(&selection);
     }
@@ -5529,6 +5556,7 @@ impl App {
             mode: Some(self.mode_state.get().label()),
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
         };
         self.save_selection(&selection);
     }
@@ -5542,6 +5570,7 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Set(self.show_reasoning),
             notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
         };
         self.save_selection(&selection);
     }
@@ -5555,6 +5584,21 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Set(self.notify),
+            edit_diff_style: None,
+        };
+        self.save_selection(&selection);
+    }
+
+    fn persist_edit_diff_style(&mut self) {
+        let selection = tcode_core::SelectionUpdate {
+            provider: None,
+            model: None,
+            variant: tcode_core::VariantUpdate::Keep,
+            thinking: tcode_core::ToggleUpdate::Keep,
+            mode: None,
+            show_reasoning: tcode_core::ToggleUpdate::Keep,
+            notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: Some(self.edit_diff_style.as_str()),
         };
         self.save_selection(&selection);
     }
@@ -5706,6 +5750,16 @@ impl App {
         self.persist_notify();
     }
 
+    fn set_edit_diff_style(&mut self, style: EditDiffStyle) {
+        if self.edit_diff_style == style {
+            return;
+        }
+        self.edit_diff_style = style;
+        self.show_toast(format!("edit diff style: {}", edit_diff_style_label(style)));
+        self.dirty = true;
+        self.persist_edit_diff_style();
+    }
+
     fn enable_thinking(&mut self) {
         if self.active {
             self.push_local("abort the active run first (Esc)");
@@ -5745,6 +5799,88 @@ impl App {
         self.apply_variant(Some(tcode_core::VARIANT_OFF.to_string()));
         self.push_local("thinking disabled (next turn)");
         self.persist_variant();
+    }
+
+    fn open_settings_palette(&mut self, selected_value: Option<&str>) {
+        let items = self.settings_items();
+        let selected = selected_value
+            .and_then(|value| {
+                items
+                    .iter()
+                    .position(|item| !item.header && item.value == value)
+            })
+            .or_else(|| items.iter().position(|item| !item.header))
+            .unwrap_or(0);
+        self.palette = Some(Palette::new(
+            PaletteKind::Settings,
+            "Settings",
+            items,
+            selected,
+        ));
+        self.clear_input();
+        self.dirty = true;
+    }
+
+    fn settings_items(&self) -> Vec<PaletteItem> {
+        vec![
+            PaletteItem::header("Display"),
+            PaletteItem {
+                label: "Edit diff style".to_string(),
+                detail: edit_diff_style_label(self.edit_diff_style).to_string(),
+                value: "edit_diff_style".to_string(),
+                header: false,
+            },
+            PaletteItem::header("Conversation"),
+            PaletteItem {
+                label: "Show thinking".to_string(),
+                detail: if self.show_reasoning {
+                    "shown"
+                } else {
+                    "hidden"
+                }
+                .to_string(),
+                value: "toggle_reasoning".to_string(),
+                header: false,
+            },
+            PaletteItem {
+                label: "Turn notifications".to_string(),
+                detail: if self.notify { "on" } else { "off" }.to_string(),
+                value: "toggle_notify".to_string(),
+                header: false,
+            },
+        ]
+    }
+
+    fn open_edit_diff_style_palette(&mut self) {
+        let items: Vec<PaletteItem> = EditDiffStyle::ALL
+            .iter()
+            .map(|&style| PaletteItem {
+                label: format!(
+                    "{}{}",
+                    if style == self.edit_diff_style {
+                        "● "
+                    } else {
+                        "  "
+                    },
+                    edit_diff_style_label(style)
+                ),
+                detail: edit_diff_style_description(style).to_string(),
+                value: style.as_str().to_string(),
+                header: false,
+            })
+            .collect();
+        let selected = EditDiffStyle::ALL
+            .iter()
+            .position(|style| *style == self.edit_diff_style)
+            .unwrap_or(0);
+        self.palette = Some(Palette::new(
+            PaletteKind::EditDiffStyles,
+            "Edit diff style",
+            items,
+            selected,
+        ));
+        self.clear_input();
+        self.dirty = true;
     }
 
     fn open_mode_palette(&mut self) {
@@ -5878,6 +6014,26 @@ impl App {
                 };
                 self.set_mode(mode);
                 self.push_local(&format!("mode set to {}", mode.label()));
+            }
+            PaletteKind::Settings => match item.value.as_str() {
+                "edit_diff_style" => self.open_edit_diff_style_palette(),
+                "toggle_reasoning" => {
+                    let visible = !self.show_reasoning;
+                    self.set_reasoning_visibility(visible);
+                    self.open_settings_palette(Some("toggle_reasoning"));
+                }
+                "toggle_notify" => {
+                    let enabled = !self.notify;
+                    self.set_notify(enabled);
+                    self.open_settings_palette(Some("toggle_notify"));
+                }
+                _ => {}
+            },
+            PaletteKind::EditDiffStyles => {
+                if let Some(style) = EditDiffStyle::parse(&item.value) {
+                    self.set_edit_diff_style(style);
+                    self.open_settings_palette(Some("edit_diff_style"));
+                }
             }
             PaletteKind::Sessions => {
                 self.clear_input();
@@ -8577,6 +8733,14 @@ impl App {
             self.dirty = true;
             return;
         }
+        if text == "/settings" {
+            self.open_settings_palette(None);
+            return;
+        }
+        if text.starts_with("/settings ") {
+            self.push_local("usage: /settings");
+            return;
+        }
         if text == "/toolcalls" {
             self.push_local(&format!(
                 "tool calls: {} (usage: /toolcalls quiet|full)",
@@ -10087,6 +10251,8 @@ impl App {
                             if kind == Some(PaletteKind::Models) {
                                 let preferred = self.model_scope_provider.clone();
                                 self.open_model_palette(preferred.as_deref());
+                            } else if kind == Some(PaletteKind::EditDiffStyles) {
+                                self.open_settings_palette(Some("edit_diff_style"));
                             } else {
                                 self.palette = None;
                                 if kind != Some(PaletteKind::Files) {
@@ -10131,6 +10297,12 @@ impl App {
                             return;
                         }
                         _ => {}
+                    }
+                    if matches!(
+                        self.palette.as_ref().map(|palette| palette.kind),
+                        Some(PaletteKind::Settings | PaletteKind::EditDiffStyles)
+                    ) {
+                        return;
                     }
                 }
 
@@ -10223,7 +10395,12 @@ impl App {
                         .unwrap_or_default();
                     query.push_str(&normalized.replace('\n', " "));
                     self.update_model_filter(query);
-                } else {
+                } else if !self.palette.as_ref().is_some_and(|palette| {
+                    matches!(
+                        palette.kind,
+                        PaletteKind::Settings | PaletteKind::EditDiffStyles
+                    )
+                }) {
                     self.handle_pasted_text(&normalized);
                 }
             }
@@ -10405,6 +10582,7 @@ impl App {
                 expanded: self.expanded_tools,
                 verbosity: self.tool_verbosity,
                 show_reasoning: self.show_reasoning,
+                edit_diff_style: self.edit_diff_style,
             };
             let tail = self.transcript_tail_parts(width);
             let live_part = tail
@@ -10502,6 +10680,7 @@ impl App {
                 let expanded = self.expanded_tools;
                 let verbosity = self.tool_verbosity;
                 let show_reasoning = self.show_reasoning;
+                let edit_diff_style = self.edit_diff_style;
                 let selection = self.btw_modal.as_ref().and_then(|modal| modal.selection);
                 let modal_id = self.btw_modal.as_ref().map(|modal| modal.id);
                 let mut near_top = false;
@@ -10521,6 +10700,7 @@ impl App {
                         expanded,
                         verbosity,
                         show_reasoning,
+                        edit_diff_style,
                     );
                     near_top = modal_near_top;
                     placeholder_visible = modal_placeholder_visible;
@@ -10770,7 +10950,9 @@ fn styled_line_view(spans: &[Span<'static>], bg: Option<Color>, width: usize) ->
         let mut used = 0usize;
         for span in &mut rendered {
             used += UnicodeWidthStr::width(span.content.as_ref());
-            span.style = span.style.bg(bg);
+            if span.style.bg.is_none() {
+                span.style = span.style.bg(bg);
+            }
         }
         let pad = width.saturating_sub(used);
         if pad > 0 {
@@ -11664,12 +11846,19 @@ fn cell_lines(
     width: usize,
     expanded: bool,
     verbosity: ToolVerbosity,
+    edit_diff_style: EditDiffStyle,
 ) -> Vec<StoredLine> {
     match cell {
         TranscriptCell::Group(cells) => {
             let mut lines = Vec::new();
             for cell in cells {
-                lines.extend(cell_lines(cell, width, expanded, verbosity));
+                lines.extend(cell_lines(
+                    cell,
+                    width,
+                    expanded,
+                    verbosity,
+                    edit_diff_style,
+                ));
             }
             lines
         }
@@ -11694,7 +11883,7 @@ fn cell_lines(
         TranscriptCell::Reasoning { text } => reasoning_lines(text, width),
         TranscriptCell::Blank => vec![StoredLine::blank()],
         TranscriptCell::ToolCard(tool) => {
-            tool_entry_lines(tool.as_ref(), width, expanded, verbosity)
+            tool_entry_lines(tool.as_ref(), width, expanded, verbosity, edit_diff_style)
         }
         TranscriptCell::ToolGroup(calls) => {
             explored_group_lines(calls, width.saturating_sub(2).max(1), expanded, verbosity)
@@ -11707,8 +11896,15 @@ fn tool_entry_lines(
     width: usize,
     expanded: bool,
     verbosity: ToolVerbosity,
+    edit_diff_style: EditDiffStyle,
 ) -> Vec<StoredLine> {
-    tool_card_lines(tool, width.saturating_sub(2).max(1), expanded, verbosity)
+    tool_card_lines_with_style(
+        tool,
+        width.saturating_sub(2).max(1),
+        expanded,
+        verbosity,
+        edit_diff_style,
+    )
 }
 
 #[cfg(test)]
@@ -11724,7 +11920,10 @@ fn transcript_lines(
         if matches!(cell, TranscriptCell::Reasoning { .. }) && !show_reasoning {
             continue;
         }
-        append_cell_lines(&mut lines, cell_lines(cell, width, expanded, verbosity));
+        append_cell_lines(
+            &mut lines,
+            cell_lines(cell, width, expanded, verbosity, EditDiffStyle::Current),
+        );
     }
     lines
 }
@@ -11876,11 +12075,22 @@ fn tool_header_spans(
     spans
 }
 
+#[cfg(test)]
 fn tool_card_lines(
     tool: &ToolEntry,
     width: usize,
     expanded: bool,
     verbosity: ToolVerbosity,
+) -> Vec<StoredLine> {
+    tool_card_lines_with_style(tool, width, expanded, verbosity, EditDiffStyle::Current)
+}
+
+fn tool_card_lines_with_style(
+    tool: &ToolEntry,
+    width: usize,
+    expanded: bool,
+    verbosity: ToolVerbosity,
+    edit_diff_style: EditDiffStyle,
 ) -> Vec<StoredLine> {
     let mut out = Vec::new();
     let is_change = matches!(tool.name.as_str(), "edit" | "write");
@@ -11924,6 +12134,7 @@ fn tool_card_lines(
                     max_rows,
                     with_hint,
                     language.as_deref(),
+                    edit_diff_style,
                 ));
                 return out;
             }
@@ -12290,6 +12501,28 @@ fn truncate_text(text: &str, max: usize) -> String {
     format!("{}...", &text[..end])
 }
 
+fn edit_diff_style_label(style: EditDiffStyle) -> &'static str {
+    match style {
+        EditDiffStyle::Current => "Current",
+        EditDiffStyle::GutterBar => "Gutter bar",
+        EditDiffStyle::DualNumbers => "Dual line numbers",
+        EditDiffStyle::InlineEmphasis => "Inline emphasis",
+        EditDiffStyle::SideBySide => "Side-by-side",
+        EditDiffStyle::GutterInline => "Gutter + inline",
+    }
+}
+
+fn edit_diff_style_description(style: EditDiffStyle) -> &'static str {
+    match style {
+        EditDiffStyle::Current => "line number + sign · full-row tint (default)",
+        EditDiffStyle::GutterBar => "colored bar · no full-width background",
+        EditDiffStyle::DualNumbers => "old / new number columns · colored bar",
+        EditDiffStyle::InlineEmphasis => "current layout · changed-token tint",
+        EditDiffStyle::SideBySide => "old / new panes · wide terminals (100+ cols)",
+        EditDiffStyle::GutterInline => "bar gutter · changed-token highlight",
+    }
+}
+
 fn palette_preview_rows(kind: PaletteKind, width: u16, max_height: u16) -> u16 {
     if kind == PaletteKind::Diff && width >= 70 && max_height >= 7 {
         PALETTE_PREVIEW_ROWS
@@ -12333,6 +12566,8 @@ fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palette) {
         PaletteKind::Sessions if palette.delete_armed.is_some() => "Delete again to remove",
         PaletteKind::Sessions => "Enter open · Del delete · type filter",
         PaletteKind::Diff => "Enter/a accept · r revert hunk",
+        PaletteKind::Settings => "Enter change",
+        PaletteKind::EditDiffStyles => "Enter select",
     };
     let filter_status = if let Some(filter) = palette.session_filter.as_ref() {
         let status = if filter.done {
@@ -12365,7 +12600,10 @@ fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palette) {
         .as_deref()
         .map(|subtitle| format!("{subtitle} · "))
         .unwrap_or_default();
-    let close_hint = if palette.kind == PaletteKind::Models {
+    let close_hint = if matches!(
+        palette.kind,
+        PaletteKind::Models | PaletteKind::EditDiffStyles
+    ) {
         "Esc back"
     } else {
         "Esc close"

@@ -16,6 +16,8 @@ use std::rc::Rc;
 
 use ratatui::text::Line;
 
+use tcode_core::EditDiffStyle;
+
 use super::{cell_lines, line_plain, stored_line_view, StoredLine, ToolVerbosity, TranscriptCell};
 
 const CHUNK_CELLS: u64 = 16;
@@ -33,6 +35,7 @@ pub(crate) struct LayoutConfig {
     pub expanded: bool,
     pub verbosity: ToolVerbosity,
     pub show_reasoning: bool,
+    pub edit_diff_style: EditDiffStyle,
 }
 
 #[derive(Debug)]
@@ -222,7 +225,13 @@ impl CellChunkCache {
             if matches!(cell, TranscriptCell::Reasoning { .. }) && !config.show_reasoning {
                 continue;
             }
-            let lines = cell_lines(cell, config.width, config.expanded, config.verbosity);
+            let lines = cell_lines(
+                cell,
+                config.width,
+                config.expanded,
+                config.verbosity,
+                config.edit_diff_style,
+            );
             if lines.is_empty() {
                 continue;
             }
@@ -1373,6 +1382,7 @@ mod tests {
             expanded: false,
             verbosity: ToolVerbosity::Quiet,
             show_reasoning,
+            edit_diff_style: EditDiffStyle::Current,
         }
     }
 
@@ -1411,6 +1421,7 @@ mod tests {
                             expanded,
                             verbosity,
                             show_reasoning,
+                            edit_diff_style: EditDiffStyle::Current,
                         };
                         let expected_stored =
                             transcript_lines(&cells, width, expanded, verbosity, show_reasoning);

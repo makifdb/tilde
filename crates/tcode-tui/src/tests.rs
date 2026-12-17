@@ -795,6 +795,7 @@ fn command_palette_filters_and_keeps_models_single() {
             "/bg",
             "/jobs",
             "/tasks",
+            "/settings",
             "/usage",
             "/context",
             "/doctor",
@@ -805,6 +806,7 @@ fn command_palette_filters_and_keeps_models_single() {
     let filtered = App::command_items("/us");
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].label, "/usage");
+    assert_eq!(App::command_items("/settings")[0].label, "/settings");
     assert_eq!(App::command_items("/mode")[0].label, "/mode");
     assert_eq!(App::command_items("/models")[0].label, "/models");
     assert_eq!(App::command_items("/variant")[0].label, "/variant");
@@ -897,6 +899,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         mode: "manual".to_string(),
         show_reasoning: true,
         notify: true,
+        edit_diff_style: tcode_core::EditDiffStyle::Current,
         mode_state: ModeState::new(ApprovalMode::Manual),
         mode_editable: false,
         sandbox: "none".to_string(),
@@ -4539,6 +4542,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             mode: "manual".to_string(),
             show_reasoning: true,
             notify: true,
+            edit_diff_style: tcode_core::EditDiffStyle::Current,
             mode_state: ModeState::new(ApprovalMode::Manual),
             mode_editable: false,
             sandbox: "none".to_string(),
@@ -5543,8 +5547,17 @@ async fn btw_modal_streaming_keeps_a_scrolled_reader_in_place() {
         terminal
             .draw(|frame| {
                 let modal = app.btw_modal.as_mut().unwrap();
-                rows =
-                    render_btw_modal(frame, area, modal, "⠋", false, ToolVerbosity::Quiet, true).1;
+                rows = render_btw_modal(
+                    frame,
+                    area,
+                    modal,
+                    "⠋",
+                    false,
+                    ToolVerbosity::Quiet,
+                    true,
+                    tcode_core::EditDiffStyle::Current,
+                )
+                .1;
             })
             .unwrap();
         rows
@@ -6373,6 +6386,7 @@ async fn btw_modal_mouse_drag_selects_and_copies_text() {
                 false,
                 ToolVerbosity::Quiet,
                 true,
+                tcode_core::EditDiffStyle::Current,
             );
             body = rendered.0;
             rows = rendered.1;
@@ -6439,8 +6453,17 @@ async fn btw_modal_mouse_wheel_scrolls_conversation_only() {
         terminal
             .draw(|frame| {
                 let modal = app.btw_modal.as_mut().unwrap();
-                rows =
-                    render_btw_modal(frame, area, modal, "⠋", false, ToolVerbosity::Quiet, true).1;
+                rows = render_btw_modal(
+                    frame,
+                    area,
+                    modal,
+                    "⠋",
+                    false,
+                    ToolVerbosity::Quiet,
+                    true,
+                    tcode_core::EditDiffStyle::Current,
+                )
+                .1;
             })
             .unwrap();
         rows
@@ -6509,8 +6532,17 @@ fn btw_modal_large_history_only_lays_out_visible_chunks() {
         let mut rows = Vec::new();
         terminal
             .draw(|frame| {
-                rows =
-                    render_btw_modal(frame, area, modal, "⠋", false, ToolVerbosity::Quiet, true).1;
+                rows = render_btw_modal(
+                    frame,
+                    area,
+                    modal,
+                    "⠋",
+                    false,
+                    ToolVerbosity::Quiet,
+                    true,
+                    tcode_core::EditDiffStyle::Current,
+                )
+                .1;
             })
             .unwrap();
         rows
@@ -6580,6 +6612,7 @@ fn btw_modal_renders_large_centered_screen() {
                 false,
                 ToolVerbosity::Quiet,
                 true,
+                tcode_core::EditDiffStyle::Current,
             );
         })
         .unwrap();
@@ -6641,6 +6674,7 @@ fn btw_modal_renders_large_centered_screen() {
                 false,
                 ToolVerbosity::Quiet,
                 true,
+                tcode_core::EditDiffStyle::Current,
             );
         })
         .unwrap();
@@ -6956,11 +6990,13 @@ async fn app_new_restores_config_mode_and_reasoning_visibility() {
     config.mode_state = ModeState::new(ApprovalMode::Plan);
     config.show_reasoning = false;
     config.notify = false;
+    config.edit_diff_style = tcode_core::EditDiffStyle::GutterInline;
     let app = App::new(handle, config);
     assert_eq!(app.mode, "plan");
     assert_eq!(app.mode_state.get(), ApprovalMode::Plan);
     assert!(!app.show_reasoning);
     assert!(!app.notify);
+    assert_eq!(app.edit_diff_style, tcode_core::EditDiffStyle::GutterInline);
 }
 
 #[tokio::test]
@@ -7011,6 +7047,7 @@ async fn model_selection_persists_provider_model_and_variant() {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
         },
     )
     .unwrap();
@@ -7074,6 +7111,7 @@ async fn session_restore_and_catalog_clear_do_not_persist_selection() {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
         },
     )
     .unwrap();
@@ -7138,6 +7176,109 @@ async fn notify_command_persists_to_user_config() {
     assert!(app.notify);
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn settings_palette_selects_and_persists_edit_diff_style() {
+    let path = temp_config_file("edit-diff-style");
+    let mut app = auth_test_app(None);
+    app.config_path = Some(path.clone());
+
+    app.run_command("/settings");
+    let palette = app.palette.as_ref().expect("settings palette");
+    assert_eq!(palette.kind, PaletteKind::Settings);
+    let style_index = palette
+        .items
+        .iter()
+        .position(|item| !item.header && item.value == "edit_diff_style")
+        .expect("style row");
+    assert_eq!(palette.items[style_index].detail, "Current");
+    app.set_palette_selected(style_index);
+    app.select_palette();
+
+    let palette = app.palette.as_ref().expect("style palette");
+    assert_eq!(palette.kind, PaletteKind::EditDiffStyles);
+    let gutter_index = palette
+        .items
+        .iter()
+        .position(|item| item.value == "gutter")
+        .expect("gutter style");
+    app.set_palette_selected(gutter_index);
+    app.select_palette();
+    assert_eq!(app.edit_diff_style, tcode_core::EditDiffStyle::GutterBar);
+    assert_eq!(
+        app.palette.as_ref().map(|palette| palette.kind),
+        Some(PaletteKind::Settings)
+    );
+    let palette = app.palette.as_ref().expect("settings palette");
+    let style_row = palette
+        .items
+        .iter()
+        .find(|item| !item.header && item.value == "edit_diff_style")
+        .expect("style row");
+    assert_eq!(style_row.detail, "Gutter bar");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("edit_diff_style = \"gutter\""), "{text}");
+    assert!(!text.contains("provider"), "{text}");
+    assert!(!text.contains("model"), "{text}");
+
+    app.open_edit_diff_style_palette();
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert_eq!(
+        app.palette.as_ref().map(|palette| palette.kind),
+        Some(PaletteKind::Settings)
+    );
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert!(app.palette.is_none());
+
+    app.run_command("/settings");
+    let palette = app.palette.as_ref().expect("settings palette");
+    let reasoning_index = palette
+        .items
+        .iter()
+        .position(|item| !item.header && item.value == "toggle_reasoning")
+        .expect("reasoning row");
+    app.set_palette_selected(reasoning_index);
+    app.select_palette();
+    assert!(!app.show_reasoning);
+    let palette = app.palette.as_ref().expect("settings palette remains open");
+    let reasoning_row = palette
+        .items
+        .iter()
+        .find(|item| !item.header && item.value == "toggle_reasoning")
+        .expect("reasoning row");
+    assert_eq!(reasoning_row.detail, "hidden");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("show_reasoning = false"), "{text}");
+    assert!(text.contains("edit_diff_style = \"gutter\""), "{text}");
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn transcript_cell_lines_use_the_selected_edit_diff_style() {
+    let detail =
+        "applied 1 edit(s) to src/a.rs\n\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-old\n+new";
+    let mut tool = finished_tool("edit", "Edit(src/a.rs)", true, "edited src/a.rs", detail);
+    tool.detail = Some(detail.to_string());
+    let cell = TranscriptCell::ToolCard(Box::new(tool));
+    let current = lines_text(&cell_lines(
+        &cell,
+        80,
+        false,
+        ToolVerbosity::Quiet,
+        tcode_core::EditDiffStyle::Current,
+    ));
+    let gutter = lines_text(&cell_lines(
+        &cell,
+        80,
+        false,
+        ToolVerbosity::Quiet,
+        tcode_core::EditDiffStyle::GutterBar,
+    ));
+    assert!(current.contains("-old"), "{current}");
+    assert!(gutter.contains("▌"), "{gutter}");
+    assert!(gutter.contains("1 -old"), "{gutter}");
 }
 
 #[tokio::test]

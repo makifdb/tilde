@@ -1356,6 +1356,7 @@ async fn run(args: Args) -> Result<ExitCode, String> {
                 mode: mode.to_string(),
                 show_reasoning: loaded_config.show_reasoning().unwrap_or(true),
                 notify: loaded_config.notify().unwrap_or(true),
+                edit_diff_style: loaded_config.edit_diff_style(),
                 mode_state: mode_state.clone(),
                 mode_editable: !args.yes,
                 sandbox: tui_sandbox,

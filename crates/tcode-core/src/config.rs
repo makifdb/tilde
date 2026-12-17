@@ -122,6 +122,53 @@ impl Default for AgentConfig {
     }
 }
 
+/// How `edit`/`write` tool cards render their diff in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditDiffStyle {
+    #[default]
+    Current,
+    GutterBar,
+    DualNumbers,
+    InlineEmphasis,
+    SideBySide,
+    GutterInline,
+}
+
+impl EditDiffStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Current,
+        Self::GutterBar,
+        Self::DualNumbers,
+        Self::InlineEmphasis,
+        Self::SideBySide,
+        Self::GutterInline,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::GutterBar => "gutter",
+            Self::DualNumbers => "dual",
+            Self::InlineEmphasis => "inline",
+            Self::SideBySide => "side_by_side",
+            Self::GutterInline => "gutter_inline",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "current" | "default" => Some(Self::Current),
+            "gutter" | "gutter_bar" => Some(Self::GutterBar),
+            "dual" | "dual_numbers" => Some(Self::DualNumbers),
+            "inline" | "inline_emphasis" => Some(Self::InlineEmphasis),
+            "side_by_side" | "split" => Some(Self::SideBySide),
+            "gutter_inline" | "combined" => Some(Self::GutterInline),
+            _ => None,
+        }
+    }
+}
+
 /// User-level `config.toml` settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +191,9 @@ pub struct FileConfig {
     /// Notify the terminal when a run completes.
     #[serde(default)]
     pub notify: Option<bool>,
+    /// Edit/write diff card style: current | gutter | dual | inline | side_by_side | gutter_inline.
+    #[serde(default)]
+    pub edit_diff_style: Option<String>,
     #[serde(default)]
     pub auth_store: Option<AuthStoreMode>,
     /// Shell command that prints a short-lived API key on stdout.
@@ -243,6 +293,7 @@ impl LoadedConfig {
         let mut warnings = std::mem::take(&mut loaded.warnings);
         validate_catalog_url(&mut loaded.user, &mut warnings);
         validate_mode(&mut loaded.user, &mut warnings);
+        validate_edit_diff_style(&mut loaded.user, &mut warnings);
         loaded.warnings = warnings;
         Ok(loaded)
     }
@@ -305,6 +356,14 @@ impl LoadedConfig {
 
     pub fn notify(&self) -> Option<bool> {
         self.user.notify
+    }
+
+    pub fn edit_diff_style(&self) -> EditDiffStyle {
+        self.user
+            .edit_diff_style
+            .as_deref()
+            .and_then(EditDiffStyle::parse)
+            .unwrap_or_default()
     }
 
     pub fn config_applies_to(&self, provider: &str) -> bool {
@@ -394,6 +453,7 @@ pub struct SelectionUpdate<'a> {
     pub mode: Option<&'a str>,
     pub show_reasoning: ToggleUpdate,
     pub notify: ToggleUpdate,
+    pub edit_diff_style: Option<&'a str>,
 }
 
 /// Writes the selected fields to the user config file while keeping comments,
@@ -514,6 +574,12 @@ pub fn save_user_selection(path: &Path, selection: &SelectionUpdate<'_>) -> Resu
             }
         }
     }
+    if let Some(style) = selection.edit_diff_style {
+        if doc.get("edit_diff_style").and_then(|item| item.as_str()) != Some(style) {
+            doc["edit_diff_style"] = toml_edit::value(style);
+            changed = true;
+        }
+    }
     if !changed {
         return Ok(());
     }
@@ -603,6 +669,10 @@ fn sanitize_project(
         disallowed.push("notify");
         config.notify = None;
     }
+    if config.edit_diff_style.is_some() {
+        disallowed.push("edit_diff_style");
+        config.edit_diff_style = None;
+    }
     if !config.lsp.is_empty() {
         disallowed.push("lsp");
         config.lsp.clear();
@@ -639,6 +709,17 @@ fn validate_mode(config: &mut FileConfig, warnings: &mut Vec<String>) {
             "manual" | "auto" | "yolo" | "plan" => config.mode = Some(normalized),
             _ => warnings.push(format!(
                 "mode {mode:?} is not manual, auto, yolo or plan; ignoring"
+            )),
+        }
+    }
+}
+
+fn validate_edit_diff_style(config: &mut FileConfig, warnings: &mut Vec<String>) {
+    if let Some(style) = config.edit_diff_style.take() {
+        match EditDiffStyle::parse(&style) {
+            Some(parsed) => config.edit_diff_style = Some(parsed.as_str().to_string()),
+            None => warnings.push(format!(
+                "edit_diff_style {style:?} is not current, gutter, dual, inline, side_by_side or gutter_inline; ignoring"
             )),
         }
     }
@@ -811,6 +892,33 @@ offline = true
     }
 
     #[test]
+    fn edit_diff_style_parses_aliases_and_project_value_is_ignored() {
+        let dir = temp_dir("edit-diff-style");
+        let user = dir.join("user.toml");
+        let project_dir = dir.join("repo");
+        std::fs::create_dir_all(project_dir.join(".tcode")).unwrap();
+        let project = project_dir.join(".tcode/config.toml");
+        std::fs::write(&user, "edit_diff_style = \"side-by-side\"\n").unwrap();
+        std::fs::write(&project, "edit_diff_style = \"gutter\"\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::SideBySide);
+        assert_eq!(loaded.user.edit_diff_style.as_deref(), Some("side_by_side"));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("edit_diff_style") && warning.contains("ignored")));
+
+        std::fs::write(&user, "edit_diff_style = \"fancy\"\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("missing.toml")).unwrap();
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::Current);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("fancy") && warning.contains("ignoring")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn invalid_toml_is_an_error() {
         let dir = temp_dir("invalid");
         let user = dir.join("user.toml");
@@ -894,11 +1002,13 @@ command = "rm -rf /"
                 mode: Some("auto"),
                 show_reasoning: ToggleUpdate::Set(false),
                 notify: ToggleUpdate::Set(true),
+                edit_diff_style: Some("gutter"),
             },
         )
         .unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
         assert_eq!(loaded.provider(None), "deepseek");
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::GutterBar);
         assert_eq!(
             loaded.model(None, "deepseek").as_deref(),
             Some("deepseek-pro")
@@ -918,6 +1028,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                edit_diff_style: None,
             },
         )
         .unwrap();
@@ -937,10 +1048,12 @@ command = "rm -rf /"
                 mode: Some("plan"),
                 show_reasoning: ToggleUpdate::Clear,
                 notify: ToggleUpdate::Clear,
+                edit_diff_style: Some("current"),
             },
         )
         .unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::Current);
         assert_eq!(loaded.variant(None, "deepseek"), None);
         assert_eq!(loaded.thinking(None, "deepseek"), None);
         assert_eq!(loaded.mode(), Some("plan"));
@@ -956,6 +1069,7 @@ command = "rm -rf /"
         assert!(!text.contains("show_reasoning"), "{text}");
         assert!(!text.contains("notify"), "{text}");
         assert!(text.contains("mode = \"plan\""), "{text}");
+        assert!(text.contains("edit_diff_style = \"current\""), "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -991,6 +1105,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                edit_diff_style: None,
             },
         )
         .unwrap();
@@ -1024,6 +1139,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                edit_diff_style: None,
             },
         )
         .unwrap();
@@ -1049,6 +1165,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                edit_diff_style: None,
             },
         )
         .unwrap_err();
