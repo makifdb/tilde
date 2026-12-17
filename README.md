@@ -416,7 +416,12 @@ Context, Next Steps) that preserve exact file paths and `path:line` references,
 working URLs, commands and results, decisions and open work; later compactions
 update the previous checkpoint instead of restarting it, and append cumulative
 `<read-files>` / `<modified-files>` lists. Old tool output is stubbed to a head
-plus a `blob://` handle before paying for a summary. `/compact <focus>`
+plus a `blob://` handle before paying for a summary. When a session prompt
+prefix is already pinned, compaction replays that same system prompt, tool
+catalog and history prefix and appends the summary instruction, so the
+provider's prefix cache serves the discarded history at cached-input rates; if
+the model calls a tool, returns a truncated reply, or the full-history request
+fails, chunked transcript summarization is used instead. `/compact <focus>`
 summarizes with that focus, and `/context` reports the last compaction's token
 reduction.
 The body of each model-visible tool result is bounded once by the approximate

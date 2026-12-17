@@ -1579,6 +1579,7 @@ impl Agent {
         let mut summary_usage = Usage::default();
         let summary_result = self
             .summarize_old(
+                &old,
                 &new_messages,
                 previous_clean.as_deref(),
                 focus,
@@ -1644,8 +1645,10 @@ impl Agent {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn summarize_old(
         &self,
+        full_history: &[Message],
         old: &[Message],
         previous_summary: Option<&str>,
         focus: Option<&str>,
@@ -1662,6 +1665,27 @@ impl Agent {
             "Use up to about {budget} output tokens when the discarded conversation contains that much useful detail. Prefer preserving facts over brevity."
         );
         let focus = focus.map(str::trim).filter(|focus| !focus.is_empty());
+        if self.prompt_baseline.is_some() {
+            match self
+                .summarize_cached(
+                    full_history,
+                    previous_summary,
+                    focus,
+                    &detail,
+                    budget,
+                    cancel,
+                    usage_out,
+                )
+                .await
+            {
+                Ok(Some(summary)) => return Ok(Some(summary)),
+                Ok(None) => {}
+                Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+                // A full-history request can overflow when manual compaction
+                // runs near the window limit; fall back to chunked transcripts.
+                Err(_) => {}
+            }
+        }
         let mut previous = previous_summary.map(str::to_string);
         let mut summary_out = None;
         for chunk in chunks {
@@ -1692,54 +1716,120 @@ impl Agent {
                 reasoning_effort: Some("off".to_string()),
                 json_mode: false,
             };
-            let stream_fut = self.provider.stream(request, cancel.clone());
-            let mut stream = tokio::select! {
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                result = stream_fut => result?,
-            };
-            let mut summary = String::new();
-            let mut stop = StopReason::Stop;
-            let mut chunk_usage = Usage::default();
-            let mut saw_done = false;
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        usage_out.merge(chunk_usage);
-                        return Err(ProviderError::Cancelled);
-                    }
-                    item = stream.next() => match item {
-                        Some(Ok(ProviderEvent::Text(delta))) => summary.push_str(&delta),
-                        Some(Ok(ProviderEvent::Usage(usage))) => {
-                            chunk_usage = crate::models::with_estimated_cost(
-                                &self.provider.resolved_name(),
-                                &self.config.model,
-                                usage,
-                            );
-                        }
-                        Some(Ok(ProviderEvent::Done { stop: done })) => {
-                            stop = done;
-                            saw_done = true;
-                            break;
-                        }
-                        None => break,
-                        Some(Ok(_)) => {}
-                        Some(Err(error)) => {
-                            usage_out.merge(chunk_usage);
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-            usage_out.merge(chunk_usage);
-            // A summary cut off by the output limit or an early stream end is
-            // incomplete; fall back instead of committing a partial checkpoint.
-            if !saw_done || stop == StopReason::Length || summary.trim().is_empty() {
+            let Some(summary) = self.stream_summary(request, cancel, usage_out).await? else {
                 return Ok(None);
-            }
+            };
             previous = Some(summary.clone());
             summary_out = Some(summary);
         }
         Ok(summary_out)
+    }
+
+    /// Summarizes by replaying the session's own prompt prefix (stable system
+    /// prompt, same tool catalog, same history messages) so provider prefix
+    /// caching serves the bulky history at the cached-input rate. Only the
+    /// trailing summary instruction is uncached.
+    #[allow(clippy::too_many_arguments)]
+    async fn summarize_cached(
+        &self,
+        history: &[Message],
+        previous_summary: Option<&str>,
+        focus: Option<&str>,
+        detail: &str,
+        budget: usize,
+        cancel: &CancellationToken,
+        usage_out: &mut Usage,
+    ) -> Result<Option<String>, ProviderError> {
+        let Some(baseline) = self.prompt_baseline.as_ref() else {
+            return Ok(None);
+        };
+        let rules = if previous_summary.is_some() {
+            COMPACTION_UPDATE_SYSTEM_PROMPT
+        } else {
+            COMPACTION_SYSTEM_PROMPT
+        };
+        let mut prompt = String::from(
+            "The conversation above is the history to compact into a context checkpoint for another LLM that will continue the work.\n\n",
+        );
+        prompt.push_str(rules);
+        prompt.push_str("\n\n");
+        if previous_summary.is_some() {
+            prompt.push_str(
+                "The conversation starts with the existing summary; preserve its facts while updating it with the later messages.\n\n",
+            );
+        }
+        if let Some(focus) = focus {
+            prompt.push_str(&format!("Keep details relevant to: {focus}\n\n"));
+        }
+        prompt.push_str(detail);
+        prompt.push_str("\n\nDo not call any tools; reply only with the summary text.");
+        let mut messages = provider_messages(history);
+        messages.push(Message::user(prompt));
+        let request = CompletionRequest {
+            model: self.config.model.clone(),
+            system: Some(baseline.render()),
+            messages,
+            tools: self.tool_specs.clone(),
+            max_tokens: Some(budget as u32),
+            temperature: Some(0.0),
+            reasoning_effort: Some("off".to_string()),
+            json_mode: false,
+        };
+        self.stream_summary(request, cancel, usage_out).await
+    }
+
+    async fn stream_summary(
+        &self,
+        request: CompletionRequest,
+        cancel: &CancellationToken,
+        usage_out: &mut Usage,
+    ) -> Result<Option<String>, ProviderError> {
+        let stream_fut = self.provider.stream(request, cancel.clone());
+        let mut stream = tokio::select! {
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            result = stream_fut => result?,
+        };
+        let mut summary = String::new();
+        let mut stop = StopReason::Stop;
+        let mut chunk_usage = Usage::default();
+        let mut saw_done = false;
+        let mut saw_tool_call = false;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    usage_out.merge(chunk_usage);
+                    return Err(ProviderError::Cancelled);
+                }
+                item = stream.next() => match item {
+                    Some(Ok(ProviderEvent::Text(delta))) => summary.push_str(&delta),
+                    Some(Ok(ProviderEvent::ToolCallDelta { .. })) => saw_tool_call = true,
+                    Some(Ok(ProviderEvent::Usage(usage))) => {
+                        chunk_usage = crate::models::with_estimated_cost(
+                            &self.provider.resolved_name(),
+                            &self.config.model,
+                            usage,
+                        );
+                    }
+                    Some(Ok(ProviderEvent::Done { stop: done })) => {
+                        stop = done;
+                        saw_done = true;
+                        break;
+                    }
+                    None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        usage_out.merge(chunk_usage);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        usage_out.merge(chunk_usage);
+        // A tool call or a truncated/empty stream is not a usable summary.
+        if !saw_done || stop == StopReason::Length || saw_tool_call || summary.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(summary))
     }
 
     /// Approves all calls first, then runs consecutive parallel-safe tools
@@ -2775,6 +2865,84 @@ mod tests {
         }
     }
 
+    struct CompactionCacheProvider {
+        requests: Arc<Mutex<Vec<CachedRequest>>>,
+        replies: Mutex<VecDeque<ScriptedReply>>,
+    }
+
+    struct CachedRequest {
+        system: Option<String>,
+        tools: Vec<(String, String, Value)>,
+        messages: Vec<Message>,
+        max_tokens: Option<u32>,
+    }
+
+    enum ScriptedReply {
+        Text(&'static str),
+        ToolCall,
+        Error(&'static str),
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CompactionCacheProvider {
+        fn name(&self) -> &str {
+            "compaction-cache-test"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            self.requests.lock().unwrap().push(CachedRequest {
+                system: request.system,
+                tools: request
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        (
+                            tool.name.clone(),
+                            tool.description.clone(),
+                            tool.parameters.clone(),
+                        )
+                    })
+                    .collect(),
+                messages: request.messages,
+                max_tokens: request.max_tokens,
+            });
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptedReply::Text("ok"));
+            let events = match reply {
+                ScriptedReply::Text(text) => vec![
+                    Ok(ProviderEvent::Text(Arc::from(text))),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ],
+                ScriptedReply::ToolCall => vec![
+                    Ok(ProviderEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some(Arc::from("call_1")),
+                        name: Some(Arc::from("guidance")),
+                        arguments: Arc::from("{}"),
+                    }),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ],
+                ScriptedReply::Error(message) => {
+                    return Err(ProviderError::Other(message.to_string()));
+                }
+            };
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
     struct GuidelineTool;
 
     #[async_trait::async_trait]
@@ -3606,6 +3774,213 @@ mod tests {
         assert!(second.contains("## Goal\nupdated summary"));
         assert!(second.contains("msg-58 "), "tail chunk missing: {second}");
         assert!(agent.messages()[0].text().contains("updated summary"));
+    }
+
+    #[tokio::test]
+    async fn compaction_replays_the_cached_session_prefix() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([
+                ScriptedReply::Text("done"),
+                ScriptedReply::Text("## Goal\ncached summary"),
+                ScriptedReply::Text("after compaction"),
+                ScriptedReply::Text("## Goal\nupdated cached summary"),
+            ])),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            provider,
+            AgentConfig {
+                keep_recent: 2,
+                keep_recent_tokens: 0,
+                ..Default::default()
+            },
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_messages(vec![
+            Message::user("old question"),
+            Message::assistant("old answer", Usage::default(), StopReason::Stop),
+            Message::user("more context"),
+            Message::assistant("more answer", Usage::default(), StopReason::Stop),
+        ]);
+        agent
+            .run("next question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .compact_with_focus(Some("keep API details"), &CancellationToken::new())
+                .await
+        );
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                2,
+                "compaction must not fall back to a fresh prompt"
+            );
+            let normal = &requests[0];
+            let compact = &requests[1];
+            assert!(!normal.tools.is_empty());
+            assert_eq!(compact.system, normal.system, "system prefix changed");
+            assert_eq!(compact.tools, normal.tools, "tool catalog changed");
+            let history_len = compact.messages.len() - 1;
+            assert_eq!(history_len, 4);
+            assert_eq!(
+                serde_json::to_value(&compact.messages[..history_len]).unwrap(),
+                serde_json::to_value(&normal.messages[..history_len]).unwrap(),
+                "history prefix must match the preceding request byte for byte"
+            );
+            let instruction = compact.messages.last().unwrap();
+            assert_eq!(instruction.role, Role::User);
+            let text = instruction.text();
+            assert!(text.contains("Do not call any tools"), "{text}");
+            assert!(text.contains("keep API details"), "{text}");
+            assert!(text.contains("## Goal"), "{text}");
+            assert!(compact.max_tokens.is_some());
+        }
+        assert!(agent.messages()[0].text().contains("cached summary"));
+
+        agent
+            .run("later question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(agent.compact_now(&CancellationToken::new()).await);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            let normal = &requests[2];
+            let compact = &requests[3];
+            assert_eq!(compact.system, normal.system);
+            assert_eq!(compact.tools, normal.tools);
+            let history_len = compact.messages.len() - 1;
+            assert_eq!(history_len, 3);
+            assert_eq!(
+                serde_json::to_value(&compact.messages[..history_len]).unwrap(),
+                serde_json::to_value(&normal.messages[..history_len]).unwrap()
+            );
+            let text = compact.messages.last().unwrap().text();
+            assert!(
+                text.contains("update an existing structured context checkpoint"),
+                "{text}"
+            );
+            assert!(text.contains("existing summary"), "{text}");
+        }
+        assert!(agent.messages()[0]
+            .text()
+            .contains("updated cached summary"));
+    }
+
+    #[tokio::test]
+    async fn compaction_falls_back_when_cached_attempt_calls_tools() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([
+                ScriptedReply::Text("done"),
+                ScriptedReply::ToolCall,
+                ScriptedReply::Text("## Goal\nfallback summary"),
+            ])),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            provider,
+            AgentConfig {
+                keep_recent: 2,
+                keep_recent_tokens: 0,
+                ..Default::default()
+            },
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_messages(vec![
+            Message::user("old question"),
+            Message::assistant("old answer", Usage::default(), StopReason::Stop),
+            Message::user("more context"),
+            Message::assistant("more answer", Usage::default(), StopReason::Stop),
+        ]);
+        agent
+            .run("next question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(agent.compact_now(&CancellationToken::new()).await);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3, "cached attempt plus transcript retry");
+            let normal = &requests[0];
+            let cached = &requests[1];
+            let legacy = &requests[2];
+            assert_eq!(cached.system, normal.system);
+            assert_eq!(cached.tools, normal.tools);
+            assert_eq!(
+                legacy.system.as_deref(),
+                Some(COMPACTION_SYSTEM_PROMPT),
+                "fallback must use the dedicated summarizer prompt"
+            );
+            assert!(legacy.tools.is_empty());
+            assert_eq!(legacy.messages.len(), 1);
+            assert!(legacy.messages[0]
+                .text()
+                .contains("Summarize this conversation"));
+        }
+        assert!(!agent.messages()[0].text().contains("updated"));
+        assert!(agent.messages()[0].text().contains("fallback summary"));
+    }
+
+    #[tokio::test]
+    async fn compaction_falls_back_when_cached_attempt_errors() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([
+                ScriptedReply::Text("done"),
+                ScriptedReply::Error("cached request rejected"),
+                ScriptedReply::Text("## Goal\nrecovered summary"),
+            ])),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            provider,
+            AgentConfig {
+                keep_recent: 2,
+                keep_recent_tokens: 0,
+                ..Default::default()
+            },
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_messages(vec![
+            Message::user("old question"),
+            Message::assistant("old answer", Usage::default(), StopReason::Stop),
+            Message::user("more context"),
+            Message::assistant("more answer", Usage::default(), StopReason::Stop),
+        ]);
+        agent
+            .run("next question".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(agent.compact_now(&CancellationToken::new()).await);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].system.as_deref(),
+            Some(COMPACTION_SYSTEM_PROMPT)
+        );
+        assert!(agent.messages()[0].text().contains("recovered summary"));
     }
 
     #[test]
