@@ -7,6 +7,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod event;
 pub mod extensions;
+pub mod history;
 pub mod hooks;
 pub mod logging;
 pub mod message;

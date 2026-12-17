@@ -89,6 +89,10 @@ const COMPOSER_MAX_LINES: usize = 6;
 /// Display columns taken by the composer prompt marker (`› `).
 const COMPOSER_PREFIX_WIDTH: usize = 2;
 const INPUT_HISTORY_MAX: usize = 200;
+/// Cleared drafts kept for Up-arrow recall during one session.
+const INPUT_HISTORY_DRAFT_MAX: usize = 10;
+/// Cross-workspace pool searched by Ctrl+R.
+const INPUT_HISTORY_SEARCH_MAX: usize = tcode_core::history::HISTORY_LOAD_MAX;
 /// Bounds for the loaded session-history page cache (tail/live cells are
 /// retained separately and are not evicted by paging).
 const MAX_LOADED_HISTORY_CHUNKS: usize = 8;
@@ -1557,24 +1561,126 @@ impl StoredLine {
 
 #[derive(Debug, Default)]
 struct InputHistory {
+    /// Current workspace's prompts plus this session's cleared drafts, oldest
+    /// first; Up/Down walks this list.
     entries: Vec<String>,
+    /// Every workspace's prompts, oldest first; Ctrl+R searches this list.
+    search_entries: Vec<String>,
     position: Option<usize>,
     draft: Option<(String, usize)>,
+    /// Indices in `entries` holding session-only cleared drafts.
+    draft_indices: VecDeque<usize>,
+    store: Option<HistoryStore>,
+}
+
+#[derive(Debug)]
+struct HistoryStore {
+    path: PathBuf,
+    cwd: PathBuf,
 }
 
 impl InputHistory {
+    fn load(path: PathBuf, cwd: PathBuf) -> Self {
+        let key = tcode_core::history::project_key(&cwd);
+        let mut history = Self {
+            store: Some(HistoryStore {
+                path: path.clone(),
+                cwd,
+            }),
+            ..Self::default()
+        };
+        for entry in tcode_core::history::load(&path) {
+            if entry.cwd == key {
+                history.entries.push(entry.text.clone());
+            }
+            history.search_entries.push(entry.text);
+        }
+        let excess = history.entries.len().saturating_sub(INPUT_HISTORY_MAX);
+        history.entries.drain(..excess);
+        let excess = history
+            .search_entries
+            .len()
+            .saturating_sub(INPUT_HISTORY_SEARCH_MAX);
+        history.search_entries.drain(..excess);
+        history
+    }
+
     fn record(&mut self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        if self.entries.last().map(String::as_str) != Some(text) {
-            self.entries.push(text.to_string());
-            if self.entries.len() > INPUT_HISTORY_MAX {
-                self.entries.remove(0);
+        if self.entries.last().map(String::as_str) == Some(text) {
+            // A cleared draft that is now submitted still belongs on disk.
+            let last_is_draft = self
+                .draft_indices
+                .back()
+                .is_some_and(|index| *index + 1 == self.entries.len());
+            if last_is_draft {
+                self.draft_indices.pop_back();
+                self.persist(text);
             }
+        } else {
+            self.push_entry(text, false);
+            self.push_search(text);
+            self.persist(text);
         }
         self.reset();
+    }
+
+    /// Records a composer draft cleared with Ctrl+C. Drafts stay in memory for
+    /// this session only and the newest [`INPUT_HISTORY_DRAFT_MAX`] are kept.
+    fn record_draft(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.entries.last().map(String::as_str) == Some(text) {
+            return;
+        }
+        self.push_entry(text, true);
+        self.push_search(text);
+        self.reset();
+    }
+
+    fn push_entry(&mut self, text: &str, draft: bool) {
+        self.entries.push(text.to_string());
+        while self.entries.len() > INPUT_HISTORY_MAX {
+            self.entries.remove(0);
+            self.draft_indices = self
+                .draft_indices
+                .iter()
+                .filter_map(|index| (*index).checked_sub(1).filter(|index| *index > 0))
+                .collect();
+        }
+        if draft {
+            self.draft_indices.push_back(self.entries.len() - 1);
+            if self.draft_indices.len() > INPUT_HISTORY_DRAFT_MAX {
+                if let Some(index) = self.draft_indices.pop_front() {
+                    self.entries.remove(index);
+                    for draft_index in &mut self.draft_indices {
+                        *draft_index = draft_index.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_search(&mut self, text: &str) {
+        self.search_entries.push(text.to_string());
+        if self.search_entries.len() > INPUT_HISTORY_SEARCH_MAX {
+            self.search_entries.remove(0);
+        }
+    }
+
+    fn persist(&self, text: &str) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if let Err(error) = tcode_core::history::append(&store.path, &store.cwd, text) {
+            tcode_core::logging::warn(
+                "tui",
+                "cannot save prompt history",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
     }
 
     fn reset(&mut self) {
@@ -1616,14 +1722,16 @@ impl InputHistory {
     }
 
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.search_entries.is_empty()
     }
 
     fn reverse_search(&self, query: &str, before: Option<usize>) -> Option<(usize, String)> {
         let query = query.to_lowercase();
-        let start = before.unwrap_or(self.entries.len()).min(self.entries.len());
+        let start = before
+            .unwrap_or(self.search_entries.len())
+            .min(self.search_entries.len());
         (0..start).rev().find_map(|index| {
-            let entry = &self.entries[index];
+            let entry = &self.search_entries[index];
             if query.is_empty() || entry.to_lowercase().contains(&query) {
                 Some((index, entry.clone()))
             } else {
@@ -6975,6 +7083,7 @@ impl App {
     fn clear_draft(&mut self) {
         if !self.input.is_empty() {
             self.snapshot_input();
+            self.input_history.record_draft(&self.input);
         }
         self.input.clear();
         self.cursor = 0;
@@ -7841,6 +7950,12 @@ impl App {
         self.cursor = end;
         self.update_palette();
         self.dirty = true;
+    }
+
+    /// Replaces the in-memory history with prompts loaded from `path`: Up/Down
+    /// walks only `cwd`, Ctrl+R searches every workspace.
+    fn load_input_history(&mut self, path: PathBuf, cwd: &Path) {
+        self.input_history = InputHistory::load(path, cwd.to_path_buf());
     }
 
     fn recall_previous(&mut self) {
@@ -13181,13 +13296,14 @@ pub async fn run_tui(
 
     let notifier = notify::Notifier::from_env();
     let initial_catalog = config.catalog.clone();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut app = App::new(handle, config);
+    app.load_input_history(tcode_core::history::history_path(), &cwd);
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<AuthOutcome>();
     let (clipboard_tx, mut clipboard_rx) = mpsc::unbounded_channel::<ClipboardOutcome>();
     let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
     let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogOutcome>();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
         initial_catalog.filter(|options| catalog_refresh_needed(options, &app.catalog_snapshot))

@@ -560,6 +560,142 @@ fn input_history_caps_old_entries() {
     );
 }
 
+fn history_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-tui-history-{label}-{}-{}",
+        std::process::id(),
+        tcode_core::storage::random_token()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn input_history_loads_only_current_workspace_for_recall() {
+    let dir = history_temp_dir("load");
+    let path = dir.join("history.jsonl");
+    let first = dir.join("first");
+    let second = dir.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    tcode_core::history::append(&path, &first, "first prompt").unwrap();
+    tcode_core::history::append(&path, &second, "second project prompt").unwrap();
+    tcode_core::history::append(&path, &first, "reply to review").unwrap();
+
+    let mut history = InputHistory::load(path, first);
+    assert_eq!(
+        history.previous("draft", 5),
+        Some(("reply to review".to_string(), 15))
+    );
+    assert_eq!(
+        history.previous("reply to review", 15),
+        Some(("first prompt".to_string(), 12))
+    );
+    assert_eq!(history.previous("first prompt", 12), None);
+    // Ctrl+R searches every workspace.
+    let found = history
+        .reverse_search("second project", None)
+        .expect("cross-workspace match");
+    assert_eq!(found.1, "second project prompt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn input_history_records_new_prompts_to_disk() {
+    let dir = history_temp_dir("record");
+    let path = dir.join("history.jsonl");
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut history = InputHistory::load(path.clone(), cwd.clone());
+    history.record("persisted prompt");
+    history.record("persisted prompt");
+    let entries = tcode_core::history::load(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "persisted prompt");
+    assert_eq!(entries[0].cwd, tcode_core::history::project_key(&cwd));
+
+    let mut reloaded = InputHistory::load(path, cwd);
+    assert_eq!(
+        reloaded.previous("", 0),
+        Some(("persisted prompt".to_string(), 16))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cleared_drafts_are_capped_and_stay_session_only() {
+    let dir = history_temp_dir("drafts");
+    let path = dir.join("history.jsonl");
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut history = InputHistory::load(path.clone(), cwd);
+    for index in 0..INPUT_HISTORY_DRAFT_MAX + 2 {
+        history.record_draft(&format!("draft {index}"));
+    }
+    assert_eq!(history.entries.len(), INPUT_HISTORY_DRAFT_MAX);
+    assert_eq!(history.entries[0], "draft 2");
+    assert_eq!(
+        history.entries.last().unwrap(),
+        &format!("draft {}", INPUT_HISTORY_DRAFT_MAX + 1)
+    );
+    assert!(tcode_core::history::load(&path).is_empty());
+    assert_eq!(
+        history
+            .reverse_search("draft 3", None)
+            .map(|(_, text)| text),
+        Some("draft 3".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cleared_draft_is_recalled_by_up_arrow() {
+    let mut app = auth_test_app(None);
+    app.input = "half typed draft".to_string();
+    app.cursor = app.input.len();
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.input.is_empty());
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    assert_eq!(app.input, "half typed draft");
+    assert_eq!(app.cursor, app.input.len());
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    assert_eq!(app.input, "");
+}
+
+#[tokio::test]
+async fn submitted_cleared_draft_is_persisted_once() {
+    let dir = history_temp_dir("promote");
+    let path = dir.join("history.jsonl");
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut app = auth_test_app(None);
+    app.load_input_history(path.clone(), &cwd);
+
+    app.input = "draft prompt".to_string();
+    app.cursor = app.input.len();
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(tcode_core::history::load(&path).is_empty());
+
+    app.input = "draft prompt".to_string();
+    app.cursor = app.input.len();
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let entries = tcode_core::history::load(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "draft prompt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn history_navigation_is_edge_gated() {
     assert!(cursor_on_first_row("", 0, 80));
