@@ -58,6 +58,8 @@ use tokio::time::{interval, MissedTickBehavior};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod catalog;
+mod diff;
+mod highlight;
 pub mod markdown;
 mod notify;
 mod theme;
@@ -11657,10 +11659,29 @@ fn hard_wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn reasoning_lines(text: &str, width: usize) -> Vec<StoredLine> {
-    let style = Style::default()
+    let prose_style = Style::default()
         .fg(theme::MUTED)
         .add_modifier(Modifier::ITALIC);
-    prefixed_lines("∴ ", "  ", text.trim(), style, width)
+    let prefix_width = UnicodeWidthStr::width("∴ ");
+    let inner = width.saturating_sub(prefix_width).max(1);
+    let options = markdown::MarkdownOptions {
+        prose_style,
+        preserve_soft_breaks: true,
+    };
+    markdown::render_markdown_with(text.trim(), inner, options)
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut stored = StoredLine::from_markdown(line);
+            let prefix = if index == 0 { "∴ " } else { "  " };
+            let mut spans = vec![Span::styled(prefix.to_string(), theme::muted())];
+            spans.append(&mut stored.spans);
+            StoredLine {
+                spans,
+                bg: stored.bg,
+            }
+        })
+        .collect()
 }
 
 fn prefixed_lines(
@@ -11704,57 +11725,63 @@ fn prefixed_span_lines(
         .collect()
 }
 
-fn diff_preview_lines(
-    detail: &str,
+fn detail_path(detail: &str) -> Option<&str> {
+    let first = detail.lines().find(|line| !line.trim().is_empty())?;
+    let rest = first
+        .strip_prefix("applied ")
+        .and_then(|rest| rest.split_once(" to ").map(|(_, path)| path))
+        .or_else(|| {
+            first
+                .strip_prefix("wrote ")
+                .and_then(|rest| rest.split_once(" to ").map(|(_, path)| path))
+        })?;
+    let path = rest.trim();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Path of the file an edit/write touched. Live entries carry it in `ui`;
+/// resumed history falls back to the detail preamble or the tool label.
+fn tool_change_path(tool: &ToolEntry) -> Option<String> {
+    if let Some(ToolUi::Edit { path, .. }) | Some(ToolUi::Write { path, .. }) = &tool.ui {
+        return Some(path.clone());
+    }
+    if let Some(path) = tool.detail.as_deref().and_then(detail_path) {
+        return Some(path.to_string());
+    }
+    let inner = label_inner(&tool.name, &tool.label);
+    (!inner.is_empty() && inner != "?").then_some(inner)
+}
+
+fn tool_header_spans(
+    tool: &ToolEntry,
     width: usize,
-    max_lines: usize,
-    with_hint: bool,
-) -> Vec<StoredLine> {
-    let all: Vec<&str> = detail.lines().collect();
-    let inner = width.saturating_sub(2).max(1);
-    let Some(start) = all
-        .iter()
-        .position(|line| line.starts_with("--- ") || line.starts_with("@@"))
-    else {
-        // Large rewrites collapse to a one-line "(diff omitted)" note; show that
-        // instead of the redundant "applied ..." header that precedes it.
-        return all
-            .iter()
-            .filter(|line| line.contains("(diff omitted)"))
-            .map(|line| {
-                StoredLine::plain(
-                    format!("  {}", clip_line_from(line, inner, 2)),
-                    theme::muted(),
-                )
-            })
-            .collect();
+    stats: Option<(usize, usize)>,
+) -> Vec<Span<'static>> {
+    let (glyph, glyph_color, label_style) = match tool.result.as_ref() {
+        Some(result) if result.ok => ("✓", theme::OK, theme::accent()),
+        Some(_) => ("✕", theme::ERR, theme::error()),
+        None => ("–", theme::MUTED, theme::muted()),
     };
-    let total = all.len().saturating_sub(start);
-    let mut out = Vec::new();
-    for line in all[start..].iter().take(max_lines) {
-        let style = if line.starts_with('+') && !line.starts_with("+++") {
-            theme::ok()
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            theme::error()
-        } else if line.starts_with("@@") {
-            theme::accent()
-        } else {
-            theme::muted()
-        };
-        out.push(StoredLine::plain(
-            format!("  {}", clip_line_from(line, inner, 2)),
-            style,
-        ));
+    let mut suffix = Vec::new();
+    if let Some((added, removed)) = stats {
+        if added > 0 {
+            suffix.push(Span::styled(format!(" +{added}"), theme::diff_add()));
+        }
+        if removed > 0 {
+            suffix.push(Span::styled(format!(" -{removed}"), theme::diff_del()));
+        }
     }
-    if total > max_lines {
-        let hint = if with_hint {
-            format!("  … +{} diff lines · Ctrl+O", total - max_lines)
-        } else {
-            format!("  … +{} diff lines", total - max_lines)
-        };
-        out.push(StoredLine::plain(hint, theme::muted()));
-    }
-    out
+    let suffix_width: usize = suffix
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    let label_width = width.saturating_sub(2 + suffix_width).max(1);
+    let mut spans = vec![
+        Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
+        Span::styled(clip_line(&tool.label, label_width), label_style),
+    ];
+    spans.extend(suffix);
+    spans
 }
 
 fn tool_card_lines(
@@ -11764,15 +11791,17 @@ fn tool_card_lines(
     verbosity: ToolVerbosity,
 ) -> Vec<StoredLine> {
     let mut out = Vec::new();
-    let (glyph, glyph_color, label_style) = match tool.result.as_ref() {
-        Some(result) if result.ok => ("✓", theme::OK, theme::accent()),
-        Some(_) => ("✕", theme::ERR, theme::error()),
-        None => ("–", theme::MUTED, theme::muted()),
+    let is_change = matches!(tool.name.as_str(), "edit" | "write");
+    let parsed_detail = if is_change && tool.result.as_ref().is_some_and(|result| result.ok) {
+        tool.detail.as_deref().map(diff::parse_detail)
+    } else {
+        None
     };
-    out.push(StoredLine::spans(vec![
-        Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
-        Span::styled(clip_line(&tool.label, width.saturating_sub(2)), label_style),
-    ]));
+    let stats = match parsed_detail.as_ref() {
+        Some(diff::ParsedDetail::Diff(diff)) => Some((diff.added, diff.removed)),
+        _ => None,
+    };
+    out.push(StoredLine::spans(tool_header_spans(tool, width, stats)));
     let Some(result) = &tool.result else {
         out.extend(prefixed_lines(
             "  ⎿ ",
@@ -11783,6 +11812,42 @@ fn tool_card_lines(
         ));
         return out;
     };
+    if let Some(parsed) = parsed_detail {
+        match parsed {
+            diff::ParsedDetail::Diff(diff) => {
+                let language = tool_change_path(tool);
+                let (max_rows, with_hint) = if expanded {
+                    (None, false)
+                } else {
+                    let max_rows = if verbosity == ToolVerbosity::Full {
+                        12
+                    } else {
+                        8
+                    };
+                    (Some(max_rows), true)
+                };
+                out.extend(diff::render_diff(
+                    &diff,
+                    width,
+                    max_rows,
+                    with_hint,
+                    language.as_deref(),
+                ));
+                return out;
+            }
+            diff::ParsedDetail::Omitted(note) => {
+                out.extend(prefixed_lines(
+                    "  ⎿ ",
+                    "    ",
+                    &format!("{note}{}", duration_suffix(result.duration_ms)),
+                    theme::muted(),
+                    width,
+                ));
+                return out;
+            }
+            diff::ParsedDetail::Plain => {}
+        }
+    }
     let mut summary = format_tool_result(&result.summary);
     if let Some(ToolUi::Job { id, status }) = &tool.ui {
         summary = match id {
@@ -11818,15 +11883,6 @@ fn tool_card_lines(
     ));
 
     if expanded {
-        if matches!(tool.name.as_str(), "edit" | "write") {
-            if let Some(detail) = &tool.detail {
-                let diff = diff_preview_lines(detail, width, 80, false);
-                if !diff.is_empty() {
-                    out.extend(diff);
-                    return out;
-                }
-            }
-        }
         if let Some(output) = &tool.output {
             if !output_matches_summary(&tool.name, output, &summary) {
                 out.extend(output_stored_lines(
@@ -11849,16 +11905,7 @@ fn tool_card_lines(
     }
 
     match tool.name.as_str() {
-        "write" | "edit" => {
-            if let Some(detail) = &tool.detail {
-                let max_lines = if verbosity == ToolVerbosity::Full {
-                    12
-                } else {
-                    8
-                };
-                out.extend(diff_preview_lines(detail, width, max_lines, true));
-            }
-        }
+        "write" | "edit" => {}
         _ if verbosity == ToolVerbosity::Full => {
             if let Some(output) = &tool.output {
                 for line in tool_output_preview(&tool.name, output, width) {

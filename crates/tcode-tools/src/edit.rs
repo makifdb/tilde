@@ -186,7 +186,16 @@ impl Tool for EditTool {
         }
         Ok(ToolOutput::new(
             content,
-            format!("edited {} ({} edits)", display, args.edits.len()),
+            format!(
+                "edited {} ({} {})",
+                display,
+                args.edits.len(),
+                if args.edits.len() == 1 {
+                    "edit"
+                } else {
+                    "edits"
+                }
+            ),
         )
         .with_ui(ToolUi::Edit {
             path: display,

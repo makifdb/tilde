@@ -1,4 +1,6 @@
-use pulldown_cmark::{Alignment, Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
@@ -81,8 +83,20 @@ struct TableState {
     in_cell: bool,
 }
 
+/// Per-call Markdown rendering options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkdownOptions {
+    /// Base style merged into prose spans (thinking blocks use muted italic).
+    /// Code blocks and inline code keep their own styling.
+    pub prose_style: Style,
+    /// Turn single newlines inside paragraphs into line breaks instead of
+    /// spaces. Used for thinking blocks, which rely on line structure.
+    pub preserve_soft_breaks: bool,
+}
+
 struct Renderer {
     width: usize,
+    options: MarkdownOptions,
     out: Vec<MarkdownLine>,
     cells: Vec<Cell>,
     prefix: Vec<Span<'static>>,
@@ -92,6 +106,7 @@ struct Renderer {
     items: Vec<ItemState>,
     heading: Option<HeadingLevel>,
     code: String,
+    code_lang: Option<String>,
     in_code: bool,
     bold: usize,
     italic: usize,
@@ -104,15 +119,24 @@ struct Renderer {
 /// Incomplete constructs (for example an open code fence) render from the
 /// events parsed so far; callers can re-render as streaming text grows.
 pub fn render_markdown(text: &str, width: usize) -> Vec<MarkdownLine> {
+    render_markdown_with(text, width, MarkdownOptions::default())
+}
+
+/// Like [`render_markdown`] with explicit prose/soft-break options.
+pub fn render_markdown_with(
+    text: &str,
+    width: usize,
+    options: MarkdownOptions,
+) -> Vec<MarkdownLine> {
     if text.is_empty() {
         return Vec::new();
     }
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    options.insert(Options::ENABLE_TABLES);
-    let mut renderer = Renderer::new(width.max(1));
-    for event in Parser::new_ext(text, options) {
+    let mut parser_options = Options::empty();
+    parser_options.insert(Options::ENABLE_STRIKETHROUGH);
+    parser_options.insert(Options::ENABLE_TASKLISTS);
+    parser_options.insert(Options::ENABLE_TABLES);
+    let mut renderer = Renderer::new(width.max(1), options);
+    for event in Parser::new_ext(text, parser_options) {
         renderer.event(event);
     }
     renderer.finish()
@@ -122,10 +146,22 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<MarkdownLine> {
 /// that are already logical (for example diff previews) when a transcript cell
 /// is rendered at a new width.
 pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_spans_from(spans, width, 0)
+}
+
+/// Like [`wrap_spans`] for spans that start at display column `start_column`,
+/// so tabs expand to the correct stops.
+pub fn wrap_spans_from(
+    spans: &[Span<'static>],
+    width: usize,
+    start_column: usize,
+) -> Vec<Vec<Span<'static>>> {
     let width = width.max(1);
     let mut cells: Vec<Cell> = Vec::new();
+    let mut column = start_column;
     for span in spans {
-        for cell in display_cells(span.content.as_ref(), 0) {
+        for cell in display_cells(span.content.as_ref(), column) {
+            column += cell.width;
             cells.push(Cell {
                 text: cell.text,
                 width: cell.width,
@@ -140,9 +176,10 @@ pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static
 }
 
 impl Renderer {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, options: MarkdownOptions) -> Self {
         Self {
             width,
+            options,
             out: Vec::new(),
             cells: Vec::new(),
             prefix: Vec::new(),
@@ -152,6 +189,7 @@ impl Renderer {
             items: Vec::new(),
             heading: None,
             code: String::new(),
+            code_lang: None,
             in_code: false,
             bold: 0,
             italic: 0,
@@ -177,15 +215,25 @@ impl Renderer {
                 }
             }
             MdEvent::Code(text) => {
-                let style = self
+                let mut style = self
                     .inline_style()
                     .fg(theme::INLINE_CODE_FG)
                     .bg(INLINE_CODE_BG);
+                if self
+                    .options
+                    .prose_style
+                    .add_modifier
+                    .contains(Modifier::ITALIC)
+                {
+                    style = style.remove_modifier(Modifier::ITALIC);
+                }
                 self.push_text(&text, style);
             }
             MdEvent::SoftBreak => {
                 if self.in_table_cell() {
                     self.push_space(self.inline_style());
+                } else if self.options.preserve_soft_breaks {
+                    self.flush();
                 } else if self.cells.last().map(|cell| cell.text.as_str()) != Some(" ") {
                     self.push_text(" ", self.inline_style());
                 }
@@ -262,7 +310,14 @@ impl Renderer {
                 self.flush();
                 self.in_code = true;
                 self.code.clear();
-                let _ = kind;
+                self.code_lang = match kind {
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .map(|lang| lang.trim().to_ascii_lowercase())
+                        .filter(|lang| !lang.is_empty()),
+                    CodeBlockKind::Indented => None,
+                };
             }
             Tag::List(start) => {
                 self.flush();
@@ -362,6 +417,7 @@ impl Renderer {
             TagEnd::CodeBlock => {
                 self.in_code = false;
                 self.emit_code();
+                self.code_lang = None;
                 self.blank_line();
                 self.reset_block_prefix();
             }
@@ -442,12 +498,15 @@ impl Renderer {
     }
 
     fn inline_style(&self) -> Style {
-        let mut style = Style::default();
-        if self.quote_depth > 0 {
+        let mut style = self.options.prose_style;
+        if self.quote_depth > 0 && style.fg.is_none() {
             style = style.fg(theme::SUBTLE);
         }
         if let Some(level) = self.heading {
-            style = style.fg(heading_color(level)).add_modifier(Modifier::BOLD);
+            if style.fg.is_none() {
+                style = style.fg(heading_color(level));
+            }
+            style = style.add_modifier(Modifier::BOLD);
         }
         if self.bold > 0 {
             style = style.add_modifier(Modifier::BOLD);
@@ -637,26 +696,60 @@ impl Renderer {
 
     fn emit_code(&mut self) {
         let content = self.code.strip_suffix('\n').unwrap_or(&self.code);
+        let lang = self.code_lang.take();
+        let highlighted = crate::highlight::highlight_lines(content, lang.as_deref());
         let mut prefix = self.quote_prefix();
         prefix.push(Span::raw("  "));
-        let style = Style::default();
         let prefix_width = span_width(&prefix);
         let inner = self.width.saturating_sub(prefix_width).max(1);
+        if let Some(lang) = lang.as_deref() {
+            let mut spans = self.quote_prefix();
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                lang.to_string(),
+                Style::default().fg(theme::MUTED),
+            ));
+            self.out.push(MarkdownLine { spans, bg: None });
+        }
         let lines: Vec<&str> = if content.is_empty() {
             vec![""]
         } else {
             content.split('\n').collect()
         };
-        for raw in lines {
-            for wrapped in wrap_preformatted_from(raw, inner, prefix_width) {
-                let mut spans = prefix.clone();
-                if !wrapped.is_empty() {
-                    spans.push(Span::styled(wrapped, style));
+        if let Some(styled_lines) = highlighted {
+            for (index, raw) in lines.iter().enumerate() {
+                let line_spans = styled_lines
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| vec![Span::raw((*raw).to_string())]);
+                if line_spans.is_empty() {
+                    self.out.push(MarkdownLine {
+                        spans: prefix.clone(),
+                        bg: Some(CODE_BG),
+                    });
+                    continue;
                 }
-                self.out.push(MarkdownLine {
-                    spans,
-                    bg: Some(CODE_BG),
-                });
+                for wrapped in wrap_spans_from(&line_spans, inner, prefix_width) {
+                    let mut spans = prefix.clone();
+                    spans.extend(wrapped);
+                    self.out.push(MarkdownLine {
+                        spans,
+                        bg: Some(CODE_BG),
+                    });
+                }
+            }
+        } else {
+            for raw in lines {
+                for wrapped in wrap_preformatted_from(raw, inner, prefix_width) {
+                    let mut spans = prefix.clone();
+                    if !wrapped.is_empty() {
+                        spans.push(Span::styled(wrapped, Style::default()));
+                    }
+                    self.out.push(MarkdownLine {
+                        spans,
+                        bg: Some(CODE_BG),
+                    });
+                }
             }
         }
     }
@@ -709,9 +802,14 @@ impl Renderer {
             }
         };
         let marker_width = UnicodeWidthStr::width(marker.as_str());
+        let marker_style = if self.options.prose_style.fg.is_some() {
+            self.options.prose_style
+        } else {
+            theme::accent()
+        };
         let mut first = self.quote_prefix();
         first.push(Span::raw(indent.clone()));
-        first.push(Span::styled(marker, theme::accent()));
+        first.push(Span::styled(marker, marker_style));
         let mut cont = self.quote_prefix();
         cont.push(Span::raw(" ".repeat(indent_width + marker_width)));
         (first, cont)
@@ -1047,6 +1145,60 @@ mod tests {
         let text = all_text(&lines);
         assert!(text.contains("let x = 1;"));
         assert!(lines.iter().any(|line| line.bg == Some(CODE_BG)));
+    }
+
+    #[test]
+    fn fenced_blocks_show_a_language_label_and_highlight() {
+        let lines = render_markdown("```rust\nfn main() {}\n```", 80);
+        let text = all_text(&lines);
+        assert!(
+            text.lines().any(|line| line.trim() == "rust"),
+            "text={text:?}"
+        );
+        let keyword = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "fn")
+            .expect("keyword span");
+        assert_eq!(keyword.style.fg, Some(theme::SYNTAX_KEYWORD));
+    }
+
+    #[test]
+    fn prose_style_and_soft_breaks_do_not_style_code() {
+        let options = MarkdownOptions {
+            prose_style: Style::default()
+                .fg(theme::MUTED)
+                .add_modifier(Modifier::ITALIC),
+            preserve_soft_breaks: true,
+        };
+        let lines = render_markdown_with(
+            "first line\nsecond line\n\n```rust\nlet x = 1;\n```",
+            60,
+            options,
+        );
+        let text = all_text(&lines);
+        let prose_lines: Vec<&MarkdownLine> = lines
+            .iter()
+            .filter(|line| {
+                let line_text = text_of(line);
+                line_text.contains("first line") || line_text.contains("second line")
+            })
+            .collect();
+        assert_eq!(prose_lines.len(), 2, "text={text:?}");
+        assert!(prose_lines.iter().all(|line| {
+            line.spans.iter().all(|span| {
+                span.style.fg == Some(theme::MUTED)
+                    && span.style.add_modifier.contains(Modifier::ITALIC)
+            })
+        }));
+        let code = lines
+            .iter()
+            .find(|line| line.bg == Some(CODE_BG) && text_of(line).contains("let"))
+            .expect("code line");
+        assert!(code
+            .spans
+            .iter()
+            .all(|span| !span.style.add_modifier.contains(Modifier::ITALIC)));
     }
 
     #[test]

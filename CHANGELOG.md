@@ -39,6 +39,7 @@ semantic versioning once releases begin.
 - `AuthStoreMode::default()` is `File` in library code; the CLI uses `auto` by default.
 - Provider slots resolve the active provider name after runtime swaps, so the prompt model section, cost lookup, and subagent context-window selection follow the switched provider.
 - **Catalog refresh notices**: automatic catalog refreshes (startup, key save) no longer print a success line, so an empty transcript stays clean; `/models refresh` output and refresh failures still show, and a clean refresh now warns when the selected model is no longer in the catalog and drops the reasoning variant set for it. The model picker, `/models`, `/doctor`, and `/usage` all describe the snapshot the TUI itself refreshed instead of the bundled one.
+- **TUI rendering**: edit/write cards render parsed diffs with right-aligned line numbers, `+`/`-` gutter signs, subtle add/remove backgrounds, wrapped long lines, `⋮` hunk gaps and a single header line with `+A -R` counts; collapsed previews keep changed rows and nearby context (`… +N more lines · Ctrl+O`) instead of the first raw diff lines, and `(diff omitted)` collapses to one note. Thinking blocks render as muted italic Markdown (lists, quotes, inline code and fenced code blocks), and fenced code blocks in both answers and thinking show a language label plus tree-sitter syntax highlighting for Rust, Python, JavaScript/JSX, TypeScript/TSX, Go and Bash.
 
 ## 0.1.0
 

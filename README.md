@@ -65,12 +65,15 @@ open with the latest window and page older history from the session file as you
 scroll near the top, keeping the reading position anchored; loaded history pages
 are kept in a bounded LRU window and reloaded on demand; tool calls default to
 **quiet** cards: a one-line `●` header and a `⎿` result line with a blank line
-between cards. Write and edit cards additionally show a compact diff preview
-(up to 8 lines, with `… +N diff lines · Ctrl+O` when clipped); other calls keep
-their body hidden. `/toolcalls full` widens previews (Bash tail,
-Grep/Glob/Search/Index head, Write/Edit diff up to 12 lines); failed calls always
-show their error tail. Long headers and preview lines are clipped with `…` instead of
-hard-wrapped, so one output line never becomes a wall of broken paths. Consecutive
+between cards. Write and edit cards show a line-numbered diff preview with `+`/`-`
+gutter signs and subtle add/remove tints: the header carries `+A -R` counts, and
+the collapsed preview keeps changed rows plus nearby context (up to 8 lines,
+ending with `… +N more lines · Ctrl+O`); other calls keep their body hidden.
+`/toolcalls full` widens previews (Bash tail, Grep/Glob/Search/Index head,
+Write/Edit diff up to 12 lines); failed calls always show their error tail. Long
+headers and tool-output preview lines are clipped with `…` instead of hard-wrapped,
+so one output line never becomes a wall of broken paths; diff rows wrap under a
+hanging gutter instead. Consecutive
 read-only calls in one step, including shell commands the permission layer
 classifies as safe, collapse into one `● Explored · 2 reads, 2 commands` card:
 reads merge into a single `⎿ Read a, b`, other actions stay one per line, and
@@ -87,7 +90,12 @@ split), the cursor follows the wrap onto the next visual line, and the box stops
 growing at six rows: the `↑`/`↓` counters show how many rows are scrolled out of view.
 Assistant Markdown renders styled: headings, bold/italic, inline and fenced code,
 lists, quotes, tables and links show without raw `**`, backticks, pipe rows or
-fence markers.
+fence markers. Fenced code blocks show a dim language label and are syntax
+highlighted (Rust, Python, JavaScript/JSX, TypeScript/TSX, Go and Bash).
+Thinking/reasoning blocks render as muted italic Markdown, so their headings,
+lists, inline code and fenced code blocks render normally (code blocks keep
+their background, language label and highlighting instead of being italicized
+as plain text).
 `Enter` sends; `Shift+Enter` (or `Ctrl+J` where the terminal cannot report the
 Shift modifier) inserts a newline. Arrow keys, `Home`/`End`, `Backspace` and
 `Delete` edit the composer at the cursor. `Ctrl+Z` undoes; `Ctrl+W` and

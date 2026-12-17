@@ -2282,16 +2282,20 @@ fn edit_cards_show_a_compact_diff_by_default() {
     tool.detail = Some(detail);
 
     let quiet = lines_text(&tool_card_lines(&tool, 80, false, ToolVerbosity::Quiet));
-    assert!(quiet.contains("-old 1"), "{quiet}");
-    assert!(quiet.contains("+new 2"), "{quiet}");
-    assert!(!quiet.contains("+new 3"), "{quiet}");
-    assert!(quiet.contains("… +35 diff lines · Ctrl+O"), "{quiet}");
+    assert!(quiet.contains("✓ Edit(src/a.rs) +20 -20"), "{quiet}");
+    assert!(quiet.contains(" 1 -old 1"), "{quiet}");
+    assert!(quiet.contains(" 1 +new 1"), "{quiet}");
+    assert!(quiet.contains(" 4 +new 4"), "{quiet}");
+    assert!(!quiet.contains("+new 5"), "{quiet}");
+    assert!(quiet.contains("… +32 more lines · Ctrl+O"), "{quiet}");
     assert!(!quiet.contains("applied 1 edit(s)"), "{quiet}");
+    assert!(!quiet.contains("--- before"), "{quiet}");
+    assert!(!quiet.contains("@@"), "{quiet}");
 
     let full = lines_text(&tool_card_lines(&tool, 80, false, ToolVerbosity::Full));
-    assert!(full.contains("+new 4"), "{full}");
-    assert!(!full.contains("+new 5"), "{full}");
-    assert!(full.contains("… +31 diff lines · Ctrl+O"), "{full}");
+    assert!(full.contains("+new 6"), "{full}");
+    assert!(!full.contains("+new 7"), "{full}");
+    assert!(full.contains("… +28 more lines · Ctrl+O"), "{full}");
 
     let expanded = lines_text(&tool_card_lines(&tool, 80, true, ToolVerbosity::Quiet));
     assert!(expanded.contains("+new 20"), "{expanded}");
@@ -2309,16 +2313,22 @@ fn write_cards_show_diff_previews_and_omitted_summaries() {
     assert!(text.contains("-old"), "{text}");
     assert!(text.contains("+new"), "{text}");
     assert!(!text.contains("wrote 40 bytes"), "{text}");
-    assert!(
-        lines
-            .iter()
-            .find(|line| line.spans.iter().any(|span| span.content.contains("+new")))
-            .is_some_and(|line| line
-                .spans
+    let added = lines
+        .iter()
+        .find(|line| {
+            line.spans
                 .iter()
-                .any(|span| span.style.fg == Some(Color::Green))),
-        "{text}"
-    );
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("+new")
+        })
+        .expect("added line");
+    assert_eq!(added.bg, Some(theme::DIFF_ADD_BG));
+    assert!(added
+        .spans
+        .iter()
+        .any(|span| span.style.fg == Some(theme::DIFF_ADD_FG)));
+    assert!(text.contains("✓ Write(src/a.rs) +1 -1"), "{text}");
 
     let created = "wrote 12 bytes to src/b.rs";
     let mut tool = finished_tool("write", "Write(src/b.rs)", true, "wrote src/b.rs", created);
@@ -2336,11 +2346,72 @@ fn write_cards_show_diff_previews_and_omitted_summaries() {
     );
     tool.detail = Some(omitted.to_string());
     let quiet = lines_text(&tool_card_lines(&tool, 80, false, ToolVerbosity::Quiet));
-    assert!(
-        quiet.contains("replaced 200 lines with 1 line (diff omitted)"),
-        "{quiet}"
-    );
+    assert!(quiet.contains("replaced 200 lines with 1 line"), "{quiet}");
+    assert!(!quiet.contains("(diff omitted)"), "{quiet}");
     assert!(!quiet.contains("applied 1 edit(s)"), "{quiet}");
+}
+
+#[test]
+fn resumed_edit_cards_render_the_same_diff_without_tool_ui() {
+    let detail =
+        "applied 1 edit(s) to src/a.rs\n\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-old\n+new";
+    let mut tool = finished_tool(
+        "edit",
+        "Edit(src/a.rs)",
+        true,
+        "applied 1 edit(s) to src/a.rs",
+        detail,
+    );
+    tool.detail = Some(detail.to_string());
+    tool.ui = None;
+    let text = lines_text(&tool_card_lines(&tool, 80, false, ToolVerbosity::Quiet));
+    assert!(text.contains("✓ Edit(src/a.rs) +1 -1"), "{text}");
+    assert!(text.contains(" 1 -old"), "{text}");
+    assert!(text.contains(" 1 +new"), "{text}");
+}
+
+#[test]
+fn reasoning_cells_render_markdown_and_code_blocks() {
+    let cells = vec![TranscriptCell::Reasoning {
+        text: "Check the block:\n\n```rust\nfn main() {\n    let s = \"hi\";\n}\n```\n\n- item"
+            .to_string(),
+    }];
+    let lines = transcript_lines(&cells, 70, false, ToolVerbosity::Quiet, true);
+    let text = lines_text(&lines);
+    assert!(text.contains("Check the block:"), "{text}");
+    assert!(!text.contains("```"), "{text}");
+    assert!(text.contains("rust"), "{text}");
+    assert!(text.contains("fn main() {"), "{text}");
+    assert!(text.contains("• item"), "{text}");
+    let code = lines
+        .iter()
+        .find(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("fn main()")
+        })
+        .expect("code line");
+    assert_eq!(code.bg, Some(theme::CODE_BG));
+    assert!(code
+        .spans
+        .iter()
+        .all(|span| !span.style.add_modifier.contains(Modifier::ITALIC)));
+    let prose = lines
+        .iter()
+        .find(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("Check the block:"))
+        })
+        .expect("prose line");
+    assert!(prose
+        .spans
+        .iter()
+        .any(|span| span.content.contains("Check the block:")
+            && span.style.fg == Some(theme::MUTED)
+            && span.style.add_modifier.contains(Modifier::ITALIC)));
 }
 
 #[test]

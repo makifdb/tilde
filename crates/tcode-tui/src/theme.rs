@@ -32,6 +32,22 @@ pub const USER_BG: Color = Color::Indexed(236);
 pub const CODE_BG: Color = Color::Indexed(235);
 /// Surface behind inline code spans.
 pub const INLINE_CODE_BG: Color = Color::Indexed(236);
+/// Subtle background tint for added diff rows.
+pub const DIFF_ADD_BG: Color = Color::Indexed(22);
+/// Subtle background tint for removed diff rows.
+pub const DIFF_DEL_BG: Color = Color::Indexed(52);
+/// Foreground for added diff text and its gutter sign.
+pub const DIFF_ADD_FG: Color = Color::LightGreen;
+/// Foreground for removed diff text and its gutter sign.
+pub const DIFF_DEL_FG: Color = Color::LightRed;
+/// Syntax colors for fenced code blocks and highlighted diffs.
+pub const SYNTAX_KEYWORD: Color = Color::Magenta;
+pub const SYNTAX_STRING: Color = Color::Yellow;
+pub const SYNTAX_FUNCTION: Color = Color::LightGreen;
+pub const SYNTAX_TYPE: Color = Color::LightBlue;
+pub const SYNTAX_NUMBER: Color = Color::LightYellow;
+pub const SYNTAX_CONSTANT: Color = Color::LightMagenta;
+pub const SYNTAX_ATTRIBUTE: Color = Color::LightCyan;
 /// Elevated surface and foreground of the `/btw` modal.
 pub const OVERLAY_BG: Color = Color::Indexed(237);
 pub const OVERLAY_FG: Color = Color::Indexed(252);
@@ -56,6 +72,14 @@ pub fn warn() -> Style {
 
 pub fn error() -> Style {
     Style::default().fg(ERR)
+}
+
+pub fn diff_add() -> Style {
+    Style::default().fg(DIFF_ADD_FG)
+}
+
+pub fn diff_del() -> Style {
+    Style::default().fg(DIFF_DEL_FG)
 }
 
 pub fn muted() -> Style {
