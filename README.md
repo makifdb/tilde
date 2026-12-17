@@ -807,9 +807,11 @@ Session commands in the TUI:
   tool-result messages including child subagents, cache hit rate and cost,
   estimated tool-output tokens per tool with truncated/spilled counts, plus
   prompt-cache read/write totals, uncached input, cached-vs-uncached input
-  rates, the current system/tools prefix fingerprint, drift since the previous
-  request and per-turn miss/low-hit diagnostics (`/cache` opens the same modal,
-  `/cache clear` resets diagnostics).
+  rates, cached-input savings versus uncached pricing, the current
+  system/tools prefix fingerprint, drift since the previous request, and
+  per-turn miss/low-hit diagnostics that label compaction requests and name
+  prefix changes such as compaction rewrites or shortened histories (`/cache`
+  opens the same modal, `/cache clear` resets diagnostics).
 - `/doctor` shows provider/model/mode, sandbox, auto-review, subagent
   availability, base URL, auth source without revealing the key, config/auth
   paths, catalog source/age/cache/errors, logging level/path, context window,

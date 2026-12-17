@@ -2470,6 +2470,8 @@ struct CacheEvent {
     input: u64,
     cache_read: u64,
     hit_pct: f64,
+    compaction: bool,
+    saved_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2622,6 +2624,7 @@ struct App {
     session_usage: Usage,
     prefix_previous: Option<PrefixInfo>,
     prefix_current: Option<PrefixInfo>,
+    prefix_compacted: bool,
     cache_events: Vec<CacheEvent>,
     message_count: usize,
     last_compaction: Option<(usize, usize)>,
@@ -4109,6 +4112,7 @@ impl App {
             session_usage: Usage::default(),
             prefix_previous: None,
             prefix_current: None,
+            prefix_compacted: false,
             cache_events: Vec::new(),
             message_count: 0,
             last_compaction: None,
@@ -6125,6 +6129,7 @@ impl App {
             }
             AgentEvent::CompactionFinished { before, after } => {
                 self.last_compaction = Some((before, after));
+                self.prefix_compacted = true;
                 self.pending.push(TranscriptCell::Notice {
                     text: format!("context compacted: {before} → {after} tokens"),
                     style: theme::accent(),
@@ -9274,14 +9279,12 @@ impl App {
         let Some(prefix) = self.prefix_current.clone() else {
             return;
         };
-        let drift = self.prefix_previous.as_ref().and_then(|previous| {
-            if previous.fingerprint == prefix.fingerprint && previous.model == prefix.model {
-                return None;
-            }
-            if previous.model != prefix.model {
-                return Some(format!("model {} → {}", previous.model, prefix.model));
-            }
+        let compaction = self.state == "compacting";
+        let mut drift = self.prefix_previous.as_ref().and_then(|previous| {
             let mut parts = Vec::new();
+            if previous.model != prefix.model {
+                parts.push(format!("model {} → {}", previous.model, prefix.model));
+            }
             if previous.system_bytes != prefix.system_bytes {
                 parts.push(format!(
                     "system bytes {} → {}",
@@ -9291,13 +9294,28 @@ impl App {
             if previous.tools != prefix.tools || previous.tools_bytes != prefix.tools_bytes {
                 parts.push(format!("tools {} → {}", previous.tools, prefix.tools));
             }
-            if parts.is_empty() {
+            if previous.messages > prefix.messages {
+                parts.push(format!(
+                    "messages {} → {}",
+                    previous.messages, prefix.messages
+                ));
+            }
+            if parts.is_empty()
+                && (previous.fingerprint != prefix.fingerprint || previous.model != prefix.model)
+            {
                 parts.push("system/tools content changed".to_string());
             }
-            Some(parts.join(", "))
+            (!parts.is_empty()).then(|| parts.join(", "))
         });
+        if self.prefix_compacted {
+            drift = Some(match drift {
+                Some(existing) => format!("compaction rewrote history; {existing}"),
+                None => "compaction rewrote history".to_string(),
+            });
+            self.prefix_compacted = false;
+        }
         let hit_pct = usage.cache_read as f64 / usage.input as f64 * 100.0;
-        let status = match (&drift, usage.cache_read) {
+        let mut status = match (&drift, usage.cache_read) {
             (Some(reason), 0) => format!("miss · prefix changed ({reason})"),
             (Some(reason), _) => format!("partial hit after prefix change ({reason})"),
             (None, 0) => {
@@ -9306,6 +9324,16 @@ impl App {
             (None, _) if hit_pct < 20.0 => format!("low hit ({hit_pct:.0}%)"),
             (None, _) => "hit".to_string(),
         };
+        if compaction {
+            status = format!("compaction · {status}");
+        }
+        let saved_usd = self
+            .catalog_model(&self.provider, &self.model)
+            .map(|model| {
+                let pricing = tcode_core::pricing_at(&model, tcode_core::now_secs());
+                let cached = usage.cache_read.min(usage.input) as f64;
+                cached * (pricing.input - pricing.cached_input).max(0.0) / 1_000_000.0
+            });
         let fp_short: String = prefix.fingerprint.chars().take(12).collect();
         let event = CacheEvent {
             turn: self.turn,
@@ -9314,9 +9342,14 @@ impl App {
             input: usage.input,
             cache_read: usage.cache_read,
             hit_pct,
+            compaction,
+            saved_usd,
         };
         if let Some(last) = self.cache_events.last_mut() {
-            if last.turn == event.turn && last.fingerprint == event.fingerprint {
+            if last.turn == event.turn
+                && last.fingerprint == event.fingerprint
+                && last.compaction == event.compaction
+            {
                 *last = event;
                 return;
             }
@@ -9358,11 +9391,21 @@ impl App {
                 )
             })
             .unwrap_or_else(|| "unknown model".to_string());
+        let saved = self
+            .catalog_model(&self.provider, &self.model)
+            .map(|model| {
+                let pricing = tcode_core::pricing_at(&model, now);
+                let saved =
+                    cached as f64 * (pricing.input - pricing.cached_input).max(0.0) / 1_000_000.0;
+                format!("${saved:.4} vs uncached (current rates)")
+            })
+            .unwrap_or_else(|| "unknown model".to_string());
         let mut out = format!(
             "cache · session\n\
              model: {}\n\
              cache read: {} / write: {} ({hit_rate:.0}% hit)\n\
              uncached input: {}\n\
+             saved: {saved}\n\
              last turn: {last}\n\
              rates ({tier}): {rates}\n\
              note: provider-managed prefix cache; counts come from provider usage",
@@ -9381,8 +9424,15 @@ impl App {
                 prefix.tools_bytes,
                 prefix.messages,
             ));
-            if let Some(previous) = &self.prefix_previous {
-                if previous.fingerprint != prefix.fingerprint || previous.model != prefix.model {
+            if self.prefix_compacted {
+                out.push_str(
+                    "prefix drift: compaction rewrote history (next request starts a new prefix)\n",
+                );
+            } else if let Some(previous) = &self.prefix_previous {
+                if previous.fingerprint != prefix.fingerprint
+                    || previous.model != prefix.model
+                    || previous.messages > prefix.messages
+                {
                     out.push_str("prefix drift: changed since the previous request\n");
                 } else {
                     out.push_str("prefix drift: stable\n");
@@ -9394,8 +9444,13 @@ impl App {
         } else {
             out.push_str("\ndiagnostics (latest):\n");
             for event in self.cache_events.iter().rev().take(8) {
+                let saved = event
+                    .saved_usd
+                    .filter(|value| *value > 0.0)
+                    .map(|value| format!(" · saved ${value:.4}"))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "  turn {} · {} · {} / {} cached ({:.0}%) · {}\n",
+                    "  turn {} · {} · {} / {} cached ({:.0}%) · {}{saved}\n",
                     event.turn,
                     event.fingerprint,
                     tcode_core::token_label(event.cache_read),

@@ -6564,6 +6564,69 @@ async fn approval_queue_keeps_side_fork_prompts_when_main_run_finishes() {
 }
 
 #[tokio::test]
+async fn cache_diagnostics_show_compaction_drift_and_savings() {
+    let mut app = offline_test_app().await;
+    app.provider = "deepseek".to_string();
+    app.model = "deepseek-flash".to_string();
+    app.turn = 1;
+    app.on_event(AgentEvent::RequestPrefix {
+        fingerprint: "fp1".to_string(),
+        model: "deepseek-flash".to_string(),
+        system_bytes: 10,
+        tools_bytes: 20,
+        tools: 2,
+        messages: 10,
+    });
+    app.on_event(AgentEvent::Usage(Usage {
+        input: 1_000_000,
+        output: 1_000,
+        cache_read: 500_000,
+        cache_write: 0,
+        cost_usd: None,
+    }));
+    app.turn = 2;
+    app.on_event(AgentEvent::CompactionStarted {
+        reason: "threshold".to_string(),
+    });
+    app.on_event(AgentEvent::Usage(Usage {
+        input: 200_000,
+        output: 4_000,
+        cache_read: 190_000,
+        cache_write: 0,
+        cost_usd: None,
+    }));
+    app.on_event(AgentEvent::CompactionFinished {
+        before: 900_000,
+        after: 50_000,
+    });
+    app.on_event(AgentEvent::RequestPrefix {
+        fingerprint: "fp1".to_string(),
+        model: "deepseek-flash".to_string(),
+        system_bytes: 10,
+        tools_bytes: 20,
+        tools: 2,
+        messages: 4,
+    });
+    app.on_event(AgentEvent::Usage(Usage {
+        input: 40_000,
+        output: 500,
+        cache_read: 0,
+        cache_write: 0,
+        cost_usd: None,
+    }));
+    app.run_command("/cache");
+    let cache = modal_text(&app.usage_modal_lines(120));
+    assert!(cache.contains("compaction · hit"), "{cache}");
+    assert!(cache.contains("compaction rewrote history"), "{cache}");
+    assert!(cache.contains("messages 10 → 4"), "{cache}");
+    assert!(cache.contains("prefix drift: changed"), "{cache}");
+    assert!(cache.contains("saved: $"), "{cache}");
+    assert!(cache.contains("saved $"), "{cache}");
+    assert_eq!(app.cache_events.len(), 3, "compaction event stays distinct");
+    app.usage_modal = None;
+}
+
+#[tokio::test]
 async fn plan_search_cache_and_diff_review_work() {
     let mut app = auth_test_app(None);
     app.mode_editable = true;
