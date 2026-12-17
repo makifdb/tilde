@@ -188,6 +188,94 @@ fn typed_ui_drives_group_actions_and_job_summary() {
 }
 
 #[tokio::test]
+async fn ctrl_c_clears_the_composer_before_quitting() {
+    let mut app = auth_test_app(None);
+    app.input = "draft prompt".to_string();
+    app.cursor = app.input.len();
+    app.draft_attachments.push(tiny_attachment("one.png"));
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!app.quit);
+    assert!(app.input.is_empty());
+    assert!(app.draft_attachments.is_empty());
+    assert_eq!(app.cursor, 0);
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.text.contains("input cleared")));
+
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(app.input, "draft prompt");
+    assert_eq!(app.cursor, app.input.len());
+}
+
+#[tokio::test]
+async fn ctrl_c_closes_the_command_palette() {
+    let mut app = auth_test_app(None);
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('/'),
+        KeyModifiers::NONE,
+    )));
+    assert!(app.palette.is_some());
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!app.quit);
+    assert!(app.input.is_empty());
+    assert!(app.palette.is_none());
+    assert!(!app.quit_armed);
+}
+
+#[tokio::test]
+async fn ctrl_c_on_empty_composer_arms_quit_and_disarms_on_typing() {
+    let mut app = auth_test_app(None);
+    let ctrl_c = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.on_input(ctrl_c());
+    assert!(!app.quit);
+    assert!(app.quit_armed);
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.text.contains("press Ctrl+C again to quit")));
+
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+    )));
+    assert!(!app.quit_armed);
+    app.on_input(ctrl_c());
+    assert!(app.input.is_empty());
+    assert!(!app.quit_armed);
+    app.on_input(ctrl_c());
+    assert!(!app.quit);
+    assert!(app.quit_armed);
+    app.on_input(ctrl_c());
+    assert!(app.quit);
+}
+
+#[tokio::test]
+async fn ctrl_c_aborts_active_run_without_clearing_composer() {
+    let mut app = auth_test_app(None);
+    app.on_event(AgentEvent::RunStarted);
+    app.input = "follow-up".to_string();
+    app.cursor = app.input.len();
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(app.state, "aborting");
+    assert_eq!(app.input, "follow-up");
+    assert!(!app.quit);
+    assert!(!app.quit_armed);
+}
+
+#[tokio::test]
 async fn unmapped_control_chords_do_not_insert_into_composer() {
     let mut app = auth_test_app(None);
     for ch in ['a', 'e', 'g', 'h', 'i', 'l', 'm', 'n', 'p', 'q', 's', 'x'] {

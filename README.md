@@ -93,7 +93,9 @@ Shift modifier) inserts a newline. Arrow keys, `Home`/`End`, `Backspace` and
 `Delete` edit the composer at the cursor. `Ctrl+Z` undoes; `Ctrl+W` and
 `Alt+Backspace` delete a word; `Ctrl+Left/Right` or
 `Alt+Left/Right` move by word; `Ctrl+K` / `Ctrl+U` kill to line end/start and
-`Ctrl+Y` yanks. Multi-line paste is preserved, and ↑/↓ recall
+`Ctrl+Y` yanks. `Ctrl+C` aborts the active run; when idle it clears the composer
+draft (recoverable with `Ctrl+Z`), and pressing it twice on an empty composer
+quits. Multi-line paste is preserved, and ↑/↓ recall
 previously sent prompts when the cursor is on the first/last composer row
 (including rows created by wrapping).
 While a run is active, `Enter` queues a follow-up for after the run; `Alt+Enter`
@@ -433,7 +435,7 @@ scan (rewriting itself) when missing or stale.
 Permission modal keys: ↑/↓ select an action, Enter confirm the selected action
 (`Allow once` is preselected), `y` allow once, `a` allow this exact command for the
 session, `A` append an exact allow rule to the user permissions file, `n` deny
-this call, `Esc` deny + cancel the run, `Ctrl+C` cancel the run (quit when idle).
+this call, `Esc` or `Ctrl+C` deny + cancel the run.
 `Esc` also
 cancels a running turn without an approval prompt.
 Session grants are in memory only; `/permissions` lists rules, session grants and

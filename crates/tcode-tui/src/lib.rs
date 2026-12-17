@@ -574,7 +574,7 @@ const GLOBAL_ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         action: GlobalAction::Abort,
         keys: "Ctrl+C",
-        description: "Abort the active run; quit when idle",
+        description: "Abort the run, clear the composer, or quit (press twice)",
     },
     ActionSpec {
         action: GlobalAction::Quit,
@@ -681,6 +681,12 @@ const GLOBAL_ACTIONS: &[ActionSpec] = &[
 
 fn is_altgr(modifiers: KeyModifiers) -> bool {
     modifiers.contains(KeyModifiers::CONTROL) && modifiers.contains(KeyModifiers::ALT)
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'c'))
 }
 
 fn map_global_action(key: &KeyEvent) -> Option<GlobalAction> {
@@ -2526,6 +2532,7 @@ struct App {
     started_at: Option<Instant>,
     last_spinner_frame: u128,
     quit: bool,
+    quit_armed: bool,
     dirty: bool,
     width: u16,
     state: &'static str,
@@ -4003,6 +4010,7 @@ impl App {
             started_at: None,
             last_spinner_frame: 0,
             quit: false,
+            quit_armed: false,
             dirty: true,
             width: 80,
             state: "ready",
@@ -6962,6 +6970,21 @@ impl App {
         self.input_history.reset();
     }
 
+    /// Clears the composer draft but keeps the undo snapshot so Ctrl+Z can
+    /// restore the text.
+    fn clear_draft(&mut self) {
+        if !self.input.is_empty() {
+            self.snapshot_input();
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.composer_scroll = 0;
+        self.draft_attachments.clear();
+        self.palette = None;
+        self.input_history.reset();
+        self.dirty = true;
+    }
+
     fn auth_verifying(&self) -> bool {
         matches!(
             &self.auth_modal,
@@ -7869,7 +7892,7 @@ impl App {
                 }
                 KeyCode::Char('c') => {
                     self.cancel_history_search();
-                    return false;
+                    return true;
                 }
                 _ => {
                     self.accept_history_search();
@@ -8086,10 +8109,23 @@ impl App {
         match action {
             GlobalAction::Abort => {
                 if self.active {
+                    self.quit_armed = false;
                     self.handle.abort();
                     self.state = "aborting";
-                } else if !self.cancel_shell() {
+                } else if self.cancel_shell() {
+                    self.quit_armed = false;
+                } else if !self.input.is_empty() || !self.draft_attachments.is_empty() {
+                    self.clear_draft();
+                    self.quit_armed = false;
+                    self.show_toast("input cleared · Ctrl+Z to undo".to_string());
+                } else if self.palette.is_some() {
+                    self.palette = None;
+                    self.quit_armed = false;
+                } else if self.quit_armed {
                     self.quit = true;
+                } else {
+                    self.quit_armed = true;
+                    self.show_toast("press Ctrl+C again to quit".to_string());
                 }
                 self.dirty = true;
             }
@@ -9537,6 +9573,11 @@ impl App {
             self.selection = None;
             self.dirty = true;
             return;
+        }
+        if let Event::Key(key) = &event {
+            if key.kind == KeyEventKind::Press && !is_ctrl_c(key) {
+                self.quit_armed = false;
+            }
         }
         if self.auth_modal.is_some() {
             self.handle_auth_modal_event(event);
