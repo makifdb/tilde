@@ -190,8 +190,29 @@ impl Agent {
         self.total_usage = restored_usage(Some(&session), &self.messages);
         self.last_compaction_at = session.compaction_boundary();
         self.rebase_session_context(Some(&session));
+        self.restore_session_tools(&session);
         self.session = Some(session);
         self
+    }
+
+    /// Re-activates tools that were discovered in a previous run (for example
+    /// lazy MCP tools exposed through `tool_search`) so resumed sessions send
+    /// the same tool catalog and do not reject calls from stored history.
+    fn restore_session_tools(&mut self, session: &Session) {
+        let mut names: Vec<String> = session
+            .recorded_tools()
+            .iter()
+            .filter(|name| !self.active_tools.contains(*name))
+            .cloned()
+            .collect();
+        names.sort();
+        for name in names {
+            let Some(spec) = self.tools.spec(&name) else {
+                continue;
+            };
+            self.active_tools.insert(name);
+            self.tool_specs.push(spec);
+        }
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -2137,9 +2158,9 @@ impl Agent {
             return;
         }
         if let Some(spec) = self.tools.spec(name) {
+            // Append rather than re-sort: existing tool schema bytes stay a
+            // stable provider prefix when a lazy MCP tool is discovered mid-session.
             self.tool_specs.push(spec);
-            self.tool_specs
-                .sort_by(|left, right| left.name.cmp(&right.name));
         }
         if let Some(session) = self.session.as_mut() {
             if let Err(error) = session.record_tool_change(&[name.to_string()], &[]) {
@@ -3009,6 +3030,40 @@ mod tests {
 
         fn tier(&self) -> ToolTier {
             ToolTier::Read
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _args: Value,
+            _cancel: CancellationToken,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::new("ok", "ok"))
+        }
+    }
+
+    struct LazyTestTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for LazyTestTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self) -> &str {
+            "lazy test tool"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn tier(&self) -> ToolTier {
+            ToolTier::Read
+        }
+
+        fn lazy(&self) -> bool {
+            true
         }
 
         async fn execute(
@@ -4158,6 +4213,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen.lock().unwrap().as_slice(), &[Some(1_234)]);
+    }
+
+    #[test]
+    fn lazy_tool_activation_appends_to_the_tool_prefix() {
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        registry.register(LazyTestTool("mcp__alpha"));
+        registry.register(LazyTestTool("mcp__zeta"));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(CancelledProvider),
+            AgentConfig::default(),
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        let names = |agent: &Agent| {
+            agent
+                .tool_specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&agent), vec!["guidance"]);
+        agent.activate_tool("mcp__zeta");
+        agent.activate_tool("mcp__alpha");
+        assert_eq!(
+            names(&agent),
+            vec!["guidance", "mcp__zeta", "mcp__alpha"],
+            "activation must not reorder existing tool schemas"
+        );
+    }
+
+    #[test]
+    fn session_restore_reactivates_discovered_lazy_tools() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-restore-tools-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            session
+                .record_tool_change(
+                    &[
+                        "mcp__zeta".to_string(),
+                        "mcp__alpha".to_string(),
+                        "mcp__missing".to_string(),
+                    ],
+                    &[],
+                )
+                .unwrap();
+        }
+        let (session, _) = Session::open(&path).unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(GuidelineTool);
+        registry.register(LazyTestTool("mcp__alpha"));
+        registry.register(LazyTestTool("mcp__zeta"));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(
+            Arc::new(CancelledProvider),
+            AgentConfig::default(),
+            Arc::new(registry),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_session(session);
+        let names: Vec<&str> = agent
+            .tool_specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["guidance", "mcp__alpha", "mcp__zeta"]);
+        assert!(agent.active_tools.contains("mcp__alpha"));
+        assert!(agent.active_tools.contains("mcp__zeta"));
+        assert!(!agent.active_tools.contains("mcp__missing"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

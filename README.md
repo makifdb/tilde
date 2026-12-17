@@ -988,6 +988,9 @@ sandbox when `--sandbox` is active; without a sandbox they run as trusted
 processes. Remote URLs/headers are trusted too — do not load untrusted configs.
 Lazy MCP tools are intentionally absent from the provider tool list until
 `tool_search` activates them; direct calls before activation are rejected.
+Activated schemas are appended after the existing tool list so the old schema
+prefix stays cache-stable, and they are restored from the session log on resume
+so stored tool calls remain valid.
 
 Implemented: 9 core tools + multi-language tree-sitter `index` (Rust/Python/
 TypeScript/TSX/JavaScript/Go), parallel read-only batch, approval policy + TUI dialog,
