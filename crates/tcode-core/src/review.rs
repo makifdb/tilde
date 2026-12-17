@@ -162,6 +162,11 @@ impl ActionReviewer for ModelReviewer {
             };
             match result {
                 Ok(Ok((text, call_usage))) => {
+                    let call_usage = crate::models::with_estimated_cost(
+                        &self.provider.resolved_name(),
+                        &self.model,
+                        call_usage,
+                    );
                     add_usage(&mut usage, call_usage);
                     let outcome = parse_review(&text);
                     if outcome.verdict != ReviewVerdict::Ask || attempt == 1 {
@@ -191,10 +196,7 @@ impl ActionReviewer for ModelReviewer {
 }
 
 fn add_usage(total: &mut Usage, usage: Usage) {
-    total.input = total.input.saturating_add(usage.input);
-    total.output = total.output.saturating_add(usage.output);
-    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
-    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+    total.merge(usage);
 }
 
 fn with_usage(mut outcome: ReviewOutcome, usage: Usage) -> ReviewOutcome {

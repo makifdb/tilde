@@ -23,7 +23,11 @@ pub struct AgentConfig {
     /// Thinking variant for the model: `off` or one of its effort levels.
     pub reasoning_effort: Option<String>,
     pub max_turns: u32,
+    /// Effective context window used for compaction estimates; synced from the
+    /// catalog on model switches unless `context_window_pinned` is set.
     pub context_window_tokens: usize,
+    /// True when the window came from an explicit CLI/config override.
+    pub context_window_pinned: bool,
     pub compact_threshold: f32,
     /// Minimum number of recent messages kept verbatim after compaction.
     pub keep_recent: usize,
@@ -54,7 +58,8 @@ impl Default for AgentConfig {
             temperature: None,
             reasoning_effort: None,
             max_turns: 100,
-            context_window_tokens: 200_000,
+            context_window_tokens: crate::models::DEFAULT_CONTEXT_WINDOW_TOKENS,
+            context_window_pinned: false,
             compact_threshold: 0.8,
             keep_recent: 2,
             keep_recent_tokens: 20_000,

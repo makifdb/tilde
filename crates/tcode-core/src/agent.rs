@@ -559,11 +559,14 @@ impl Agent {
         let Some(index) = self
             .messages
             .iter()
-            .rposition(|message| message.role == Role::User)
+            .rposition(|message| message.role == Role::User && !message.is_synthetic())
         else {
             return false;
         };
         self.messages.truncate(index);
+        // The dropped tail may have carried prompt updates; mark the delivered
+        // sections stale so the next turn re-sends the delta.
+        self.prompt_sent = None;
         self.review_context = None;
         self.last_undo_restored = self.tool_context.snapshots().undo_last_turn();
         self.last_undo_errors = self.tool_context.snapshots().last_undo_errors();
@@ -574,6 +577,13 @@ impl Agent {
     /// Changes the model used by subsequent provider turns.
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.config.model = model.into();
+        if !self.config.context_window_pinned {
+            self.config.context_window_tokens = crate::models::context_window_tokens(
+                &self.provider.resolved_name(),
+                &self.config.model,
+                None,
+            );
+        }
         let model = self.config.model.clone();
         self.tools
             .notify_model_change(&self.config.model, self.config.reasoning_effort.as_deref());
@@ -1131,8 +1141,12 @@ impl Agent {
                         calls.push(index, id, name, &arguments);
                     }
                     Some(Ok(ProviderEvent::Usage(next))) => {
-                        usage = next;
-                        self.emit(AgentEvent::Usage(next));
+                        usage = crate::models::with_estimated_cost(
+                            &self.provider.resolved_name(),
+                            &self.config.model,
+                            next,
+                        );
+                        self.emit(AgentEvent::Usage(usage));
                     }
                     Some(Ok(ProviderEvent::Done { stop: next })) => {
                         stop = next;
@@ -1695,7 +1709,13 @@ impl Agent {
                     }
                     item = stream.next() => match item {
                         Some(Ok(ProviderEvent::Text(delta))) => summary.push_str(&delta),
-                        Some(Ok(ProviderEvent::Usage(usage))) => chunk_usage = usage,
+                        Some(Ok(ProviderEvent::Usage(usage))) => {
+                            chunk_usage = crate::models::with_estimated_cost(
+                                &self.provider.resolved_name(),
+                                &self.config.model,
+                                usage,
+                            );
+                        }
                         Some(Ok(ProviderEvent::Done { stop: done })) => {
                             stop = done;
                             saw_done = true;
@@ -4062,6 +4082,46 @@ mod tests {
         assert!(agent.effective_system().unwrap().contains("model-b"));
     }
 
+    #[test]
+    fn model_switch_follows_catalog_context_window_unless_pinned() {
+        let provider: Arc<dyn Provider> = Arc::new(PromptRecordingProvider {
+            name: "deepseek",
+            requests: Arc::new(Mutex::new(Vec::new())),
+            reply: "ok",
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            provider.clone(),
+            AgentConfig {
+                model: "deepseek-flash".to_string(),
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent.set_model("deepseek-v4-pro");
+        assert_eq!(agent.config().context_window_tokens, 1_048_576);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut pinned = Agent::new(
+            provider,
+            AgentConfig {
+                model: "deepseek-flash".to_string(),
+                context_window_tokens: 128_000,
+                context_window_pinned: true,
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        pinned.set_model("deepseek-v4-pro");
+        assert_eq!(pinned.config().context_window_tokens, 128_000);
+    }
+
     #[tokio::test]
     async fn provider_switch_updates_model_section() {
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -4731,12 +4791,17 @@ mod tests {
             Message::user("first"),
             Message::assistant("one", Usage::default(), StopReason::Stop),
             Message::user("second"),
+            Message::synthetic_user(
+                MessageKind::PromptUpdate,
+                "[System prompt update]\nUpdated system prompt section \"model\"",
+            ),
             Message::assistant("two", Usage::default(), StopReason::Stop),
         ]);
         assert!(agent.undo_last_turn());
         assert_eq!(agent.messages().len(), 2);
         assert_eq!(agent.messages()[0].text(), "first");
         assert_eq!(agent.messages()[1].text(), "one");
+        assert!(agent.prompt_sent.is_none());
         assert!(agent.undo_last_turn());
         assert!(agent.messages().is_empty());
         assert!(!agent.undo_last_turn());

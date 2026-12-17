@@ -278,8 +278,8 @@ struct Args {
     #[arg(long, value_name = "N", help_heading = "Prompt & session")]
     max_turns: Option<u32>,
 
-    /// Session cost cap in USD: the provider-reported cost when the provider
-    /// returns one, otherwise the current peak/off-peak price estimate.
+    /// Session cost cap in USD: each request is priced from the provider's
+    /// reported cost or, when absent, the catalog tier active for that call.
     #[arg(long, value_name = "USD", help_heading = "Limits & logging")]
     max_cost_usd: Option<f64>,
 
@@ -287,9 +287,10 @@ struct Args {
     #[arg(long, value_name = "SECONDS", help_heading = "Limits & logging")]
     max_wall_seconds: Option<u64>,
 
-    /// Context window used for compaction estimates.
-    #[arg(long, default_value_t = 200_000, help_heading = "Tools & context")]
-    context_window: usize,
+    /// Context window used for compaction estimates (model catalog default
+    /// when omitted; 0 disables compaction).
+    #[arg(long, value_name = "TOKENS", help_heading = "Tools & context")]
+    context_window: Option<usize>,
 
     /// Minimum number of recent messages kept verbatim after compaction.
     #[arg(long, default_value_t = 2, help_heading = "Tools & context")]
@@ -1242,6 +1243,7 @@ async fn run(args: Args) -> Result<ExitCode, String> {
             .as_ref()
             .map(|session| session.path().display().to_string());
         let tui_context_window = setup.config.context_window_tokens;
+        let tui_context_window_pinned = setup.config.context_window_pinned;
         let tui_compact_threshold = setup.config.compact_threshold;
         let tui_hot_swap = matches!(
             settings.kind.as_str(),
@@ -1317,6 +1319,7 @@ async fn run(args: Args) -> Result<ExitCode, String> {
                 session: tui_session,
                 config_path: loaded_config.user_path.clone(),
                 context_window: tui_context_window,
+                context_window_pinned: tui_context_window_pinned,
                 compact_threshold: tui_compact_threshold,
                 max_cost_usd: args.max_cost_usd,
                 max_wall_seconds: args.max_wall_seconds,
@@ -1506,7 +1509,12 @@ async fn build_setup(
         temperature: args.temperature,
         reasoning_effort,
         max_turns: args.max_turns.unwrap_or(if args.tui { 0 } else { 100 }),
-        context_window_tokens: args.context_window,
+        context_window_tokens: tcode_core::context_window_tokens(
+            &settings.kind,
+            &settings.model,
+            args.context_window,
+        ),
+        context_window_pinned: args.context_window.is_some(),
         compact_threshold: 0.8,
         keep_recent: args.keep_recent,
         keep_recent_tokens: args.keep_recent_tokens,

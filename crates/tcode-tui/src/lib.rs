@@ -941,6 +941,9 @@ pub struct TuiConfig {
     /// reasoning visibility changes.
     pub config_path: Option<PathBuf>,
     pub context_window: usize,
+    /// True when the window came from an explicit CLI override instead of the
+    /// model catalog.
+    pub context_window_pinned: bool,
     pub compact_threshold: f32,
     pub max_cost_usd: Option<f64>,
     pub max_wall_seconds: Option<u64>,
@@ -2623,6 +2626,7 @@ struct App {
     message_count: usize,
     last_compaction: Option<(usize, usize)>,
     context_window: usize,
+    context_window_pinned: bool,
     compact_threshold: f32,
     max_cost_usd: Option<f64>,
     max_wall_seconds: Option<u64>,
@@ -4109,6 +4113,7 @@ impl App {
             message_count: 0,
             last_compaction: None,
             context_window: config.context_window,
+            context_window_pinned: config.context_window_pinned,
             compact_threshold: config.compact_threshold,
             max_cost_usd: config.max_cost_usd,
             max_wall_seconds: config.max_wall_seconds,
@@ -9170,7 +9175,7 @@ impl App {
         let catalog_age = tcode_core::catalog_age_label(snapshot.meta.fetched_at, now);
         let cost = usage
             .cost_usd
-            .map(|cost| (cost, "provider-reported".to_string()))
+            .map(|cost| (cost, "recorded per request".to_string()))
             .or_else(|| {
                 self.catalog_model(&self.provider, &self.model)
                     .map(|model| {
@@ -9511,26 +9516,34 @@ impl App {
     }
 
     fn context_text(&self) -> String {
-        let window = self.context_window;
+        let model_window = self
+            .catalog_model(&self.provider, &self.model)
+            .map(|model| model.context_window as usize)
+            .filter(|window| *window > 0);
+        let window = if self.context_window_pinned {
+            self.context_window
+        } else {
+            tcode_core::context_window_tokens(&self.provider, &self.model, None)
+        };
         let threshold = (window as f32 * self.compact_threshold) as usize;
         let used = if window == 0 {
             0.0
         } else {
             self.usage.input as f64 / window as f64 * 100.0
         };
-        let model_window = self
-            .catalog_model(&self.provider, &self.model)
-            .map(|model| model.context_window as usize);
         let window_label = if window == 0 {
             "unknown".to_string()
-        } else if let Some(model_window) = model_window.filter(|model| *model != window) {
-            format!(
-                "{} configured · model {}",
-                tcode_core::token_label(window as u64),
-                tcode_core::token_label(model_window as u64)
-            )
         } else {
-            tcode_core::token_label(window as u64)
+            match model_window {
+                Some(model_window) if self.context_window_pinned && model_window != window => {
+                    format!(
+                        "{} configured · model {}",
+                        tcode_core::token_label(window as u64),
+                        tcode_core::token_label(model_window as u64)
+                    )
+                }
+                _ => tcode_core::token_label(window as u64),
+            }
         };
         format!(
             "context\n\
@@ -10619,8 +10632,10 @@ fn mention_span(input: &str, cursor: usize) -> Option<(usize, usize, String)> {
         return None;
     }
     let start = input[..cursor]
-        .rfind(char::is_whitespace)
-        .map(|index| index + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, ch)| index + ch.len_utf8())
         .unwrap_or(0);
     if !input[start..].starts_with('@') {
         return None;

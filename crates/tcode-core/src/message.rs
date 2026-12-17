@@ -173,8 +173,9 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    /// Cost in USD reported by the provider for this generation (OpenRouter
-    /// returns `usage.cost`). When present it wins over local price estimates.
+    /// Cost in USD recorded when this generation finished: the provider's own
+    /// number when it reports one (OpenRouter returns `usage.cost`), otherwise
+    /// a catalog estimate at the peak/off-peak tier active for that call.
     #[serde(default)]
     pub cost_usd: Option<f64>,
 }
@@ -199,7 +200,7 @@ pub fn conversation_usage(messages: &[Message]) -> (Usage, Usage) {
 }
 
 impl Usage {
-    /// Adds another usage record in place (token counters and reported cost).
+    /// Adds another usage record in place (token counters and recorded cost).
     pub fn merge(&mut self, other: Usage) {
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
@@ -211,7 +212,7 @@ impl Usage {
         };
     }
 
-    /// Sum of provider-reported costs, if any record carries one.
+    /// Sum of recorded costs, if any record carries one.
     pub fn reported_cost(records: impl IntoIterator<Item = Usage>) -> Option<f64> {
         let mut total = 0.0;
         let mut found = false;

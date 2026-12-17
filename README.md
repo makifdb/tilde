@@ -221,8 +221,9 @@ OPENROUTER_API_KEY=... cargo run -p tcode -- --provider openrouter \
 OPENROUTER_API_KEY=... cargo run -p tcode -- --provider openrouter --list-models
 
 # Long-session context compaction
-# (defaults: 200k window, 20k-token tail, at least 2 whole messages kept,
-# summary budget scaled from discarded history to 4k-8k output tokens)
+# (default: model catalog window, 200k when unknown; 20k-token tail, at least 2
+# whole messages kept, summary budget scaled from discarded history to 4k-8k
+# output tokens)
 cargo run -p tcode -- --context-window 128000 \
   --keep-recent-tokens 12000 --keep-recent 2 -p "..."
 # Fixed summary budget instead of the scaled default
@@ -272,8 +273,10 @@ Responses API, while `anthropic` and `gemini` use their native APIs.
 `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`; OpenRouter defaults to `https://openrouter.ai/api/v1` and
 requires an explicit `--model`. OpenRouter reports the actual credit cost of
-every generation (`usage.cost`); that number wins over any local estimate in
-`/usage`, in the budget check, and in `--max-cost-usd`.
+every generation (`usage.cost`); that number wins over the local per-request
+catalog estimate at the peak/off-peak tier active for each call, which is
+recorded when the provider returns no cost. Both feed `/usage`, the budget
+check, and `--max-cost-usd`.
 
 Provider credentials can be stored once instead of exported in every shell:
 
@@ -385,8 +388,10 @@ Environment overrides: `TCODE_MODEL_CATALOG_URL`,
 `TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`,
 `TCODE_OFFLINE`. CLI flags: `--model-catalog-url`, `--model-catalog-file`,
 `--offline`, `--auth-store`. `/doctor` reports the catalog source, fetch age,
-staleness, cache path, override files and warnings; `/usage` labels cost
-estimates with the catalog source and age (provider-reported cost still wins).
+staleness, cache path, override files and warnings; `/usage` shows cost
+recorded per request (provider-reported when available, otherwise the catalog
+estimate at that call's peak/off-peak tier); older sessions without recorded
+costs still fall back to an estimate labeled with the catalog source and age.
 
 Transport failures are classified instead of surfaced as strings. A connect
 error, a 429 or a 5xx is retried up to 4 attempts with 400 ms → 8 s exponential
@@ -683,8 +688,9 @@ inside a git work tree, the branch as `folder:branch` (`*` marks uncommitted
 changes; detached HEAD shows `@<short-sha>`).
 `/permissions` lists rules, session grants and recent auto-review blocks;
 `/permissions clear` revokes session grants and blocks but keeps persistent
-rules. `/usage` shows session input/output/cache totals, cache hit rate, an
-off-peak cost estimate, the configured cost cap and an estimated per-tool
+rules. `/usage` shows session input/output/cache totals, cache hit rate, the
+per-request recorded cost at each call's peak/off-peak tier, the configured
+cost cap and an estimated per-tool
 output breakdown for the current transcript (calls, estimated tokens, truncated
 and spilled counts); the same modal includes prompt-cache read/write, hit rate,
 uncached input and cached-vs-uncached input rates (`/cache` opens it too,

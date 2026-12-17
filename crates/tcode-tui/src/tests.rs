@@ -488,6 +488,11 @@ fn mention_span_finds_the_active_file_token() {
     assert_eq!(mention_span("@file", 5), Some((0, 5, "file".to_string())));
     assert_eq!(mention_span("email a@b", 9), None);
     assert_eq!(mention_span("no mention", 10), None);
+    // Non-ASCII whitespace must not split a UTF-8 character boundary.
+    assert_eq!(
+        mention_span("x\u{a0}@abc", 7),
+        Some((3, 7, "abc".to_string()))
+    );
 }
 
 #[test]
@@ -905,6 +910,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         session: None,
         config_path: None,
         context_window: 200_000,
+        context_window_pinned: false,
         compact_threshold: 0.8,
         max_cost_usd: None,
         max_wall_seconds: None,
@@ -3142,6 +3148,20 @@ async fn prompt_update_message_is_hidden_from_transcript() {
 }
 
 #[tokio::test]
+async fn context_text_follows_catalog_window_unless_pinned() {
+    let mut app = image_test_app("deepseek", "deepseek-flash");
+    let text = app.context_text();
+    assert!(text.contains("window: 1.0M"), "{text}");
+    app.context_window = 128_000;
+    app.context_window_pinned = true;
+    let text = app.context_text();
+    assert!(
+        text.contains("window: 128K configured · model 1.0M"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn tasks_command_lists_steers_and_stops() {
     let mut app = auth_test_app(None);
     let (id, steering) = app.tasks.register(
@@ -4404,6 +4424,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             session: None,
             config_path: None,
             context_window: 200_000,
+            context_window_pinned: false,
             compact_threshold: 0.8,
             max_cost_usd: None,
             max_wall_seconds: None,

@@ -2,6 +2,9 @@ use crate::message::{Modality, Usage};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock, RwLock};
 
+/// Fallback compaction window when the catalog has no window for a model.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 200_000;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     /// USD per 1M cache-miss input tokens.
@@ -328,6 +331,30 @@ pub fn estimate_cost(model: &ModelInfo, usage: Usage) -> f64 {
     estimate_cost_at(model, usage, crate::catalog::now_secs())
 }
 
+/// Fills `usage.cost_usd` with a catalog estimate at `unix_secs` when the
+/// provider did not report a cost itself. Empty usage stays unpriced.
+pub fn with_estimated_cost_at(
+    provider: &str,
+    model: &str,
+    mut usage: Usage,
+    unix_secs: u64,
+) -> Usage {
+    let has_tokens =
+        usage.input > 0 || usage.output > 0 || usage.cache_read > 0 || usage.cache_write > 0;
+    if usage.cost_usd.is_some() || !has_tokens {
+        return usage;
+    }
+    if let Some(info) = find_model(provider, model) {
+        usage.cost_usd = Some(estimate_cost_at(&info, usage, unix_secs));
+    }
+    usage
+}
+
+/// Fills `usage.cost_usd` at the price tier active right now.
+pub fn with_estimated_cost(provider: &str, model: &str, usage: Usage) -> Usage {
+    with_estimated_cost_at(provider, model, usage, crate::catalog::now_secs())
+}
+
 /// Result of a catalog lookup. `Missing` and `UnknownProvider` are the same
 /// `None` for metadata-only lookups, but callers that warn or validate need to
 /// tell a retired model from a provider the catalog does not cover at all.
@@ -370,6 +397,17 @@ pub fn find_model(provider: &str, id: &str) -> Option<ModelInfo> {
         ModelLookup::Found(model) => Some(*model),
         ModelLookup::Missing | ModelLookup::UnknownProvider => None,
     }
+}
+
+/// Resolves the context window used for compaction estimates: an explicit
+/// override wins, otherwise the model's catalog window, then 200k.
+pub fn context_window_tokens(provider: &str, model: &str, override_tokens: Option<usize>) -> usize {
+    override_tokens.unwrap_or_else(|| {
+        find_model(provider, model)
+            .map(|info| info.context_window as usize)
+            .filter(|tokens| *tokens > 0)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
+    })
 }
 
 /// Whether known catalog metadata allows `modality` for this model.
@@ -473,6 +511,53 @@ mod tests {
         );
         assert_eq!(find_model("deepseek", "deepseek-chat"), None);
         assert_eq!(find_model("mock", "mock-model"), None);
+    }
+
+    #[test]
+    fn context_window_uses_model_catalog_and_explicit_override() {
+        assert_eq!(
+            context_window_tokens("deepseek", "deepseek-flash", None),
+            1_048_576
+        );
+        assert_eq!(
+            context_window_tokens("deepseek", "deepseek-flash", Some(128_000)),
+            128_000
+        );
+        assert_eq!(
+            context_window_tokens("mock", "mock-model", None),
+            DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+    }
+
+    #[test]
+    fn price_fills_missing_cost_at_the_active_tier() {
+        let usage = Usage {
+            input: 1_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_usd: None,
+        };
+        let peak_at = 1_796_610_600;
+        let priced = with_estimated_cost_at("deepseek", "deepseek-flash", usage, peak_at);
+        assert_eq!(priced.cost_usd, Some(0.30));
+        let reported = Usage {
+            cost_usd: Some(0.42),
+            ..usage
+        };
+        assert_eq!(
+            with_estimated_cost_at("deepseek", "deepseek-flash", reported, peak_at).cost_usd,
+            Some(0.42)
+        );
+        assert_eq!(
+            with_estimated_cost_at("mock", "mock-model", usage, peak_at).cost_usd,
+            None
+        );
+        assert_eq!(
+            with_estimated_cost_at("deepseek", "deepseek-flash", Usage::default(), peak_at)
+                .cost_usd,
+            None
+        );
     }
 
     #[test]

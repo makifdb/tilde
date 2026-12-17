@@ -755,8 +755,10 @@ fn task_result_output(result: SubagentResult) -> ToolOutput {
 }
 
 fn apply_model_override(config: &mut AgentConfig, provider: &dyn Provider, model: String) {
-    if let Some(info) = tcode_core::find_model(&provider.resolved_name(), &model) {
-        config.context_window_tokens = info.context_window as usize;
+    if !config.context_window_pinned {
+        if let Some(info) = tcode_core::find_model(&provider.resolved_name(), &model) {
+            config.context_window_tokens = info.context_window as usize;
+        }
     }
     config.model = model;
 }
