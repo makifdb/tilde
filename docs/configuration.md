@@ -40,7 +40,7 @@ thinking = true              # false disables model thinking for every model
 mode = "auto"                # manual | auto | yolo | plan (TUI, saved by /mode)
 show_reasoning = true        # show dim reasoning blocks in the TUI
 notify = true                # terminal notification when a response finishes
-edit_diff_style = "current"  # current | gutter | dual | inline | side_by_side | gutter_inline
+edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline
 auth_store = "auto"          # auto | file | keyring | ephemeral
 api_key_helper = "op read op://dev/deepseek-key"
 trust_project_hooks = false
@@ -72,7 +72,7 @@ language_id = "python"
 Interactive clients write `model`, `variant`, `thinking`, `mode`,
 `show_reasoning`, `notify` and `edit_diff_style` to the user config as they
 change. `/settings` opens the TUI settings picker; edit diff styles can also be
-selected there. `current` is the default.
+selected there with a live preview. `default` is the default.
 
 Environment overrides:
 

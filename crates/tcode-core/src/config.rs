@@ -146,7 +146,7 @@ impl EditDiffStyle {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Current => "current",
+            Self::Current => "default",
             Self::GutterBar => "gutter",
             Self::DualNumbers => "dual",
             Self::InlineEmphasis => "inline",
@@ -156,14 +156,13 @@ impl EditDiffStyle {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
-        match normalized.as_str() {
-            "current" | "default" => Some(Self::Current),
-            "gutter" | "gutter_bar" => Some(Self::GutterBar),
-            "dual" | "dual_numbers" => Some(Self::DualNumbers),
-            "inline" | "inline_emphasis" => Some(Self::InlineEmphasis),
-            "side_by_side" | "split" => Some(Self::SideBySide),
-            "gutter_inline" | "combined" => Some(Self::GutterInline),
+        match value.trim() {
+            "default" => Some(Self::Current),
+            "gutter" => Some(Self::GutterBar),
+            "dual" => Some(Self::DualNumbers),
+            "inline" => Some(Self::InlineEmphasis),
+            "side_by_side" => Some(Self::SideBySide),
+            "gutter_inline" => Some(Self::GutterInline),
             _ => None,
         }
     }
@@ -191,7 +190,7 @@ pub struct FileConfig {
     /// Notify the terminal when a run completes.
     #[serde(default)]
     pub notify: Option<bool>,
-    /// Edit/write diff card style: current | gutter | dual | inline | side_by_side | gutter_inline.
+    /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
     #[serde(default)]
@@ -719,7 +718,7 @@ fn validate_edit_diff_style(config: &mut FileConfig, warnings: &mut Vec<String>)
         match EditDiffStyle::parse(&style) {
             Some(parsed) => config.edit_diff_style = Some(parsed.as_str().to_string()),
             None => warnings.push(format!(
-                "edit_diff_style {style:?} is not current, gutter, dual, inline, side_by_side or gutter_inline; ignoring"
+                "edit_diff_style {style:?} is not default, gutter, dual, inline, side_by_side or gutter_inline; ignoring"
             )),
         }
     }
@@ -892,13 +891,13 @@ offline = true
     }
 
     #[test]
-    fn edit_diff_style_parses_aliases_and_project_value_is_ignored() {
+    fn edit_diff_style_parses_canonical_values_and_project_value_is_ignored() {
         let dir = temp_dir("edit-diff-style");
         let user = dir.join("user.toml");
         let project_dir = dir.join("repo");
         std::fs::create_dir_all(project_dir.join(".tcode")).unwrap();
         let project = project_dir.join(".tcode/config.toml");
-        std::fs::write(&user, "edit_diff_style = \"side-by-side\"\n").unwrap();
+        std::fs::write(&user, "edit_diff_style = \"side_by_side\"\n").unwrap();
         std::fs::write(&project, "edit_diff_style = \"gutter\"\n").unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
         assert_eq!(loaded.edit_diff_style(), EditDiffStyle::SideBySide);
@@ -907,6 +906,17 @@ offline = true
             .warnings
             .iter()
             .any(|warning| warning.contains("edit_diff_style") && warning.contains("ignored")));
+
+        assert_eq!(
+            EditDiffStyle::parse("default"),
+            Some(EditDiffStyle::Current)
+        );
+        assert_eq!(
+            EditDiffStyle::parse("gutter_inline"),
+            Some(EditDiffStyle::GutterInline)
+        );
+        assert_eq!(EditDiffStyle::parse("current"), None);
+        assert_eq!(EditDiffStyle::default().as_str(), "default");
 
         std::fs::write(&user, "edit_diff_style = \"fancy\"\n").unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, dir.join("missing.toml")).unwrap();
@@ -1048,7 +1058,7 @@ command = "rm -rf /"
                 mode: Some("plan"),
                 show_reasoning: ToggleUpdate::Clear,
                 notify: ToggleUpdate::Clear,
-                edit_diff_style: Some("current"),
+                edit_diff_style: Some("default"),
             },
         )
         .unwrap();
@@ -1069,7 +1079,7 @@ command = "rm -rf /"
         assert!(!text.contains("show_reasoning"), "{text}");
         assert!(!text.contains("notify"), "{text}");
         assert!(text.contains("mode = \"plan\""), "{text}");
-        assert!(text.contains("edit_diff_style = \"current\""), "{text}");
+        assert!(text.contains("edit_diff_style = \"default\""), "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

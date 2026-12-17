@@ -2327,6 +2327,18 @@ impl BtwModal {
 }
 
 const PALETTE_PREVIEW_ROWS: u16 = 4;
+const EDIT_DIFF_STYLE_PREVIEW: &str = "\
+applied 1 edit(s) to src/main.rs
+
+--- before
++++ after
+@@ -11,3 +11,4 @@
+ fn main() {
+-    let timeout = 30;
++    let timeout = 60;
++    let retries = 3;
+ }
+";
 const SESSION_FILTER_BATCH: usize = 16384;
 const SESSION_FILTER_BUDGET_MS: u64 = 6;
 
@@ -10732,6 +10744,13 @@ impl App {
                     transcript_area.width,
                     height,
                 );
+                let preview_style = (palette.kind == PaletteKind::EditDiffStyles)
+                    .then(|| palette.items.get(palette.selected))
+                    .flatten()
+                    .and_then(|item| EditDiffStyle::parse(&item.value));
+                if let Some(style) = preview_style {
+                    render_diff_style_preview(frame, transcript_area, palette_area, style);
+                }
                 frame.render_widget(Clear, palette_area);
                 render_palette(frame, palette_area, palette);
             }
@@ -12503,7 +12522,7 @@ fn truncate_text(text: &str, max: usize) -> String {
 
 fn edit_diff_style_label(style: EditDiffStyle) -> &'static str {
     match style {
-        EditDiffStyle::Current => "Current",
+        EditDiffStyle::Current => "Default",
         EditDiffStyle::GutterBar => "Gutter bar",
         EditDiffStyle::DualNumbers => "Dual line numbers",
         EditDiffStyle::InlineEmphasis => "Inline emphasis",
@@ -12514,10 +12533,10 @@ fn edit_diff_style_label(style: EditDiffStyle) -> &'static str {
 
 fn edit_diff_style_description(style: EditDiffStyle) -> &'static str {
     match style {
-        EditDiffStyle::Current => "line number + sign · full-row tint (default)",
+        EditDiffStyle::Current => "line number + sign · full-row tint",
         EditDiffStyle::GutterBar => "colored bar · no full-width background",
         EditDiffStyle::DualNumbers => "old / new number columns · colored bar",
-        EditDiffStyle::InlineEmphasis => "current layout · changed-token tint",
+        EditDiffStyle::InlineEmphasis => "default layout · changed-token tint",
         EditDiffStyle::SideBySide => "old / new panes · wide terminals (100+ cols)",
         EditDiffStyle::GutterInline => "bar gutter · changed-token highlight",
     }
@@ -12537,6 +12556,68 @@ fn palette_window_height(item_count: usize, max_height: u16, preview_rows: u16) 
         .unwrap_or(u16::MAX)
         .saturating_add(preview_rows);
     height.min(max_height)
+}
+
+fn diff_style_preview_lines(style: EditDiffStyle, width: usize) -> Vec<StoredLine> {
+    let diff::ParsedDetail::Diff(parsed) = diff::parse_detail(EDIT_DIFF_STYLE_PREVIEW) else {
+        return Vec::new();
+    };
+    let mut lines = vec![StoredLine::spans(vec![
+        Span::styled("✓ ", Style::default().fg(theme::OK)),
+        Span::styled("Edit(src/main.rs)", theme::accent()),
+        Span::styled(" +2", theme::diff_add()),
+        Span::styled(" -1", theme::diff_del()),
+    ])];
+    lines.extend(diff::render_diff(
+        &parsed,
+        width,
+        None,
+        false,
+        Some("src/main.rs"),
+        style,
+    ));
+    lines
+}
+
+fn render_diff_style_preview(
+    frame: &mut Frame,
+    transcript_area: Rect,
+    palette_area: Rect,
+    style: EditDiffStyle,
+) {
+    let above_height = palette_area.y.saturating_sub(transcript_area.y);
+    if above_height < 4 || palette_area.width < 20 {
+        return;
+    }
+    let inner_width = palette_area.width.saturating_sub(2) as usize;
+    let mut lines = diff_style_preview_lines(style, inner_width);
+    let max_inner_height = above_height.saturating_sub(2) as usize;
+    if lines.is_empty() || max_inner_height == 0 {
+        return;
+    }
+    if lines.len() > max_inner_height {
+        lines.truncate(max_inner_height.saturating_sub(1));
+        lines.push(StoredLine::plain("…", theme::muted()));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let height = lines.len() as u16 + 2;
+    let gap = u16::from(above_height > height + 1);
+    let y = palette_area.y.saturating_sub(height + gap);
+    let area = Rect::new(transcript_area.x, y, palette_area.width, height);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::accent_bright())
+        .title(format!(" Preview · {} ", edit_diff_style_label(style)));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let rendered: Vec<Line> = lines
+        .iter()
+        .map(|line| stored_line_view(line, inner_width))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(rendered)), inner);
 }
 
 fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palette) {

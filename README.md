@@ -69,9 +69,9 @@ between cards. Write and edit cards show a line-numbered diff preview with `+`/`
 gutter signs and subtle add/remove tints: the header carries `+A -R` counts, and
 the collapsed preview keeps changed rows plus nearby context (up to 8 lines,
 ending with `… +N more lines · Ctrl+O`); other calls keep their body hidden.
-`/settings` lets you pick the edit diff style (`current`, `gutter`, `dual`,
-`inline`, `side_by_side`, `gutter_inline`; saved as `edit_diff_style`, default
-`current`).
+`/settings` lets you pick the edit diff style (`default`, `gutter`, `dual`,
+`inline`, `side_by_side`, `gutter_inline`) with a live preview above the picker;
+it is saved as `edit_diff_style` and defaults to `default`.
 `/toolcalls full` widens previews (Bash tail, Grep/Glob/Search/Index head,
 Write/Edit diff up to 12 lines); failed calls always show their error tail. Long
 headers and tool-output preview lines are clipped with `…` instead of hard-wrapped,
@@ -334,7 +334,7 @@ variant = "high"             # off | low | high | max (model-dependent)
 thinking = true              # false disables model thinking; last variant kept
 mode = "auto"                # manual | auto | yolo | plan (TUI, saved by /mode)
 show_reasoning = true        # show dim reasoning blocks in the TUI
-edit_diff_style = "current"  # current | gutter | dual | inline | side_by_side | gutter_inline
+edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline
 auth_store = "auto"          # auto | file | keyring | ephemeral
 api_key_helper = "op read op://dev/deepseek-key"   # stdout is the key; 10s timeout
 

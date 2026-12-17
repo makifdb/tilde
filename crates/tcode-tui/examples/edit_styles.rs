@@ -126,7 +126,7 @@ const STYLES: &[StyleInfo] = &[
     StyleInfo {
         kind: StyleKind::Current,
         key: "0",
-        name: "Current",
+        name: "Default",
         desc: "single line number + sign · full-row tint",
     },
     StyleInfo {
@@ -145,7 +145,7 @@ const STYLES: &[StyleInfo] = &[
         kind: StyleKind::InlineEmphasis,
         key: "C",
         name: "Inline emphasis",
-        desc: "current layout · changed-token tint",
+        desc: "default layout · changed-token tint",
     },
     StyleInfo {
         kind: StyleKind::SideBySide,

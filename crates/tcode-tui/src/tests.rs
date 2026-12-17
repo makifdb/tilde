@@ -7192,7 +7192,7 @@ async fn settings_palette_selects_and_persists_edit_diff_style() {
         .iter()
         .position(|item| !item.header && item.value == "edit_diff_style")
         .expect("style row");
-    assert_eq!(palette.items[style_index].detail, "Current");
+    assert_eq!(palette.items[style_index].detail, "Default");
     app.set_palette_selected(style_index);
     app.select_palette();
 
@@ -7253,6 +7253,34 @@ async fn settings_palette_selects_and_persists_edit_diff_style() {
     assert!(text.contains("edit_diff_style = \"gutter\""), "{text}");
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn edit_diff_style_preview_modal_renders_the_selected_style() {
+    use ratatui::backend::TestBackend;
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            render_diff_style_preview(
+                frame,
+                Rect::new(0, 0, 80, 24),
+                Rect::new(0, 16, 80, 8),
+                tcode_core::EditDiffStyle::GutterBar,
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let screen = buffer
+        .content
+        .chunks(buffer.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("Preview · Gutter bar"), "{screen}");
+    assert!(screen.contains("▌"), "{screen}");
+    assert!(screen.contains("let timeout = 30"), "{screen}");
+    assert!(screen.contains("let timeout = 60"), "{screen}");
 }
 
 #[test]
