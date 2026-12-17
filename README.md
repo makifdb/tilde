@@ -239,6 +239,10 @@ cargo run -p tcode -- --max-cost-usd 0.50 --max-wall-seconds 300 -p "..."
 cargo run -p tcode -- --provider deepseek --list-models
 ```
 
+DeepSeek thinking mode replays `reasoning_content` on every assistant turn
+(an empty string when a turn has none) and omits it when thinking is disabled,
+so multi-turn tool calls stay valid while history bytes remain cache-stable.
+
 Inside the TUI, type `/` to open the command palette and choose `/models`.
 The picker opens with the cursor on `All models`, followed by `Authenticated`
 and `Not configured` provider sections from the active catalog. `All models`

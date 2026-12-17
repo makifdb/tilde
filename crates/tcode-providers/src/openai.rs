@@ -531,6 +531,11 @@ impl ChatRequest {
         options: RequestOptions,
     ) -> Result<Self, ProviderError> {
         let planned = plan_attachments(&request.messages, options);
+        // DeepSeek thinking mode requires `reasoning_content` on every
+        // assistant turn; replaying it all-or-none keeps history bytes stable
+        // across turns so the prefix cache stays warm.
+        let replay_reasoning =
+            options.thinking_controls && request.reasoning_effort.as_deref() != Some(VARIANT_OFF);
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         if let Some(system) = &request.system {
             messages.push(text_message("system", system.clone()));
@@ -602,7 +607,7 @@ impl ChatRequest {
                 &mut last_role,
                 options.assistant_after_tool_result,
             );
-            let converted = convert_message(message, options, decisions)?;
+            let converted = convert_message(message, replay_reasoning, decisions)?;
             if options.assistant_after_tool_result
                 && last_role == Some("tool")
                 && converted.role == "user"
@@ -726,7 +731,7 @@ fn flush_tool_attachments(
 
 fn convert_message(
     message: &Message,
-    options: RequestOptions,
+    replay_reasoning: bool,
     decisions: &[AttachmentDecision],
 ) -> Result<ChatMessage, ProviderError> {
     if message.role == Role::Assistant {
@@ -742,10 +747,8 @@ fn convert_message(
                 },
             })
             .collect();
-        let reasoning_content = options
-            .thinking_controls
-            .then(|| message.reasoning().map(str::to_string))
-            .flatten();
+        let reasoning_content =
+            replay_reasoning.then(|| message.reasoning().unwrap_or_default().to_string());
         return Ok(ChatMessage {
             role: "assistant",
             content: (!text.is_empty()).then_some(ChatContent::Text(text)),
@@ -933,6 +936,60 @@ mod tests {
         );
         let body_value = request_body(&request, false, false);
         assert!(body_value["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn deepseek_replays_reasoning_content_on_every_assistant_turn() {
+        use tcode_core::ContentBlock;
+        let with_reasoning = Message::assistant_blocks(
+            vec![
+                ContentBlock::Reasoning(Arc::from("check the file")),
+                ContentBlock::Text(Arc::from("done")),
+            ],
+            Usage::default(),
+            StopReason::Stop,
+        );
+        let plain = Message::assistant("plain", Usage::default(), StopReason::Stop);
+        let request = CompletionRequest {
+            model: "deepseek-flash".to_string(),
+            reasoning_effort: Some("high".to_string()),
+            messages: vec![
+                Message::user("hi"),
+                with_reasoning,
+                Message::user("again"),
+                plain,
+            ],
+            ..Default::default()
+        };
+        let body_value = request_body(&request, false, true);
+        assert_eq!(
+            body_value["messages"][1]["reasoning_content"],
+            json!("check the file")
+        );
+        assert_eq!(body_value["messages"][3]["reasoning_content"], json!(""));
+
+        let default_mode = CompletionRequest {
+            reasoning_effort: None,
+            ..request.clone()
+        };
+        let body_value = request_body(&default_mode, false, true);
+        assert_eq!(
+            body_value["messages"][1]["reasoning_content"],
+            json!("check the file")
+        );
+        assert_eq!(body_value["messages"][3]["reasoning_content"], json!(""));
+
+        let off = CompletionRequest {
+            reasoning_effort: Some("off".to_string()),
+            ..request.clone()
+        };
+        let body_value = request_body(&off, false, true);
+        assert!(body_value["messages"][1].get("reasoning_content").is_none());
+        assert!(body_value["messages"][3].get("reasoning_content").is_none());
+
+        let body_value = request_body(&request, false, false);
+        assert!(body_value["messages"][1].get("reasoning_content").is_none());
+        assert!(body_value["messages"][3].get("reasoning_content").is_none());
     }
 
     #[test]
