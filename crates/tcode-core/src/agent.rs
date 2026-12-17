@@ -36,6 +36,9 @@ const MIN_MESSAGES_BETWEEN_COMPACTIONS: usize = 4;
 const SUMMARY_MIN_TOKENS: usize = 4_096;
 const SUMMARY_MAX_TOKENS: usize = 8_192;
 const SUMMARY_DISCARDED_PER_TOKEN: usize = 6;
+/// Extra output headroom for thinking modes so reasoning tokens do not
+/// truncate the summary before the configured budget is used.
+const SUMMARY_REASONING_HEADROOM: usize = 4_096;
 
 pub struct Agent {
     provider: Arc<dyn Provider>,
@@ -191,8 +194,46 @@ impl Agent {
         self.last_compaction_at = session.compaction_boundary();
         self.rebase_session_context(Some(&session));
         self.restore_session_tools(&session);
+        self.prompt_baseline = session.prompt_baseline().cloned();
+        self.prompt_sent = session.prompt_sent().cloned();
         self.session = Some(session);
         self
+    }
+
+    pub fn prompt_baseline(&self) -> Option<&crate::prompt::PromptSections> {
+        self.prompt_baseline.as_ref()
+    }
+
+    pub fn prompt_sent(&self) -> Option<&crate::prompt::PromptSections> {
+        self.prompt_sent.as_ref()
+    }
+
+    /// Persists the agent's prompt baseline and delivered sections into a new
+    /// or rotated session log so it keeps the same cache-stable prefix.
+    pub fn copy_prompt_state_to(&self, session: &mut Session) -> std::io::Result<()> {
+        session.record_prompt_baseline(self.prompt_baseline.clone())?;
+        session.record_prompt_sent(self.prompt_sent.clone())?;
+        Ok(())
+    }
+
+    fn persist_prompt_state(&mut self) {
+        let baseline = self.prompt_baseline.clone();
+        let sent = self.prompt_sent.clone();
+        let error = self.session.as_mut().and_then(|session| {
+            session
+                .record_prompt_baseline(baseline)
+                .and_then(|()| session.record_prompt_sent(sent))
+                .err()
+                .map(|error| {
+                    format!(
+                        "session prompt state append failed ({}): {error}",
+                        session.path().display()
+                    )
+                })
+        });
+        if let Some(message) = error {
+            self.emit(AgentEvent::Notice { message });
+        }
     }
 
     /// Re-activates tools that were discovered in a previous run (for example
@@ -225,6 +266,10 @@ impl Agent {
 
     pub fn session_title(&self) -> Option<&str> {
         self.session.as_ref().and_then(Session::title)
+    }
+
+    fn prompt_cache_key(&self) -> Option<String> {
+        self.session.as_ref().map(Session::prompt_cache_key)
     }
 
     /// Reads a backward page of older history from the backing session file.
@@ -264,6 +309,7 @@ impl Agent {
             temperature: Some(0.2),
             reasoning_effort: Some("off".to_string()),
             json_mode: false,
+            prompt_cache_key: self.prompt_cache_key(),
         };
         let mut stream = self.provider.stream(request, cancel.clone()).await.ok()?;
         let mut raw = String::new();
@@ -318,9 +364,13 @@ impl Agent {
         self.total_usage = restored_usage(session.as_ref(), &self.messages);
         self.rebase_session_context(session.as_ref());
         self.last_compaction_at = session.as_ref().and_then(Session::compaction_boundary);
+        self.prompt_baseline = session
+            .as_ref()
+            .and_then(|session| session.prompt_baseline().cloned());
+        self.prompt_sent = session
+            .as_ref()
+            .and_then(|session| session.prompt_sent().cloned());
         self.session = session;
-        self.prompt_baseline = None;
-        self.prompt_sent = None;
         self.tool_context.snapshots().clear();
         self.publish_messages();
     }
@@ -356,10 +406,14 @@ impl Agent {
         self.total_usage = restored_usage(session.as_ref(), &self.messages);
         self.rebase_session_context(session.as_ref());
         self.last_compaction_at = session.as_ref().and_then(Session::compaction_boundary);
+        self.prompt_baseline = session
+            .as_ref()
+            .and_then(|session| session.prompt_baseline().cloned());
+        self.prompt_sent = session
+            .as_ref()
+            .and_then(|session| session.prompt_sent().cloned());
         self.session = session;
         self.review_context = None;
-        self.prompt_baseline = None;
-        self.prompt_sent = None;
         self.publish_messages();
     }
 
@@ -373,9 +427,14 @@ impl Agent {
         self.total_usage = restored_usage(Some(&session), &self.messages);
         self.last_compaction_at = session.compaction_boundary();
         self.rebase_session_context(Some(&session));
+        if self.prompt_baseline.is_some() {
+            session.record_prompt_baseline(self.prompt_baseline.clone())?;
+            session.record_prompt_sent(self.prompt_sent.clone())?;
+        } else {
+            self.prompt_baseline = session.prompt_baseline().cloned();
+            self.prompt_sent = session.prompt_sent().cloned();
+        }
         self.session = Some(session);
-        self.prompt_baseline = None;
-        self.prompt_sent = None;
         self.publish_messages();
         Ok(())
     }
@@ -588,6 +647,7 @@ impl Agent {
         // The dropped tail may have carried prompt updates; mark the delivered
         // sections stale so the next turn re-sends the delta.
         self.prompt_sent = None;
+        self.persist_prompt_state();
         self.review_context = None;
         self.last_undo_restored = self.tool_context.snapshots().undo_last_turn();
         self.last_undo_errors = self.tool_context.snapshots().last_undo_errors();
@@ -1138,6 +1198,7 @@ impl Agent {
             temperature: self.config.temperature,
             reasoning_effort: self.config.reasoning_effort.clone(),
             json_mode: false,
+            prompt_cache_key: self.prompt_cache_key(),
         };
 
         let stream_fut = self.provider.stream(request, cancel.clone());
@@ -1252,6 +1313,7 @@ impl Agent {
         if self.prompt_baseline.is_none() {
             self.prompt_baseline = Some(current.clone());
             self.prompt_sent = Some(current);
+            self.persist_prompt_state();
             return;
         }
         let update = self
@@ -1262,6 +1324,7 @@ impl Agent {
         if let Some(update) = update {
             self.prompt_sent = Some(current);
             self.append(Message::synthetic_user(MessageKind::PromptUpdate, update));
+            self.persist_prompt_state();
         }
     }
 
@@ -1662,6 +1725,7 @@ impl Agent {
         // updates that the summary replaced.
         self.prompt_baseline = None;
         self.prompt_sent = None;
+        self.persist_prompt_state();
         self.last_compaction_at = Some(self.messages.len());
         self.compaction_count = self.compaction_count.saturating_add(1);
         self.publish_messages();
@@ -1754,6 +1818,7 @@ impl Agent {
                 temperature: Some(0.0),
                 reasoning_effort: Some("off".to_string()),
                 json_mode: false,
+                prompt_cache_key: self.prompt_cache_key(),
             };
             let Some(summary) = self.stream_summary(request, cancel, usage_out).await? else {
                 return Ok(None);
@@ -1804,15 +1869,24 @@ impl Agent {
         prompt.push_str("\n\nDo not call any tools; reply only with the summary text.");
         let mut messages = provider_messages(history);
         messages.push(Message::user(prompt));
+        let max_tokens =
+            if self.config.reasoning_effort.as_deref() == Some(crate::models::VARIANT_OFF) {
+                budget
+            } else {
+                budget.saturating_add(SUMMARY_REASONING_HEADROOM)
+            };
         let request = CompletionRequest {
             model: self.config.model.clone(),
             system: Some(baseline.render()),
             messages,
             tools: self.tool_specs.clone(),
-            max_tokens: Some(budget as u32),
-            temperature: Some(0.0),
-            reasoning_effort: Some("off".to_string()),
+            max_tokens: Some(max_tokens as u32),
+            // Keep cache-relevant request fields identical to ordinary turns;
+            // only the output limit changes for the summary budget.
+            temperature: self.config.temperature,
+            reasoning_effort: self.config.reasoning_effort.clone(),
             json_mode: false,
+            prompt_cache_key: self.prompt_cache_key(),
         };
         self.stream_summary(request, cancel, usage_out).await
     }
@@ -2914,6 +2988,9 @@ mod tests {
         tools: Vec<(String, String, Value)>,
         messages: Vec<Message>,
         max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        reasoning_effort: Option<String>,
+        prompt_cache_key: Option<String>,
     }
 
     enum ScriptedReply {
@@ -2949,6 +3026,9 @@ mod tests {
                     .collect(),
                 messages: request.messages,
                 max_tokens: request.max_tokens,
+                temperature: request.temperature,
+                reasoning_effort: request.reasoning_effort,
+                prompt_cache_key: request.prompt_cache_key,
             });
             let reply = self
                 .replies
@@ -3895,6 +3975,8 @@ mod tests {
             AgentConfig {
                 keep_recent: 2,
                 keep_recent_tokens: 0,
+                reasoning_effort: Some("high".to_string()),
+                temperature: Some(0.35),
                 ..Default::default()
             },
             Arc::new(registry),
@@ -3929,6 +4011,11 @@ mod tests {
             assert!(!normal.tools.is_empty());
             assert_eq!(compact.system, normal.system, "system prefix changed");
             assert_eq!(compact.tools, normal.tools, "tool catalog changed");
+            assert_eq!(
+                compact.reasoning_effort, normal.reasoning_effort,
+                "thinking configuration is part of the cache key"
+            );
+            assert_eq!(compact.temperature, normal.temperature);
             let history_len = compact.messages.len() - 1;
             assert_eq!(history_len, 4);
             assert_eq!(
@@ -4897,6 +4984,112 @@ mod tests {
         let update = prompt_update_text(&requests[1].1);
         assert!(update.contains("Updated system prompt section \"mode\""));
         assert!(update.contains("PLAN UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn resume_restores_pinned_prompt_baseline_and_sent() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-prompt-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([
+                ScriptedReply::Text("one reply"),
+                ScriptedReply::Text("two reply"),
+            ])),
+        });
+        let plan = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = AgentConfig {
+            system: Some("base".to_string()),
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (session, _) = Session::open(&path).unwrap();
+        let mut agent = Agent::new(
+            provider,
+            config.clone(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToggleModeApprover { plan: plan.clone() }),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_session(session);
+        agent
+            .run("one".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        plan.store(true, Ordering::SeqCst);
+        agent
+            .run("two".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        drop(agent);
+
+        let (session, messages) = Session::open(&path).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let resumed_provider = Arc::new(CompactionCacheProvider {
+            requests: requests.clone(),
+            replies: Mutex::new(VecDeque::from([ScriptedReply::Text("three reply")])),
+        });
+        let mut resumed = Agent::new(
+            resumed_provider,
+            config,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToggleModeApprover { plan }),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        )
+        .with_messages(messages)
+        .with_session(session);
+        resumed
+            .run("three".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = requests[0].system.as_deref().expect("first system prompt");
+        let resumed_system = requests[2]
+            .system
+            .as_deref()
+            .expect("resumed system prompt");
+        assert_eq!(
+            resumed_system, first,
+            "resume must keep the pinned baseline"
+        );
+        assert!(requests[1]
+            .messages
+            .last()
+            .is_some_and(|message| message.kind == Some(MessageKind::PromptUpdate)));
+        assert_eq!(
+            requests[2]
+                .messages
+                .iter()
+                .filter(|message| message.kind == Some(MessageKind::PromptUpdate))
+                .count(),
+            1,
+            "resume must not duplicate the already delivered prompt update"
+        );
+        assert!(requests[2]
+            .messages
+            .last()
+            .is_some_and(|message| message.role == Role::User));
+        let key = requests[0]
+            .prompt_cache_key
+            .as_deref()
+            .expect("session prompt cache key");
+        assert!(!key.is_empty());
+        assert_eq!(requests[2].prompt_cache_key.as_deref(), Some(key));
+        drop(requests);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

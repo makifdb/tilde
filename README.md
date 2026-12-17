@@ -348,7 +348,11 @@ auto/plan mode guidance. When a runtime section changes mid-session (model,
 mode, context, skills, or active tool set), the system prompt stays pinned to
 the session-start sections and the change is appended to the conversation as a
 framed system prompt update message (hidden from the transcript), so the cached
-prefix is preserved.
+prefix is preserved. The pinned baseline and last-delivered sections are saved
+in the session log and restored on resume (and copied into forks and side
+forks), so a resumed conversation keeps the same system-prompt prefix without
+re-sending updates already present in its history. OpenAI Responses requests
+also carry a stable per-session `prompt_cache_key`.
 
 The online model catalog is fetched with conditional requests (`ETag`/304),
 retries transient failures, verifies each models.dev shard's size and SHA-256
@@ -421,9 +425,12 @@ update the previous checkpoint instead of restarting it, and append cumulative
 `<read-files>` / `<modified-files>` lists. When a session prompt prefix is
 already pinned, compaction replays that same system prompt, tool catalog and
 unpruned history prefix and appends the summary instruction, so the provider's
-prefix cache serves the discarded history at cached-input rates; if the model
-calls a tool, returns a truncated reply, or the full-history request fails,
-chunked transcript summarization is used instead. Old tool output is stubbed
+prefix cache serves the discarded history at cached-input rates; cache-relevant
+request fields (system, tools, temperature, thinking effort) stay identical to
+ordinary turns and only the output limit changes (with extra headroom when
+thinking is enabled). If the model calls a tool, returns a truncated reply, or
+the full-history request fails, chunked transcript summarization is used
+instead. Old tool output is stubbed
 to a head plus a `blob://` handle only when no prefix can be replayed (fresh or
 resumed session, or nothing compactable), because mutating old messages would
 invalidate the cached prefix. `/compact <focus>` summarizes with that focus,
@@ -647,8 +654,9 @@ logs are hidden from `/resume` and skipped by `--continue`. Session listing uses
 the per-directory append-only `.tcode-session-catalog` plus per-session `.idx`
 sidecars to cache title, first user message, message count and update time, so
 `/resume` and `--continue` do not rescan session logs just to list them.
-Sessions store `id`, `parent` and `leaf` records. Compactions are written as a
-parentless summary message plus a `checkpoint` record that references the kept
+Sessions store `id`, `parent` and `leaf` records, plus `prompt_baseline` /
+`prompt_sent` records for the cache-stable prompt state. Compactions are written
+as a parentless summary message plus a `checkpoint` record that references the kept
 tail by entry ID (`kept_from`, `compacted_len`), so kept messages are never
 copied or given fresh IDs. Session resume, history paging, leaf switching, tree
 inspection and entry forks resolve the active view through checkpoint records;

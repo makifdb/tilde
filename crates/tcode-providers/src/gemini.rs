@@ -443,6 +443,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -509,6 +510,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -560,6 +562,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("high".to_string()),
             json_mode: true,
+            prompt_cache_key: None,
         };
         let body = build_request(&request);
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "sys");

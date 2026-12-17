@@ -1,4 +1,5 @@
 use crate::message::{Message, MessageKind, Role, Usage};
+use crate::prompt::PromptSections;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -51,6 +52,18 @@ enum SessionRecord {
     },
     Variant {
         variant: Option<String>,
+    },
+    /// Pinned system-prompt sections reused as the provider cache prefix.
+    /// `None` clears the pin (after compaction).
+    PromptBaseline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<PromptSections>,
+    },
+    /// Latest prompt sections already delivered to the model; resume compares
+    /// current sections against this to avoid duplicating prompt updates.
+    PromptSent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<PromptSections>,
     },
     SubagentUsage {
         usage: Usage,
@@ -121,6 +134,14 @@ enum IndexRecord {
     Variant {
         variant: Option<String>,
     },
+    PromptBaseline {
+        #[serde(default)]
+        sections: Option<PromptSections>,
+    },
+    PromptSent {
+        #[serde(default)]
+        sections: Option<PromptSections>,
+    },
     SubagentUsage {
         usage: Usage,
     },
@@ -159,6 +180,8 @@ struct SessionScan {
     tools: HashSet<String>,
     model: Option<String>,
     variant: Option<String>,
+    prompt_baseline: Option<PromptSections>,
+    prompt_sent: Option<PromptSections>,
     subagent_usage: Usage,
     /// Cumulative usage over the whole log, surviving compaction and resume.
     total_usage: Usage,
@@ -178,7 +201,7 @@ struct TornTail {
     bytes: u64,
 }
 
-const SIDECAR_VERSION: u32 = 5;
+const SIDECAR_VERSION: u32 = 6;
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -201,6 +224,10 @@ struct SidecarIndex {
     tools: Vec<String>,
     model: Option<String>,
     variant: Option<String>,
+    #[serde(default)]
+    prompt_baseline: Option<PromptSections>,
+    #[serde(default)]
+    prompt_sent: Option<PromptSections>,
     subagent_usage: Usage,
     #[serde(default)]
     total_usage: Usage,
@@ -743,6 +770,8 @@ fn apply_index_record(
         }
         IndexRecord::Model { model } => scan.model = Some(model),
         IndexRecord::Variant { variant } => scan.variant = variant,
+        IndexRecord::PromptBaseline { sections } => scan.prompt_baseline = sections,
+        IndexRecord::PromptSent { sections } => scan.prompt_sent = sections,
         IndexRecord::SubagentUsage { usage } => {
             scan.subagent_usage.merge(usage);
             scan.total_usage.merge(usage);
@@ -802,6 +831,8 @@ fn scan_from_sidecar(sidecar: SidecarIndex) -> Option<SessionScan> {
         tools: sidecar.tools.into_iter().collect(),
         model: sidecar.model,
         variant: sidecar.variant,
+        prompt_baseline: sidecar.prompt_baseline,
+        prompt_sent: sidecar.prompt_sent,
         subagent_usage: sidecar.subagent_usage,
         total_usage: sidecar.total_usage,
         usage_recorded: sidecar.usage_recorded,
@@ -1074,6 +1105,8 @@ pub struct Session {
     tools: HashSet<String>,
     model: Option<String>,
     variant: Option<String>,
+    prompt_baseline: Option<PromptSections>,
+    prompt_sent: Option<PromptSections>,
     subagent_usage: Usage,
     total_usage: Usage,
     usage_recorded: bool,
@@ -1146,6 +1179,8 @@ impl Session {
             tools: scan.tools.clone(),
             model: scan.model.clone(),
             variant: scan.variant.clone(),
+            prompt_baseline: scan.prompt_baseline,
+            prompt_sent: scan.prompt_sent,
             subagent_usage: scan.subagent_usage,
             total_usage: scan.total_usage,
             usage_recorded: scan.usage_recorded,
@@ -1212,6 +1247,8 @@ impl Session {
             tools,
             model: self.model.clone(),
             variant: self.variant.clone(),
+            prompt_baseline: self.prompt_baseline.clone(),
+            prompt_sent: self.prompt_sent.clone(),
             subagent_usage: self.subagent_usage,
             total_usage: self.total_usage,
             usage_recorded: self.usage_recorded,
@@ -1275,6 +1312,55 @@ impl Session {
 
     pub fn recorded_variant(&self) -> Option<&str> {
         self.variant.as_deref()
+    }
+
+    /// Stable provider prompt-cache routing key for this session file.
+    pub fn prompt_cache_key(&self) -> String {
+        let hash = blake3::hash(self.path.to_string_lossy().as_bytes())
+            .to_hex()
+            .to_string();
+        format!("tcode-{}", &hash[..32])
+    }
+
+    pub fn prompt_baseline(&self) -> Option<&PromptSections> {
+        self.prompt_baseline.as_ref()
+    }
+
+    pub fn prompt_sent(&self) -> Option<&PromptSections> {
+        self.prompt_sent.as_ref()
+    }
+
+    /// Persists the pinned system-prompt baseline (or clears it after
+    /// compaction) so resumed sessions keep the same provider cache prefix.
+    pub fn record_prompt_baseline(
+        &mut self,
+        sections: Option<PromptSections>,
+    ) -> std::io::Result<()> {
+        if self.prompt_baseline == sections {
+            return Ok(());
+        }
+        let record = SessionRecord::PromptBaseline {
+            sections: sections.clone(),
+        };
+        self.append_record(&record)?;
+        self.prompt_baseline = sections;
+        self.persist_sidecar()?;
+        Ok(())
+    }
+
+    /// Persists the latest prompt sections already delivered to the model so
+    /// resume does not re-send update messages that are already in history.
+    pub fn record_prompt_sent(&mut self, sections: Option<PromptSections>) -> std::io::Result<()> {
+        if self.prompt_sent == sections {
+            return Ok(());
+        }
+        let record = SessionRecord::PromptSent {
+            sections: sections.clone(),
+        };
+        self.append_record(&record)?;
+        self.prompt_sent = sections;
+        self.persist_sidecar()?;
+        Ok(())
     }
 
     /// Adds child-agent usage delivered by background reports to the session
@@ -1731,6 +1817,8 @@ impl Session {
             tools: scan.tools.clone(),
             model: scan.model.clone(),
             variant: scan.variant.clone(),
+            prompt_baseline: scan.prompt_baseline,
+            prompt_sent: scan.prompt_sent,
             subagent_usage: scan.subagent_usage,
             total_usage: scan.total_usage,
             usage_recorded: scan.usage_recorded,
@@ -1962,6 +2050,12 @@ impl Session {
         }
         if scan.subagent_usage != Usage::default() {
             self.record_subagent_usage(scan.subagent_usage)?;
+        }
+        if scan.prompt_baseline.is_some() {
+            self.record_prompt_baseline(scan.prompt_baseline.clone())?;
+        }
+        if scan.prompt_sent.is_some() {
+            self.record_prompt_sent(scan.prompt_sent.clone())?;
         }
         Ok(())
     }
@@ -3328,6 +3422,53 @@ mod tests {
         assert_eq!(session.subagent_usage(), usage);
         drop(session);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn prompt_state_is_persisted_and_restored() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-prompt-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let sections = PromptSections {
+            base: "base".to_string(),
+            mode: Some("plan".to_string()),
+            ..Default::default()
+        };
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            session
+                .record_prompt_baseline(Some(sections.clone()))
+                .unwrap();
+            session.record_prompt_sent(Some(sections.clone())).unwrap();
+            assert_eq!(session.prompt_baseline(), Some(&sections));
+            assert_eq!(session.prompt_sent(), Some(&sections));
+        }
+        {
+            let (session, _) = Session::open(&path).unwrap();
+            assert_eq!(session.prompt_baseline(), Some(&sections));
+            assert_eq!(session.prompt_sent(), Some(&sections));
+        }
+        // Force a full log scan instead of the sidecar cache.
+        std::fs::remove_file(sidecar_path(&path)).unwrap();
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            assert_eq!(session.prompt_baseline(), Some(&sections));
+            assert_eq!(session.prompt_sent(), Some(&sections));
+            session.record_prompt_baseline(None).unwrap();
+            session.record_prompt_sent(None).unwrap();
+        }
+        let (session, _) = Session::open(&path).unwrap();
+        assert!(session.prompt_baseline().is_none());
+        assert!(session.prompt_sent().is_none());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

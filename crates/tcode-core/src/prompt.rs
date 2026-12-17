@@ -7,6 +7,7 @@
 //! leading prompt stays intact.
 
 use crate::auth::{config_dir, project_dir};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -132,7 +133,7 @@ pub(crate) fn escape_xml(text: &str) -> String {
 }
 
 /// Ordered, named parts of the system prompt.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSections {
     pub base: String,
     pub tool_guidelines: Option<String>,

@@ -20,6 +20,8 @@ pub struct CompletionRequest {
     /// Ask OpenAI-compatible providers for a JSON object response. Used by the
     /// auto-mode reviewer; agent turns leave it off.
     pub json_mode: bool,
+    /// Stable session/thread key for provider prompt-cache routing.
+    pub prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

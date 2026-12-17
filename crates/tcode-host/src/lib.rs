@@ -177,6 +177,8 @@ struct ForkSource {
     messages: Arc<Mutex<Vec<Message>>>,
     session_path: Option<PathBuf>,
     title: Option<String>,
+    prompt_baseline: Option<tcode_core::PromptSections>,
+    prompt_sent: Option<tcode_core::PromptSections>,
 }
 
 impl ForkSource {
@@ -190,6 +192,8 @@ impl ForkSource {
             messages: agent.fork_messages_view(),
             session_path: agent.session_path().map(Path::to_path_buf),
             title: agent.session_title().map(ToString::to_string),
+            prompt_baseline: agent.prompt_baseline().cloned(),
+            prompt_sent: agent.prompt_sent().cloned(),
         }
     }
 
@@ -1223,6 +1227,8 @@ fn handle_btw_start(
     }
     let _ = session.record_model(&source.config.model);
     let _ = session.record_variant(source.config.reasoning_effort.as_deref());
+    let _ = session.record_prompt_baseline(source.prompt_baseline.clone());
+    let _ = session.record_prompt_sent(source.prompt_sent.clone());
     let session_blob_dir = session.blob_dir();
     if let Err(error) = copy_referenced_blobs(
         history_messages.as_slice(),
@@ -1438,6 +1444,8 @@ async fn materialize_btw_fork(
     let title = metadata.title().map(str::to_string);
     let model = metadata.recorded_model().map(str::to_string);
     let variant = metadata.recorded_variant().map(str::to_string);
+    let prompt_baseline = metadata.prompt_baseline().cloned();
+    let prompt_sent = metadata.prompt_sent().cloned();
     drop(metadata);
     if let Err(error) = tcode_core::session::remove_session_files(&runtime.session_path) {
         cleanup_btw_files(&runtime.session_path, &runtime.blob_dir, &runtime.undo_root);
@@ -1471,6 +1479,8 @@ async fn materialize_btw_fork(
         let _ = session.record_model(&model);
     }
     let _ = session.record_variant(variant.as_deref());
+    let _ = session.record_prompt_baseline(prompt_baseline);
+    let _ = session.record_prompt_sent(prompt_sent);
     let carried_usage = agent.subagent_usage();
     if carried_usage != Usage::default() {
         if let Err(error) = session.record_subagent_usage(carried_usage) {
@@ -1647,6 +1657,10 @@ fn rotate_session(
         if let Err(error) = session.set_title(&title) {
             emit_notice(events, format!("cannot persist title: {error}"));
         }
+    }
+    if let Err(error) = agent.copy_prompt_state_to(&mut session) {
+        emit_notice(events, format!("cannot persist prompt state: {error}"));
+        return false;
     }
     let source_undo = agent.tool_context().snapshots().root().to_path_buf();
     let target_undo = agent.tool_context().snapshot_root_for(&session.blob_dir());

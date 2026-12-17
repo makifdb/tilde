@@ -150,6 +150,7 @@ impl ActionReviewer for ModelReviewer {
                 temperature: Some(0.0),
                 reasoning_effort: None,
                 json_mode: true,
+                prompt_cache_key: None,
             };
             let result = tokio::select! {
                 _ = cancel.cancelled() => {

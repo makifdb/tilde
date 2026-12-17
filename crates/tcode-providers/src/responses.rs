@@ -372,6 +372,13 @@ fn build_request(request: &CompletionRequest) -> Value {
     if let Some(max_tokens) = request.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
+    if let Some(key) = request
+        .prompt_cache_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+    {
+        body["prompt_cache_key"] = json!(key);
+    }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
@@ -473,6 +480,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -550,6 +558,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -617,6 +626,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -663,12 +673,14 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("high".to_string()),
             json_mode: true,
+            prompt_cache_key: Some("thread-123".to_string()),
         };
         let body = build_request(&request);
         assert!(body["instructions"].as_str().unwrap().contains("sys"));
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["text"]["format"]["type"], "json_object");
+        assert_eq!(body["prompt_cache_key"], "thread-123");
         let input = body["input"].as_array().unwrap();
         assert!(input.iter().any(|item| item["type"] == "function_call"));
         assert!(input

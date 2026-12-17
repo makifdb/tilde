@@ -501,6 +501,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let body = build_request(&request).unwrap();
         assert_eq!(body["system"][0]["type"], "text");
@@ -539,6 +540,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let body = build_request(&request).unwrap();
         assert!(body.get("system").is_none());
@@ -606,6 +608,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             json_mode: false,
+            prompt_cache_key: None,
         };
         let mut stream = provider
             .stream(request, CancellationToken::new())
@@ -659,6 +662,7 @@ mod tests {
             temperature: Some(0.5),
             reasoning_effort: Some("high".to_string()),
             json_mode: false,
+            prompt_cache_key: None,
         };
         let body = build_request(&request).unwrap();
         assert_eq!(body["thinking"]["budget_tokens"], 8192);
