@@ -2121,6 +2121,8 @@ mod tests {
             "sed 's/=.*/=<set>/' file.txt",
             "cat >> src/foo.rs <<'EOF'\nlet x: Vec<u32> = foo();\nlet arrow = a -> b;\nEOF",
             "cat > /tmp/out.rs <<'EOF'\nstruct S { a: Vec<u32> }\nEOF",
+            "python3 - <<'PY'\nfrom pathlib import Path\np=Path('crates/x.rs')\ns=p.read_text()\ns=s.replace(\"Some(indices) => indices.iter().collect::<Vec<u32>>(),\", \"Some(indices) => indices.iter().map(|index| index as u32).collect(),\")\np.write_text(s)\nPY",
+            "cat >> assets/models/ATTRIBUTION.md <<'EOF'\n- `bench.glb` — \"Painted Wooden Bench\" (https://polyhaven.com/a/painted_wooden_bench)\nEOF",
             "echo hi >> src/lib.rs",
         ] {
             assert!(

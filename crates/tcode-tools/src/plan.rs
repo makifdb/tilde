@@ -29,7 +29,7 @@ impl Tool for PlanTool {
     }
 
     fn description(&self) -> &str {
-        "Write the implementation plan to .tcode/plans/plan.md (or a .md file under .tcode/plans/). Use this in plan mode instead of editing workspace files."
+        "Write the implementation plan to .tcode/plans/plan.md (or a .md file under .tcode/plans/; a bare filename like plan.md is placed there). Use this in plan mode instead of editing workspace files."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
@@ -46,7 +46,7 @@ impl Tool for PlanTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional .md path under .tcode/plans/; defaults to .tcode/plans/plan.md"
+                    "description": "Optional .md path under .tcode/plans/; a bare filename is placed there; defaults to .tcode/plans/plan.md"
                 }
             },
             "required": ["content"],
@@ -60,7 +60,7 @@ impl Tool for PlanTool {
 
     fn review(&self, args: &Value) -> Result<ToolReview, ToolError> {
         let args: PlanArgs = parse_args(args.clone())?;
-        let path = args.path.as_deref().unwrap_or(DEFAULT_PLAN_FILE);
+        let path = normalize_plan_path(args.path.as_deref());
         Ok(ToolReview::new(
             format!("save plan to {path} ({} bytes)", args.content.len()),
             RiskLevel::Low,
@@ -81,13 +81,13 @@ impl Tool for PlanTool {
         }
         let plans_dir = ctx.cwd().join(PLAN_DIR);
         std::fs::create_dir_all(&plans_dir).map_err(ToolError::io)?;
-        let requested = args.path.as_deref().unwrap_or(DEFAULT_PLAN_FILE);
+        let requested = normalize_plan_path(args.path.as_deref());
         if !requested.ends_with(".md") {
             return Err(ToolError::Message(
                 "plan path must end with .md".to_string(),
             ));
         }
-        let requested_path = std::path::Path::new(requested);
+        let requested_path = std::path::Path::new(&requested);
         let candidate = if requested_path.is_absolute() {
             requested_path.to_path_buf()
         } else {
@@ -99,10 +99,10 @@ impl Tool for PlanTool {
             || !candidate.starts_with(&plans_dir)
         {
             return Err(ToolError::PathDenied(format!(
-                "plan files must stay under {PLAN_DIR}"
+                "plan files must stay under {PLAN_DIR}; use {PLAN_DIR}/<name>.md"
             )));
         }
-        let path = ctx.resolve(requested, true)?;
+        let path = ctx.resolve(&requested, true)?;
         let plans_canonical = plans_dir
             .canonicalize()
             .map_err(|error| ToolError::PathDenied(format!("{}: {error}", plans_dir.display())))?;
@@ -133,4 +133,23 @@ impl Tool for PlanTool {
             bytes: bytes.len(),
         }))
     }
+}
+
+/// Maps a bare relative filename (`plan.md`) to `.tcode/plans/plan.md`, the
+/// same way the default path lands there, while still rejecting paths that
+/// escape the plans directory.
+fn normalize_plan_path(path: Option<&str>) -> String {
+    let requested = path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(DEFAULT_PLAN_FILE);
+    let parsed = std::path::Path::new(requested);
+    let mut components = parsed.components();
+    if !parsed.is_absolute()
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+    {
+        return format!("{PLAN_DIR}/{requested}");
+    }
+    requested.to_string()
 }

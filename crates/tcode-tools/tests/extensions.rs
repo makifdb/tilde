@@ -65,6 +65,19 @@ async fn plan_tool_writes_only_under_plans_dir() {
         std::fs::read_to_string(dir.join(".tcode/plans/plan.md")).unwrap(),
         "# Plan\n1. Do it"
     );
+    let named = PlanTool
+        .execute(
+            &ctx,
+            json!({"content": "# Named", "path": "named.md"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(named.content.contains(".tcode/plans/named.md"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".tcode/plans/named.md")).unwrap(),
+        "# Named"
+    );
     let err = PlanTool
         .execute(
             &ctx,

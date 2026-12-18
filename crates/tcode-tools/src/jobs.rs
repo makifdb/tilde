@@ -20,6 +20,7 @@ use crate::sandbox::Sandbox;
 const MAX_LIVE_JOBS: usize = 8;
 const MAX_FINISHED_JOBS: usize = 8;
 const OUTPUT_LINES: usize = 120;
+const MAX_WAIT_TIMEOUT_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobStatus {
@@ -502,7 +503,7 @@ impl Tool for JobTool {
             "properties": {
                 "action": { "type": "string", "enum": ["list", "output", "wait"] },
                 "id": { "type": "integer", "minimum": 1 },
-                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "description": "For action wait: maximum time to wait (default 30000, max 300000)" }
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": MAX_WAIT_TIMEOUT_MS, "description": format!("For action wait: maximum time to wait (default 30000, max {MAX_WAIT_TIMEOUT_MS})") }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -560,7 +561,10 @@ impl Tool for JobTool {
             let id = args
                 .id
                 .ok_or_else(|| ToolError::Message("job wait requires an id".to_string()))?;
-            let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+            let timeout_ms = args
+                .timeout_ms
+                .unwrap_or(30_000)
+                .clamp(100, MAX_WAIT_TIMEOUT_MS);
             let content = self
                 .manager
                 .wait_output(id, Duration::from_millis(timeout_ms))

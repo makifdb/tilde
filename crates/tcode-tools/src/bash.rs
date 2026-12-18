@@ -18,7 +18,7 @@ use crate::minimizer::{minimize_command, normalize_terminal_text};
 use crate::sandbox::Sandbox;
 
 const MIN_TIMEOUT_MS: u64 = 100;
-const MAX_TIMEOUT_MS: u64 = 300_000;
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
 /// Total bytes retained per stream in memory: a leading window plus the tail.
 /// Anything between is dropped and replaced by an omission notice.
 const CAPTURE_LIMIT_BYTES: usize = 1024 * 1024;
@@ -71,9 +71,9 @@ impl Tool for BashTool {
 
     fn description(&self) -> &str {
         if self.jobs.is_some() {
-            "Run a foreground bash command in the workspace. Output is capped; on timeout the running command is promoted to a background job instead of being killed. timeout_ms defaults to 30000 and must be between 100 and 300000; use background: true to start a job directly."
+            "Run a foreground bash command in the workspace. Output is capped; on timeout the running command is promoted to a background job instead of being killed. timeout_ms defaults to 30000 and must be between 100 and 3600000; use background: true to start a job directly."
         } else {
-            "Run a foreground bash command in the workspace. Output is capped; the process group is killed on timeout or cancel. timeout_ms defaults to 30000 and must be between 100 and 300000."
+            "Run a foreground bash command in the workspace. Output is capped; the process group is killed on timeout or cancel. timeout_ms defaults to 30000 and must be between 100 and 3600000."
         }
     }
 
@@ -90,16 +90,16 @@ impl Tool for BashTool {
                 "Use bash for builds, tests, git, package commands, and other terminal work. Prefer read/grep/glob/index for code inspection; large shell output burns context.",
                 "Prefer edit/write for source changes so diffs are reviewable and tracked.",
                 "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
-                "Foreground commands time out after timeout_ms (default 30000, max 300000).",
+                "Foreground commands time out after timeout_ms (default 30000, max 3600000).",
             ]
         }
     }
 
     fn schema(&self) -> Value {
         let timeout_description = if self.jobs.is_some() {
-            "Timeout in milliseconds (default 30000, max 300000); a command still running at the deadline continues as a background job"
+            "Timeout in milliseconds (default 30000, max 3600000); a command still running at the deadline continues as a background job"
         } else {
-            "Timeout in milliseconds (default 30000, max 300000)"
+            "Timeout in milliseconds (default 30000, max 3600000)"
         };
         let mut properties = json!({
             "command": { "type": "string" },
@@ -753,20 +753,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_above_schema_max_is_rejected() {
+    async fn timeout_between_old_and_new_max_is_accepted() {
         let tool = BashTool::new(None);
         let ctx = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
-        let error = tool
+        let output = tool
             .execute(
                 &ctx,
                 json!({ "command": "true", "timeout_ms": 900_000 }),
                 CancellationToken::new(),
             )
             .await
+            .unwrap();
+        assert!(output.summary.contains("bash exit 0"), "{}", output.summary);
+    }
+
+    #[tokio::test]
+    async fn timeout_above_schema_max_is_rejected() {
+        let tool = BashTool::new(None);
+        let ctx = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+        let error = tool
+            .execute(
+                &ctx,
+                json!({ "command": "true", "timeout_ms": MAX_TIMEOUT_MS + 1 }),
+                CancellationToken::new(),
+            )
+            .await
             .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("timeout_ms"), "{message}");
-        assert!(message.contains("got 900000"), "{message}");
+        assert!(
+            message.contains(&format!("got {}", MAX_TIMEOUT_MS + 1)),
+            "{message}"
+        );
     }
 
     #[tokio::test]
