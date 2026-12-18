@@ -23,7 +23,7 @@ use crate::tasks::{
 };
 
 const CHILD_ROLE: &str = "You are a read-only explorer subagent. Use only the provided read-only tools. Never modify files, run shell commands, or ask the user questions. Inspect the workspace and return concise findings with file paths and line numbers. State assumptions when the task is ambiguous.";
-const WORKER_ROLE: &str = "You are a write-capable worker subagent sharing this workspace with the coordinator and other agents. Read files before editing them, edit only files inside your assigned scope, and never modify protected project, build or CI files. Other agents may change files you read: if a workspace notice arrives or an edit fails because the file changed, re-read before retrying. You may run safe build, test and lint commands with bash, but never spawn more agents or ask the user questions. Return concise findings and list the files you changed.";
+const WORKER_ROLE: &str = "You are a write-capable worker subagent sharing this workspace with the coordinator and other agents. Edit only files inside your assigned scope, and never modify protected project, build or CI files. If a workspace notice reports a peer change, check the current file before editing. You may run safe build, test and lint commands with bash, but never spawn more agents or ask the user questions. Return concise findings and list the files you changed.";
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -6,8 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::post_edit_diagnostics;
 use crate::helpers::{
-    display_relative, format_change_diff, lock_file, lossy, parse_args, record_read,
-    verify_full_read, write_atomic,
+    display_relative, format_change_diff, lock_file, lossy, parse_args, read_bytes, write_atomic,
 };
 
 const WRITE_DIFF_MAX_LINES: usize = 60;
@@ -28,11 +27,11 @@ impl Tool for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create or replace a file, creating missing parent directories. Existing files must be read in full first and must not have changed."
+        "Create or replace a file, creating missing parent directories."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
-        &["Use write only for new files or complete rewrites of files you have read in full; prefer edit for targeted changes. Missing parent directories are created automatically."]
+        &["Use write only for new files or complete rewrites; prefer edit for targeted changes. Missing parent directories are created automatically."]
     }
 
     fn schema(&self) -> Value {
@@ -61,7 +60,7 @@ impl Tool for WriteTool {
         let path = ctx.resolve(&args.path, true)?;
         let _lock = lock_file(&path).await;
         let previous = if path.exists() {
-            Some(verify_full_read(ctx, &path)?)
+            Some(read_bytes(&path)?)
         } else {
             None
         };
@@ -71,7 +70,6 @@ impl Tool for WriteTool {
                 .map_err(|error| ToolError::Message(format!("{}: {error}", parent.display())))?;
         }
         write_atomic(&path, args.content.as_bytes())?;
-        record_read(ctx, &path, args.content.as_bytes())?;
         ctx.record_workspace_write(&path, FileOp::Write, None);
 
         let mut content = format!(

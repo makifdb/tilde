@@ -8,7 +8,7 @@ use tcode_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::helpers::{cap_body, display_relative, is_binary, parse_args, record_read_range_hashed};
+use crate::helpers::{cap_body, display_relative, is_binary, parse_args};
 
 #[derive(Debug, Deserialize)]
 struct ReadArgs {
@@ -28,7 +28,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a UTF-8 text file, a blob://<hash> handle, an image (PNG/JPEG/WebP/GIF) or a PDF document, returned as an attachment. Text supports optional 1-based line offset/limit; a full read unlocks write, while edit reads fresh file content itself."
+        "Read a UTF-8 text file, a blob://<hash> handle, an image (PNG/JPEG/WebP/GIF) or a PDF document, returned as an attachment. Text supports optional 1-based line offset/limit."
     }
 
     fn prompt_guidelines(&self) -> &'static [&'static str] {
@@ -153,18 +153,7 @@ impl Tool for ReadTool {
         };
         let shown_end = offset + shown;
         let whole_file = offset == 0 && shown_end == total;
-        // An empty file shows zero lines but still counts as read so write can
-        // fill it without a second read.
         if (shown > 0 || total == 0) && !is_blob {
-            record_read_range_hashed(
-                ctx,
-                &path,
-                scan.total_bytes,
-                scan.hash,
-                total,
-                offset,
-                shown_end,
-            )?;
             ctx.record_workspace_read(&path, Some((offset, shown_end)));
         }
         let trailer = if shown == 0 {
@@ -203,13 +192,11 @@ impl Tool for ReadTool {
 
 struct TextScan {
     total_lines: usize,
-    total_bytes: u64,
-    hash: String,
     selected: Vec<String>,
 }
 
-/// Streams the file a line at a time: validates UTF-8, counts every line and
-/// hashes the whole content while retaining only the requested line window.
+/// Streams the file a line at a time: validates UTF-8 and counts every line
+/// while retaining only the requested line window.
 fn scan_text_file(
     path: &std::path::Path,
     display: &str,
@@ -230,10 +217,8 @@ fn scan_text_file(
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(|error| ToolError::Message(format!("{}: {error}", path.display())))?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = blake3::Hasher::new();
     let mut line = Vec::new();
     let mut line_start: u64 = 0;
-    let mut total_bytes: u64 = 0;
     let mut total_lines: usize = 0;
     let mut selected = Vec::new();
     loop {
@@ -244,7 +229,6 @@ fn scan_text_file(
         if read == 0 {
             break;
         }
-        hasher.update(&line);
         let mut content = line.as_slice();
         if let Some(stripped) = content.strip_suffix(b"\n") {
             content = stripped.strip_suffix(b"\r").unwrap_or(stripped);
@@ -259,13 +243,10 @@ fn scan_text_file(
             selected.push(text.to_string());
         }
         total_lines += 1;
-        total_bytes += read as u64;
-        line_start = total_bytes;
+        line_start += read as u64;
     }
     Ok(TextScan {
         total_lines,
-        total_bytes,
-        hash: hasher.finalize().to_hex().to_string(),
         selected,
     })
 }

@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::post_edit_diagnostics;
 use crate::helpers::{
-    display_relative, format_change_diff, lock_file, lossy, parse_args, read_bytes, record_read,
-    utf8, write_atomic,
+    display_relative, format_change_diff, lock_file, lossy, parse_args, read_bytes, utf8,
+    write_atomic,
 };
 
 const EDIT_DIFF_MAX_LINES: usize = 120;
@@ -104,7 +104,7 @@ impl Tool for EditTool {
         let mut loose = false;
         let mut indent_loose = false;
         let mut punctuation_loose = false;
-        for edit in &args.edits {
+        for (index, edit) in args.edits.iter().enumerate() {
             if edit.old_text.is_empty() {
                 return Err(ToolError::Message("oldText must not be empty".to_string()));
             }
@@ -116,26 +116,27 @@ impl Tool for EditTool {
                 MatchTier::Punctuation => punctuation_loose = true,
                 MatchTier::Exact => {}
             }
-            spans.push((start, end, edit.new_text.clone()));
+            spans.push((start, end, edit.new_text.clone(), index));
         }
-        spans.sort_by_key(|(start, _, _)| *start);
+        spans.sort_by_key(|(start, _, _, _)| *start);
         for pair in spans.windows(2) {
             if pair[0].1 > pair[1].0 {
-                return Err(ToolError::Message(
-                    "edits overlap in the original file".to_string(),
-                ));
+                return Err(ToolError::Message(format!(
+                    "edits[{}] and edits[{}] overlap in {display}. Merge them into one edit or target disjoint regions.",
+                    pair[0].3, pair[1].3
+                )));
             }
         }
         let wanted: Vec<(usize, usize)> = spans
             .iter()
-            .map(|(start, end, _)| lines.span(*start, *end))
+            .map(|(start, end, _, _)| lines.span(*start, *end))
             .collect();
 
         // Splice replacements back into the original bytes so unchanged lines
         // keep their original line endings instead of being rewritten globally.
         let mut output = String::with_capacity(text.len());
         let mut cursor = 0usize;
-        for (start, end, replacement) in &spans {
+        for (start, end, replacement, _) in &spans {
             let start = original_offsets[*start];
             let end = original_offsets[*end];
             output.push_str(&text[cursor..start]);
@@ -157,7 +158,6 @@ impl Tool for EditTool {
                     (left_start.min(right_start), left_end.max(right_end))
                 });
         write_atomic(&path, &bytes)?;
-        record_read(ctx, &path, &bytes)?;
         ctx.record_workspace_write(&path, FileOp::Edit, changed_lines);
 
         let before = lossy(&original_bytes);

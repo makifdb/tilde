@@ -80,15 +80,15 @@ impl Tool for BashTool {
     fn prompt_guidelines(&self) -> &'static [&'static str] {
         if self.jobs.is_some() {
             &[
-                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read.",
-                "Do not edit source files with shell commands (sed, python heredocs, patches); prefer edit/write so changes are tracked and diffs are reviewable.",
+                "Use bash for builds, tests, git, package commands, and other terminal work. Prefer read/grep/glob/index for code inspection; large shell output burns context.",
+                "Prefer edit/write for source changes so diffs are reviewable and tracked.",
                 "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
                 "Prefer foreground commands. A foreground command that exceeds timeout_ms continues as a background job; use job action output or wait to read its progress, and job_kill to stop it. Do not rerun a promoted command; use job wait instead of sleep loops.",
             ]
         } else {
             &[
-                "Use bash for builds, tests, git, package commands, and other terminal work. Use read/grep/glob/index to inspect code, not shell cat/sed/grep/awk/head/tail/ls; shell inspection is not tracked as a read.",
-                "Do not edit source files with shell commands (sed, python heredocs, patches); prefer edit/write so changes are tracked and diffs are reviewable.",
+                "Use bash for builds, tests, git, package commands, and other terminal work. Prefer read/grep/glob/index for code inspection; large shell output burns context.",
+                "Prefer edit/write for source changes so diffs are reviewable and tracked.",
                 "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
                 "Foreground commands time out after timeout_ms (default 30000, max 300000).",
             ]

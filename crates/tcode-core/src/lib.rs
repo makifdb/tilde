@@ -94,8 +94,8 @@ pub use session::{
 pub use shell::{sed_script_writes, split_shell_segments, ShellWord};
 pub use tool::{
     coerce_tool_arguments, is_protected_path, is_protected_resolved_write, is_protected_write,
-    is_sensitive_path, parse_arguments, FileState, RiskLevel, TodoItem, TodoStatus, Tool,
-    ToolContext, ToolError, ToolOutput, ToolRegistry, ToolReview, ToolSpec, ToolTier, ToolUi,
+    is_sensitive_path, parse_arguments, RiskLevel, TodoItem, TodoStatus, Tool, ToolContext,
+    ToolError, ToolOutput, ToolRegistry, ToolReview, ToolSpec, ToolTier, ToolUi,
     SENSITIVE_PATH_FRAGMENTS,
 };
 pub use workspace::{FileOp, FileTouch, WorkspaceActivity, WriteScope};

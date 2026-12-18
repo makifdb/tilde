@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_file_read_unlocks_write() {
+    async fn empty_file_reads_as_end_of_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("empty.txt"), "").unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
@@ -218,10 +218,6 @@ mod tests {
             .collect();
         std::fs::write(dir.path().join("a.rs"), &body).unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
-        run(&read::ReadTool, &ctx, json!({"path": "a.rs"}))
-            .await
-            .unwrap();
-
         let out = run(
             &write::WriteTool,
             &ctx,
@@ -239,24 +235,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_requires_read_and_fresh_state() {
+    async fn write_overwrites_without_prior_read() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "old").unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
         let write = write::WriteTool;
-        let read = read::ReadTool;
 
-        let error = run(&write, &ctx, json!({"path": "a.txt", "content": "new"}))
+        run(&write, &ctx, json!({"path": "a.txt", "content": "new"}))
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("read"));
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "new"
+        );
 
-        run(&read, &ctx, json!({"path": "a.txt"})).await.unwrap();
         std::fs::write(dir.path().join("a.txt"), "changed outside").unwrap();
-        let error = run(&write, &ctx, json!({"path": "a.txt", "content": "new"}))
+        run(&write, &ctx, json!({"path": "a.txt", "content": "again"}))
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("changed"));
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "again"
+        );
     }
 
     #[tokio::test]
@@ -363,53 +363,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
     }
 
-    #[tokio::test]
-    async fn large_file_requires_all_chunks_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = (0..2500)
-            .map(|index| format!("line {index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(dir.path().join("large.txt"), &body).unwrap();
-        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
-
-        run(
-            &read::ReadTool,
-            &ctx,
-            json!({"path": "large.txt", "limit": 2000}),
-        )
-        .await
-        .unwrap();
-        let error = run(
-            &write::WriteTool,
-            &ctx,
-            json!({"path": "large.txt", "content": "short"}),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("rest of"), "{error}");
-        assert!(error.to_string().contains("2001-2500"), "{error}");
-
-        run(
-            &read::ReadTool,
-            &ctx,
-            json!({"path": "large.txt", "offset": 2001, "limit": 2000}),
-        )
-        .await
-        .unwrap();
-        run(
-            &write::WriteTool,
-            &ctx,
-            json!({"path": "large.txt", "content": "short"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("large.txt")).unwrap(),
-            "short"
-        );
-    }
-
     /// Offset advertised by the read trailer for continuing a capped read.
     fn next_offset(out: &tcode_core::ToolOutput) -> Option<usize> {
         let rest = out.trailer.split("continue with offset ").nth(1)?;
@@ -417,11 +370,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn byte_capped_reads_report_next_offset_and_count_as_read() {
+    async fn byte_capped_reads_report_next_offset() {
         let dir = tempfile::tempdir().unwrap();
         // 2000 lines of this width overflow the default 48 KiB budget, so
-        // every chunk of the default window gets capped by bytes before it is
-        // recorded.
+        // every chunk of the default window gets capped by bytes.
         let body = (0..3000)
             .map(|index| format!("line {index} {}", "x".repeat(40)))
             .collect::<Vec<_>>()
@@ -459,7 +411,7 @@ mod tests {
         assert!(spilled, "capped read pages should spill their window");
         assert_eq!(reads, 4);
 
-        // Every chunk was capped, yet the file now counts as fully read.
+        // Every chunk was capped, yet the tail stays editable.
         run(
             &edit::EditTool,
             &ctx,
@@ -493,6 +445,32 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_edits_report_both_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha beta\n").unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        let error = run(
+            &edit::EditTool,
+            &ctx,
+            json!({
+                "path": "a.txt",
+                "edits": [
+                    {"oldText": "alpha", "newText": "A"},
+                    {"oldText": "alpha beta", "newText": "X"}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("edits[0] and edits[1] overlap"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "alpha beta\n"
+        );
     }
 
     #[tokio::test]

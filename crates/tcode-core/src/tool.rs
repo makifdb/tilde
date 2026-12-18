@@ -244,17 +244,6 @@ pub trait Tool: Send + Sync {
     ) -> Result<ToolOutput, ToolError>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileState {
-    pub len: u64,
-    pub modified: Option<SystemTime>,
-    /// blake3 hex digest of the bytes the model saw.
-    pub hash: String,
-    pub line_count: usize,
-    /// Half-open line ranges the model has actually seen.
-    pub covered: Vec<(usize, usize)>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
@@ -272,7 +261,6 @@ pub struct TodoItem {
 
 #[derive(Debug, Default)]
 pub struct ToolState {
-    pub files: HashMap<PathBuf, FileState>,
     pub todos: Vec<TodoItem>,
     pub next_todo_id: u32,
 }
@@ -1401,9 +1389,7 @@ impl ToolContext {
 
     /// Creates an isolated agent context in the same workspace:
     /// - shares undo snapshots, so the coordinator's `/undo` restores worker writes;
-    /// - shares the file-activity tracker for peer notices and stale-edit hints;
-    /// - starts with fresh read coverage, so a worker cannot write a file another
-    ///   agent changed after the worker read it.
+    /// - shares the file-activity tracker for peer notices.
     pub fn child_context(&self, agent: impl Into<String>) -> Self {
         Self {
             cwd: self.cwd.clone(),

@@ -2430,15 +2430,15 @@ impl Agent {
     }
 
     /// Surfaces peer file changes recorded by the shared workspace tracker.
-    /// Notices arrive between tool turns so the model can re-read before
-    /// editing, matching the optimistic coordination used by other agents.
+    /// Notices arrive between tool turns so the model can account for them
+    /// while working, matching the optimistic coordination used by other agents.
     fn inject_workspace_notices(&mut self) {
         let notices = self.tool_context.take_workspace_notices();
         if notices.is_empty() {
             return;
         }
         let body = format!(
-            "[workspace notice]\n{}\nRe-read changed files before editing; keep going with your assigned task.",
+            "[workspace notice]\n{}\nTake changed files into account before editing; keep going with your assigned task.",
             notices.join("\n")
         );
         self.emit(AgentEvent::Notice {

@@ -361,10 +361,10 @@ fn catastrophic_reason(command: &str) -> Option<String> {
             return Some(format!("catastrophic command: {token}"));
         }
     }
-    if first_word_is(&lower, "dd") && lower.contains("of=/dev/") {
+    if dd_writes_block_device(command) {
         return Some("dd to a block device".to_string());
     }
-    if raw_catastrophic_rm(&lower) {
+    if raw_catastrophic_rm(command) {
         return Some("recursive delete of a protected root".to_string());
     }
     if lower.contains("> /dev/sd")
@@ -373,10 +373,10 @@ fn catastrophic_reason(command: &str) -> Option<String> {
     {
         return Some("redirect to a block device".to_string());
     }
-    if lower.contains("chmod -r 777 /") || lower.contains("chown -r") && lower.contains(" / ") {
+    if recursive_permission_root(command) {
         return Some("recursive permission/ownership change at root".to_string());
     }
-    if lower.contains("git clean -fdx /") {
+    if git_clean_root(command) {
         return Some("git clean of root".to_string());
     }
     if destructive_sensitive_target(&normalized) {
@@ -403,9 +403,119 @@ fn first_word_is(command: &str, word: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Token-level scan for a recursive `rm` aimed at a protected root. Covers
-/// heredocs and nested shells (`bash -c '...'`) where the AST walk only sees
-/// the outer command.
+fn dd_writes_block_device(command: &str) -> bool {
+    for words in split_shell_segments(command) {
+        let index = leading_command_index(&words);
+        let Some(first) = words.get(index) else {
+            continue;
+        };
+        let name = first.text.rsplit('/').next().unwrap_or(&first.text);
+        if name != "dd" {
+            continue;
+        }
+        if words[index + 1..].iter().any(|word| {
+            word.text
+                .strip_prefix("of=")
+                .is_some_and(is_block_device_target)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_block_device_target(raw: &str) -> bool {
+    let raw = raw.trim_matches(|ch| ch == '\'' || ch == '"');
+    let Some(rest) = raw.strip_prefix("/dev/") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches('/');
+    const BLOCK_PREFIXES: &[&str] = &[
+        "sd", "disk", "rdisk", "nvme", "hd", "vd", "xvd", "mmcblk", "loop", "md", "dm-", "sr",
+        "cdrom",
+    ];
+    BLOCK_PREFIXES.iter().any(|prefix| rest.starts_with(prefix))
+}
+
+fn recursive_permission_root(command: &str) -> bool {
+    for words in split_shell_segments(command) {
+        let index = leading_command_index(&words);
+        let Some(first) = words.get(index) else {
+            continue;
+        };
+        let name = first.text.rsplit('/').next().unwrap_or(&first.text);
+        if !matches!(name, "chmod" | "chown") {
+            continue;
+        }
+        let args = &words[index + 1..];
+        let recursive = args.iter().any(|word| {
+            word.text == "--recursive"
+                || (word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && word.text.chars().skip(1).any(|ch| ch == 'R'))
+        });
+        if !recursive {
+            continue;
+        }
+        let Some(target) = args
+            .iter()
+            .rev()
+            .find(|word| !word.text.is_empty() && !word.text.starts_with('-'))
+        else {
+            continue;
+        };
+        if target.text == "/" || target.text == "/*" || is_protected_rm_target(&target.text) {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_clean_root(command: &str) -> bool {
+    for words in split_shell_segments(command) {
+        let index = leading_command_index(&words);
+        let Some(first) = words.get(index) else {
+            continue;
+        };
+        let name = first.text.rsplit('/').next().unwrap_or(&first.text);
+        if name != "git" {
+            continue;
+        }
+        let args = &words[index + 1..];
+        let Some(clean_index) = args.iter().position(|word| word.text == "clean") else {
+            continue;
+        };
+        let clean_args = &args[clean_index + 1..];
+        let has_force = clean_args.iter().any(|word| {
+            word.text == "--force"
+                || (word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && word.text.chars().skip(1).any(|ch| ch == 'f'))
+        });
+        if !has_force {
+            continue;
+        }
+        let targets: Vec<_> = clean_args
+            .iter()
+            .filter(|word| !word.text.is_empty() && !word.text.starts_with('-'))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if targets
+            .iter()
+            .any(|word| word.text == "/" || word.text == "/*" || is_protected_rm_target(&word.text))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// AST scan for a recursive `rm` aimed at a protected root. Covers heredocs,
+/// here-strings, trap actions and nested shells (`bash -c '...'`) while
+/// treating quoted text and heredoc bodies passed to non-shell commands as
+/// data. A segment-level fallback covers commands tree-sitter cannot parse.
 fn raw_catastrophic_rm(command: &str) -> bool {
     raw_catastrophic_rm_depth(command, 0)
 }
@@ -414,27 +524,75 @@ fn raw_catastrophic_rm_depth(command: &str, depth: usize) -> bool {
     if depth > 4 {
         return false;
     }
-    for words in split_shell_segments(command) {
-        let mut in_rm = false;
-        let mut recursive = false;
-        let mut dashing = false;
-        for word in &words {
-            let token = word.text.as_str();
-            if token.is_empty() {
-                continue;
-            }
-            // A quoted argument like `bash -c 'rm -rf /'` carries its own
-            // command line; scan it recursively.
-            if token.chars().any(char::is_whitespace) && raw_catastrophic_rm_depth(token, depth + 1)
-            {
+    if let Some(found) = protected_rm_in_ast(command, depth) {
+        return found;
+    }
+    split_shell_segments(command)
+        .iter()
+        .any(|words| protected_rm_in_words(words, depth))
+}
+
+fn protected_rm_in_ast(command: &str, depth: usize) -> Option<bool> {
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return None;
+    }
+    let tree = parser.parse(command, None)?;
+    Some(protected_rm_in_node(tree.root_node(), command, depth))
+}
+
+fn protected_rm_in_node(node: Node<'_>, source: &str, depth: usize) -> bool {
+    match node.kind() {
+        "command" => {
+            let words = command_words(node, source);
+            if protected_rm_in_words(&words, depth) {
                 return true;
             }
-            if !in_rm {
-                if token == "rm" || token.ends_with("/rm") {
-                    in_rm = true;
-                    recursive = false;
-                    dashing = false;
+        }
+        "heredoc_redirect" => {
+            if let Some(script) = heredoc_shell_script(node, source) {
+                if raw_catastrophic_rm_depth(&script, depth + 1) {
+                    return true;
                 }
+            }
+        }
+        "herestring_redirect" => {
+            if let Some(script) = herestring_shell_script(node, source) {
+                if raw_catastrophic_rm_depth(&script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .any(|child| protected_rm_in_node(child, source, depth))
+}
+
+fn protected_rm_in_words(words: &[ShellWord], depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let index = leading_command_index(words);
+    let Some(first_word) = words.get(index) else {
+        return false;
+    };
+    let first = first_word
+        .text
+        .rsplit('/')
+        .next()
+        .unwrap_or(&first_word.text);
+    let args = &words[index + 1..];
+    if first == "rm" {
+        let mut dashing = false;
+        let mut recursive = false;
+        for word in args {
+            let token = word.text.as_str();
+            if token.is_empty() {
                 continue;
             }
             if !dashing && token == "--" {
@@ -453,6 +611,31 @@ fn raw_catastrophic_rm_depth(command: &str, depth: usize) -> bool {
             if recursive && is_protected_rm_target(token) {
                 return true;
             }
+        }
+    }
+    if let Some(script) = shell_inline_script(first, args) {
+        if raw_catastrophic_rm_depth(&script, depth + 1) {
+            return true;
+        }
+    }
+    if first == "trap" {
+        let mut operands = true;
+        for word in args {
+            let text = word.text.as_str();
+            if text.is_empty() {
+                continue;
+            }
+            if operands && text == "--" {
+                operands = false;
+                continue;
+            }
+            if operands && text.starts_with('-') {
+                continue;
+            }
+            if raw_catastrophic_rm_depth(text, depth + 1) {
+                return true;
+            }
+            break;
         }
     }
     false
@@ -1632,6 +1815,38 @@ mod tests {
             review_command("dd if=/dev/zero of=/dev/disk0").risk,
             RiskLevel::Catastrophic
         );
+        assert_eq!(
+            review_command("dd if=/dev/zero of=/dev/null count=1").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("chmod -R 777 /tmp/foo").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("chmod -R 777 /").risk,
+            RiskLevel::Catastrophic
+        );
+        assert_eq!(
+            review_command("git clean -fdx /tmp/foo").risk,
+            RiskLevel::Confirm
+        );
+        assert_eq!(
+            review_command("git clean -fdx /").risk,
+            RiskLevel::Catastrophic
+        );
+        for command in [
+            "echo \"rm -rf /\"",
+            "grep \"rm -rf /\" src/lib.rs",
+            "git commit -m \"fix rm -rf / guard\"",
+            "cat <<'EOF'\nrm -rf /\nEOF",
+        ] {
+            assert_ne!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "quoted or heredoc text should not be catastrophic: {command}"
+            );
+        }
         assert_eq!(
             review_command(":(){ :|:& };:").risk,
             RiskLevel::Catastrophic

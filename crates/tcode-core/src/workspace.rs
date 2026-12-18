@@ -3,9 +3,8 @@
 //! Everything here is optimistic: agents never reserve files or block on each
 //! other. We record who touched which path and line range so that when one
 //! agent writes a file another agent has read, the reader receives a concise
-//! notice before its next model turn, and stale-edit errors can name the peer
-//! that changed the file. Writers are still serialized per path by the file
-//! lock plus the read-hash freshness guard in the write/edit tools.
+//! notice before its next model turn. Writers are still serialized per path
+//! by the file lock in the write/edit tools.
 //!
 //! [`WriteScope`] optionally narrows which workspace paths a worker may write
 //! or edit, letting the coordinator partition work before conflicts happen.
@@ -199,7 +198,7 @@ impl WorkspaceActivity {
                 String::new()
             };
             let message = format!(
-                "agent {agent} {} {display}{suffix} after you read it; re-read before editing",
+                "agent {agent} {} {display}{suffix} after you read it; check the current file before editing",
                 op.verb()
             );
             queue_notice(&mut inner, &reader, message);

@@ -606,8 +606,8 @@ to the new session and rebuilds `/tasks` for that session. `/resume` and
 `/new`, `/fork`, `/undo` and `/retry` start with a clean task view.
 
 Shared-workspace coordination is optimistic:
-- individual writes are serialized per path by the file lock, and every agent
-  has fresh read coverage, so a stale edit fails with `changed by agent <name>`.
+- individual writes are serialized per path by the file lock; peer changes
+  arrive as `[workspace notice]` messages.
 - `worker` accepts `scope` glob patterns (for example `["src/parser/**",
   "tests/parser.rs"]`); writes/edits outside the scope are denied before
   touching disk while reads stay unrestricted.
@@ -1029,8 +1029,7 @@ so stored tool calls remain valid.
 
 Implemented: 9 core tools + multi-language tree-sitter `index` (Rust/Python/
 TypeScript/TSX/JavaScript/Go), parallel read-only batch, approval policy + TUI dialog,
-protected writes, path jail, read-before-write hash + read coverage (write needs the
-whole file, edit only the region it changes), 1-based read offsets with a continue
+protected writes, path jail, 1-based read offsets with a continue
 hint, JSONL session/resume,
 multi-turn replay, tree-sitter bash risk review, catastrophic guard, plan mode,
 cache-stable tool specs, tree-aware checkpoint compaction, TUI diff cards,

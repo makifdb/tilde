@@ -5,7 +5,7 @@ use tcode_core::{FileOp, Tool, ToolContext, ToolError, ToolOutput, ToolReview, T
 use tcode_core::{RiskLevel, ToolTier};
 use tokio_util::sync::CancellationToken;
 
-use crate::helpers::{display_relative, parse_args, record_read, write_atomic};
+use crate::helpers::{display_relative, parse_args, write_atomic};
 
 pub const PLAN_DIR: &str = ".tcode/plans";
 pub const DEFAULT_PLAN_FILE: &str = ".tcode/plans/plan.md";
@@ -119,7 +119,6 @@ impl Tool for PlanTool {
         ctx.snapshots().snapshot_before_write(&path)?;
         let bytes = args.content.as_bytes();
         write_atomic(&path, bytes)?;
-        record_read(ctx, &path, bytes)?;
         let display = display_relative(ctx, &path);
         ctx.record_workspace_write(&path, FileOp::Write, None);
         Ok(ToolOutput::new(
