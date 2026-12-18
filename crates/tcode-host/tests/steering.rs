@@ -11,6 +11,7 @@ use tcode_core::{
     ToolTier, UserPrompt, UserPromptKind,
 };
 use tcode_host::LocalHost;
+use tcode_providers::ScriptedProvider;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -253,22 +254,27 @@ async fn dequeue_withdraws_queued_prompts_and_steers() {
             >= 2
     })
     .await;
-    let dequeued: Vec<(Option<u64>, String)> = seen
+    let dequeued: Vec<(Option<u64>, UserPromptKind, String)> = seen
         .iter()
         .filter_map(|event| match event {
             AgentEvent::PromptDequeued {
                 submission_id,
+                kind,
                 text,
                 ..
-            } => Some((*submission_id, text.clone())),
+            } => Some((*submission_id, *kind, text.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(
         dequeued,
         vec![
-            (Some(2), "queued follow-up".to_string()),
-            (Some(3), "queued steer".to_string()),
+            (
+                Some(2),
+                UserPromptKind::Prompt,
+                "queued follow-up".to_string()
+            ),
+            (Some(3), UserPromptKind::Steer, "queued steer".to_string()),
         ]
     );
 
@@ -298,6 +304,136 @@ async fn dequeue_withdraws_queued_prompts_and_steers() {
         .iter()
         .any(|event| matches!(event, AgentEvent::RunStarted)));
 
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_queue_drops_follow_ups_and_steers() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-host-steering-clear-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let started = Arc::new(Notify::new());
+    let mut registry = ToolRegistry::new();
+    registry.register(GateTool {
+        started: Arc::clone(&started),
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(GateProvider {
+        calls: AtomicUsize::new(0),
+        requests: Arc::clone(&requests),
+    });
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(registry),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(&dir, &[]).unwrap(),
+        None,
+        Vec::new(),
+    );
+
+    let mut first = UserPrompt::text("start");
+    first.submission_id = Some(1);
+    handle.prompt(first);
+    started.notified().await;
+    let mut follow_up = UserPrompt::text("follow-up");
+    follow_up.submission_id = Some(2);
+    handle.prompt(follow_up);
+    let mut steer = UserPrompt::text("steer");
+    steer.submission_id = Some(3);
+    handle.steer(steer);
+    handle.clear_queue();
+
+    let seen = wait_for_events(&mut events, |seen| {
+        seen.iter()
+            .any(|event| matches!(event, AgentEvent::QueueCleared { .. }))
+    })
+    .await;
+    let cleared = seen.iter().find_map(|event| match event {
+        AgentEvent::QueueCleared { submission_ids } => Some(submission_ids.clone()),
+        _ => None,
+    });
+    assert_eq!(cleared, Some(vec![2, 3]), "queue ids then steer ids");
+    handle.abort();
+    let seen = wait_for_events(&mut events, |seen| {
+        seen.iter()
+            .any(|event| matches!(event, AgentEvent::RunFinished { .. }))
+    })
+    .await;
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        AgentEvent::RunFinished {
+            reason: RunEnd::Aborted
+        }
+    )));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dequeue_after_delivery_emits_nothing() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-host-steering-late-dequeue-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::Text(Arc::from("done")),
+        ProviderEvent::Done {
+            stop: StopReason::Stop,
+        },
+    ]]));
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(&dir, &[]).unwrap(),
+        None,
+        Vec::new(),
+    );
+    let mut prompt = UserPrompt::text("hello");
+    prompt.submission_id = Some(5);
+    handle.prompt(prompt);
+    let seen = wait_for_events(&mut events, |seen| {
+        seen.iter().any(|event| {
+            matches!(
+                event,
+                AgentEvent::RunFinished {
+                    reason: RunEnd::Completed
+                }
+            )
+        })
+    })
+    .await;
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        AgentEvent::UserPromptDelivered {
+            submission_id: Some(5),
+            ..
+        }
+    )));
+    handle.dequeue(5);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut trailing = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        trailing.push(event);
+    }
+    assert!(!trailing
+        .iter()
+        .any(|event| matches!(event, AgentEvent::PromptDequeued { .. })));
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

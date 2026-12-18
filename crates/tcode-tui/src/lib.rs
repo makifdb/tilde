@@ -36,7 +36,7 @@ use tcode_core::{
     AttachmentBlock, CatalogOptions, CatalogSnapshot, EditDiffStyle, Message, MessageKind,
     Modality, ProviderSlot, ReviewVerdict, RiskLevel, Role, RuleEffect, RuleStore, RunEnd,
     StopReason, ToolCall, ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage, UserPrompt,
-    AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID,
+    UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID,
     INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
 };
 use tcode_host::AgentHandle;
@@ -189,6 +189,17 @@ const COMMANDS: &[CommandSpec] = &[
         category: CommandCategory::Session,
         summary: "Compact the conversation context",
         subcommands: &[],
+        hidden: false,
+    },
+    CommandSpec {
+        name: "/queue",
+        category: CommandCategory::Session,
+        summary: "List queued inputs; /queue clear drops them",
+        subcommands: &[SubcommandSpec {
+            name: "clear",
+            summary: "Drop all queued steering and follow-up inputs",
+            needs_arg: false,
+        }],
         hidden: false,
     },
     CommandSpec {
@@ -947,6 +958,8 @@ pub struct TuiConfig {
     pub show_reasoning: bool,
     /// Terminal notification when a run completes.
     pub notify: bool,
+    /// Cut an in-flight model stream when a steer arrives and re-request now.
+    pub interrupt_on_steer: bool,
     /// Diff card rendering style for `edit`/`write` tool results.
     pub edit_diff_style: EditDiffStyle,
     pub mode_state: ModeState,
@@ -2659,6 +2672,7 @@ struct App {
     last_thinking_variant: Option<String>,
     show_reasoning: bool,
     notify: bool,
+    interrupt_on_steer: bool,
     edit_diff_style: EditDiffStyle,
     provider: String,
     mode: String,
@@ -2689,6 +2703,10 @@ struct App {
     toast: Option<Toast>,
     pending_inputs: VecDeque<PendingInput>,
     pending_input_seq: u64,
+    /// Screen rects of clickable pending-band rows: `(submission_id, area)`.
+    pending_row_areas: Vec<(u64, Rect)>,
+    /// A dequeued follow-up stays a follow-up if submitted again unchanged.
+    restored_follow_up: bool,
     input: String,
     cursor: usize,
     composer_scroll: usize,
@@ -4174,6 +4192,7 @@ impl App {
             }),
             show_reasoning: config.show_reasoning,
             notify: config.notify,
+            interrupt_on_steer: config.interrupt_on_steer,
             edit_diff_style: config.edit_diff_style,
             provider: config.provider,
             mode: config.mode,
@@ -4201,6 +4220,8 @@ impl App {
             toast: None,
             pending_inputs: VecDeque::new(),
             pending_input_seq: 0,
+            pending_row_areas: Vec::new(),
+            restored_follow_up: false,
             input: String::new(),
             cursor: 0,
             composer_scroll: 0,
@@ -5137,6 +5158,7 @@ impl App {
             | AgentEvent::SessionAttached { .. }
             | AgentEvent::UserPromptDelivered { .. }
             | AgentEvent::PromptDequeued { .. }
+            | AgentEvent::QueueCleared { .. }
             | AgentEvent::Idle => {}
         }
         self.dirty = true;
@@ -5591,6 +5613,7 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
         };
         self.save_selection(&selection);
@@ -5605,6 +5628,7 @@ impl App {
             mode: Some(self.mode_state.get().label()),
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
         };
         self.save_selection(&selection);
@@ -5619,6 +5643,7 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Set(self.show_reasoning),
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
         };
         self.save_selection(&selection);
@@ -5633,6 +5658,22 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Set(self.notify),
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
+            edit_diff_style: None,
+        };
+        self.save_selection(&selection);
+    }
+
+    fn persist_interrupt_on_steer(&mut self) {
+        let selection = tcode_core::SelectionUpdate {
+            provider: None,
+            model: None,
+            variant: tcode_core::VariantUpdate::Keep,
+            thinking: tcode_core::ToggleUpdate::Keep,
+            mode: None,
+            show_reasoning: tcode_core::ToggleUpdate::Keep,
+            notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Set(self.interrupt_on_steer),
             edit_diff_style: None,
         };
         self.save_selection(&selection);
@@ -5647,6 +5688,7 @@ impl App {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: Some(self.edit_diff_style.as_str()),
         };
         self.save_selection(&selection);
@@ -5799,6 +5841,17 @@ impl App {
         self.persist_notify();
     }
 
+    fn set_interrupt_on_steer(&mut self, enabled: bool) {
+        self.interrupt_on_steer = enabled;
+        self.handle.set_interrupt_on_steer(enabled);
+        self.show_toast(format!(
+            "interrupt on steer {}",
+            if enabled { "on" } else { "off" }
+        ));
+        self.dirty = true;
+        self.persist_interrupt_on_steer();
+    }
+
     fn set_edit_diff_style(&mut self, style: EditDiffStyle) {
         if self.edit_diff_style == style {
             return;
@@ -5895,6 +5948,12 @@ impl App {
                 label: "Turn notifications".to_string(),
                 detail: if self.notify { "on" } else { "off" }.to_string(),
                 value: "toggle_notify".to_string(),
+                header: false,
+            },
+            PaletteItem {
+                label: "Interrupt stream on steer".to_string(),
+                detail: if self.interrupt_on_steer { "on" } else { "off" }.to_string(),
+                value: "toggle_interrupt_on_steer".to_string(),
                 header: false,
             },
         ]
@@ -6075,6 +6134,11 @@ impl App {
                     let enabled = !self.notify;
                     self.set_notify(enabled);
                     self.open_settings_palette(Some("toggle_notify"));
+                }
+                "toggle_interrupt_on_steer" => {
+                    let enabled = !self.interrupt_on_steer;
+                    self.set_interrupt_on_steer(enabled);
+                    self.open_settings_palette(Some("toggle_interrupt_on_steer"));
                 }
                 _ => {}
             },
@@ -6322,10 +6386,14 @@ impl App {
             }
             AgentEvent::PromptDequeued {
                 submission_id,
+                kind,
                 text,
                 attachments,
             } => {
-                self.on_prompt_dequeued(submission_id, text, attachments);
+                self.on_prompt_dequeued(submission_id, kind, text, attachments);
+            }
+            AgentEvent::QueueCleared { submission_ids } => {
+                self.on_queue_cleared(&submission_ids);
             }
             AgentEvent::RunStarted => {
                 self.active = true;
@@ -6419,6 +6487,16 @@ impl App {
                 self.message_count = self.message_count.saturating_add(1);
                 let id = call_id.to_string();
                 let Some(index) = self.tool_entries.iter().position(|tool| tool.id == id) else {
+                    self.ensure_blank();
+                    self.pending.push(TranscriptCell::Notice {
+                        text: if ok {
+                            summary
+                        } else {
+                            format!("tool error: {summary}")
+                        },
+                        style: if ok { theme::accent() } else { theme::error() },
+                        wrap: true,
+                    });
                     self.files = None;
                     self.dirty = true;
                     return;
@@ -7267,9 +7345,11 @@ impl App {
     fn on_prompt_dequeued(
         &mut self,
         submission_id: Option<u64>,
+        kind: UserPromptKind,
         text: String,
         attachments: Vec<AttachmentBlock>,
     ) {
+        let mut removed = false;
         if let Some(id) = submission_id {
             if let Some(index) = self
                 .pending_inputs
@@ -7277,11 +7357,16 @@ impl App {
                 .position(|pending| pending.submission_id == id)
             {
                 self.pending_inputs.remove(index);
+                removed = true;
             }
         } else if let Some(index) = self.pending_inputs.iter().position(|pending| {
             pending.text == text && pending.attachment_count == attachments.len()
         }) {
             self.pending_inputs.remove(index);
+            removed = true;
+        }
+        if removed {
+            self.message_count = self.message_count.saturating_sub(1);
         }
         let mut restored = text;
         if !self.input.is_empty() {
@@ -7296,7 +7381,26 @@ impl App {
         let mut combined = attachments;
         combined.extend(std::mem::take(&mut self.draft_attachments));
         self.draft_attachments = combined;
-        self.show_toast("restored queued message".to_string());
+        self.restored_follow_up = kind == UserPromptKind::Prompt;
+        self.show_toast(if self.restored_follow_up {
+            "restored follow-up · Enter queues it after the run".to_string()
+        } else {
+            "restored steering message".to_string()
+        });
+        self.dirty = true;
+    }
+
+    fn on_queue_cleared(&mut self, submission_ids: &[u64]) {
+        let before = self.pending_inputs.len();
+        self.pending_inputs
+            .retain(|pending| !submission_ids.contains(&pending.submission_id));
+        let cleared = before.saturating_sub(self.pending_inputs.len());
+        if cleared > 0 {
+            self.message_count = self.message_count.saturating_sub(cleared);
+            self.show_toast(format!("cleared {cleared} queued message(s)"));
+        } else {
+            self.show_toast("no queued messages to clear".to_string());
+        }
         self.dirty = true;
     }
 
@@ -7484,6 +7588,7 @@ impl App {
         self.composer_scroll = 0;
         self.undo.clear();
         self.input_history.reset();
+        self.restored_follow_up = false;
     }
 
     /// Clears the composer draft but keeps the undo snapshot so Ctrl+Z can
@@ -7499,6 +7604,7 @@ impl App {
         self.draft_attachments.clear();
         self.palette = None;
         self.input_history.reset();
+        self.restored_follow_up = false;
         self.dirty = true;
     }
 
@@ -8631,6 +8737,7 @@ impl App {
             return;
         }
         self.input_history.record(&text);
+        let effective_follow_up = follow_up || self.restored_follow_up;
         self.clear_input();
         let attachments = std::mem::take(&mut self.draft_attachments);
         self.transcript_scroll.reset();
@@ -8641,7 +8748,7 @@ impl App {
         let attachment_count = prompt.attachments.len();
         let was_active = self.active;
         if was_active {
-            let kind = if follow_up {
+            let kind = if effective_follow_up {
                 PendingInputKind::FollowUp
             } else {
                 PendingInputKind::Steer
@@ -8781,11 +8888,54 @@ impl App {
             .find(|label| UnicodeWidthStr::width(*label) <= usize::from(width))
     }
 
+    fn queue_command(&mut self, text: &str) {
+        let args = text.strip_prefix("/queue").unwrap_or("").trim();
+        if args == "clear" {
+            if self.pending_inputs.is_empty() {
+                self.push_local("no queued messages");
+            } else {
+                self.handle.clear_queue();
+            }
+            return;
+        }
+        if !args.is_empty() {
+            self.push_local("usage: /queue | /queue clear");
+            return;
+        }
+        if self.pending_inputs.is_empty() {
+            self.push_local("no queued messages");
+            return;
+        }
+        let mut lines = vec![format!("queued inputs: {}", self.pending_inputs.len())];
+        for (index, item) in self.pending_inputs.iter().enumerate() {
+            let label = match item.kind {
+                PendingInputKind::Steer => "steer",
+                PendingInputKind::FollowUp => "after run",
+            };
+            let preview = truncate_text(
+                &item.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                120,
+            );
+            let attachments = if item.attachment_count > 0 {
+                format!(" [+{} attachment(s)]", item.attachment_count)
+            } else {
+                String::new()
+            };
+            lines.push(format!("  {}. {label}: {preview}{attachments}", index + 1));
+        }
+        lines.push(" /queue clear drops them; Alt+Up/click restores one".to_string());
+        self.push_local(&lines.join("\n"));
+    }
+
     fn run_command(&mut self, text: &str) {
         let text = text.trim();
         self.clear_input();
         if text == "/btw" {
             self.open_btw(None);
+            return;
+        }
+        if text == "/queue" || text.starts_with("/queue ") {
+            self.queue_command(text);
             return;
         }
         if let Some(question) = text.strip_prefix("/btw ") {
@@ -10111,7 +10261,21 @@ impl App {
         }
     }
 
+    fn pending_row_at(&self, column: u16, row: u16) -> Option<u64> {
+        self.pending_row_areas.iter().find_map(|(id, area)| {
+            (column >= area.x && column < area.right() && row >= area.y && row < area.bottom())
+                .then_some(*id)
+        })
+    }
+
     fn on_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if let Some(submission_id) = self.pending_row_at(mouse.column, mouse.row) {
+                self.handle.dequeue(submission_id);
+                self.dirty = true;
+                return;
+            }
+        }
         let area = self.transcript_area;
         if area.width == 0 || area.height == 0 {
             return;
@@ -10743,7 +10907,7 @@ impl App {
                 Vec::new()
             };
             let strip_height = strip_lines.len() as u16;
-            let pending_lines = if self.pending_inputs.is_empty()
+            let pending_rows = if self.pending_inputs.is_empty()
                 || self.auth_modal.is_some()
                 || !self.pending_approvals.is_empty()
                 || self.tasks_modal.is_some()
@@ -10755,7 +10919,7 @@ impl App {
                 let budget = if area.height <= 12 { 2 } else { 4 };
                 pending_input_lines(&self.pending_inputs, area.width as usize, budget)
             };
-            let pending_height = pending_lines.len() as u16;
+            let pending_height = pending_rows.len() as u16;
             let mut constraints = vec![Constraint::Min(3), Constraint::Length(1)];
             if strip_height > 0 {
                 constraints.push(Constraint::Length(strip_height));
@@ -10859,7 +11023,25 @@ impl App {
                 frame.render_widget(Paragraph::new(Text::from(strip_lines)), strip_area);
             }
             if let Some(pending_area) = pending_area {
-                frame.render_widget(Paragraph::new(Text::from(pending_lines)), pending_area);
+                self.pending_row_areas.clear();
+                let mut lines = Vec::with_capacity(pending_rows.len());
+                for (index, (line, submission_id)) in pending_rows.into_iter().enumerate() {
+                    if let Some(id) = submission_id {
+                        self.pending_row_areas.push((
+                            id,
+                            Rect::new(
+                                pending_area.x,
+                                pending_area.y.saturating_add(index as u16),
+                                pending_area.width,
+                                1,
+                            ),
+                        ));
+                    }
+                    lines.push(line);
+                }
+                frame.render_widget(Paragraph::new(Text::from(lines)), pending_area);
+            } else {
+                self.pending_row_areas.clear();
             }
             if self.auth_modal.is_some() {
                 let spinner = self.spinner_icon();
@@ -13292,11 +13474,11 @@ fn pending_input_lines(
     pending: &VecDeque<PendingInput>,
     width: usize,
     budget: usize,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, Option<u64>)> {
     if pending.is_empty() || width < 12 || budget == 0 {
         return Vec::new();
     }
-    let hint = " Alt+Up edit \u{b7} Esc interrupt & send";
+    let hint = " Alt+Up/click edit \u{b7} Esc send now";
     let show_hint = budget >= 2;
     let item_budget = if show_hint { budget - 1 } else { budget };
     if item_budget == 0 {
@@ -13328,22 +13510,28 @@ fn pending_input_lines(
         }
         let available = width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
         let clipped = clip_line(&body, available);
-        lines.push(Line::from(vec![
-            Span::styled(prefix, style),
-            Span::styled(clipped, theme::subtle()),
-        ]));
+        lines.push((
+            Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(clipped, theme::subtle()),
+            ]),
+            Some(item.submission_id),
+        ));
     }
     if shown < total && lines.len() < item_budget {
-        lines.push(Line::from(Span::styled(
-            format!(" \u{21b3} \u{2026} +{} more queued", total - shown),
-            theme::muted(),
-        )));
+        lines.push((
+            Line::from(Span::styled(
+                format!(" \u{21b3} \u{2026} +{} more queued", total - shown),
+                theme::muted(),
+            )),
+            None,
+        ));
     }
     if show_hint && lines.len() < budget {
-        lines.push(Line::from(Span::styled(
-            clip_line(hint, width),
-            theme::muted(),
-        )));
+        lines.push((
+            Line::from(Span::styled(clip_line(hint, width), theme::muted())),
+            None,
+        ));
     }
     lines
 }

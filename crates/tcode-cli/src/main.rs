@@ -1356,6 +1356,7 @@ async fn run(args: Args) -> Result<ExitCode, String> {
                 mode: mode.to_string(),
                 show_reasoning: loaded_config.show_reasoning().unwrap_or(true),
                 notify: loaded_config.notify().unwrap_or(true),
+                interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
                 edit_diff_style: loaded_config.edit_diff_style(),
                 mode_state: mode_state.clone(),
                 mode_editable: !args.yes,
@@ -1574,6 +1575,7 @@ async fn build_setup(
         max_cost_usd: args.max_cost_usd,
         max_wall_seconds: args.max_wall_seconds,
         hooks: loaded_config.hooks(),
+        interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
     };
     let sandbox_for_children = sandbox.clone();
     let mut tools = default_registry_with_sandbox_search_jobs(

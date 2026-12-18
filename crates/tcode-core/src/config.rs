@@ -95,6 +95,10 @@ pub struct AgentConfig {
     pub max_wall_seconds: Option<u64>,
     /// Lifecycle hooks run before/after tools and prompts.
     pub hooks: crate::hooks::HooksConfig,
+    /// Interrupt an in-flight model stream when a steering message arrives and
+    /// re-request immediately with the steer instead of waiting for the
+    /// response and its tool calls to finish.
+    pub interrupt_on_steer: bool,
 }
 
 impl Default for AgentConfig {
@@ -118,6 +122,7 @@ impl Default for AgentConfig {
             max_cost_usd: None,
             max_wall_seconds: None,
             hooks: crate::hooks::HooksConfig::default(),
+            interrupt_on_steer: false,
         }
     }
 }
@@ -190,6 +195,9 @@ pub struct FileConfig {
     /// Notify the terminal when a run completes.
     #[serde(default)]
     pub notify: Option<bool>,
+    /// Interrupt the active model stream when a steer arrives.
+    #[serde(default)]
+    pub interrupt_on_steer: Option<bool>,
     /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
@@ -357,6 +365,10 @@ impl LoadedConfig {
         self.user.notify
     }
 
+    pub fn interrupt_on_steer(&self) -> Option<bool> {
+        self.user.interrupt_on_steer
+    }
+
     pub fn edit_diff_style(&self) -> EditDiffStyle {
         self.user
             .edit_diff_style
@@ -452,6 +464,7 @@ pub struct SelectionUpdate<'a> {
     pub mode: Option<&'a str>,
     pub show_reasoning: ToggleUpdate,
     pub notify: ToggleUpdate,
+    pub interrupt_on_steer: ToggleUpdate,
     pub edit_diff_style: Option<&'a str>,
 }
 
@@ -573,6 +586,24 @@ pub fn save_user_selection(path: &Path, selection: &SelectionUpdate<'_>) -> Resu
             }
         }
     }
+    match selection.interrupt_on_steer {
+        ToggleUpdate::Keep => {}
+        ToggleUpdate::Set(interrupt_on_steer) => {
+            if doc
+                .get("interrupt_on_steer")
+                .and_then(|item| item.as_bool())
+                != Some(interrupt_on_steer)
+            {
+                doc["interrupt_on_steer"] = toml_edit::value(interrupt_on_steer);
+                changed = true;
+            }
+        }
+        ToggleUpdate::Clear => {
+            if doc.as_table_mut().remove("interrupt_on_steer").is_some() {
+                changed = true;
+            }
+        }
+    }
     if let Some(style) = selection.edit_diff_style {
         if doc.get("edit_diff_style").and_then(|item| item.as_str()) != Some(style) {
             doc["edit_diff_style"] = toml_edit::value(style);
@@ -667,6 +698,10 @@ fn sanitize_project(
     if config.notify.is_some() {
         disallowed.push("notify");
         config.notify = None;
+    }
+    if config.interrupt_on_steer.is_some() {
+        disallowed.push("interrupt_on_steer");
+        config.interrupt_on_steer = None;
     }
     if config.edit_diff_style.is_some() {
         disallowed.push("edit_diff_style");
@@ -1012,6 +1047,7 @@ command = "rm -rf /"
                 mode: Some("auto"),
                 show_reasoning: ToggleUpdate::Set(false),
                 notify: ToggleUpdate::Set(true),
+                interrupt_on_steer: ToggleUpdate::Set(true),
                 edit_diff_style: Some("gutter"),
             },
         )
@@ -1027,6 +1063,7 @@ command = "rm -rf /"
         assert_eq!(loaded.mode(), Some("auto"));
         assert_eq!(loaded.show_reasoning(), Some(false));
         assert_eq!(loaded.notify(), Some(true));
+        assert_eq!(loaded.interrupt_on_steer(), Some(true));
 
         save_user_selection(
             &user,
@@ -1038,6 +1075,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
             },
         )
@@ -1058,6 +1096,7 @@ command = "rm -rf /"
                 mode: Some("plan"),
                 show_reasoning: ToggleUpdate::Clear,
                 notify: ToggleUpdate::Clear,
+                interrupt_on_steer: ToggleUpdate::Clear,
                 edit_diff_style: Some("default"),
             },
         )
@@ -1069,6 +1108,7 @@ command = "rm -rf /"
         assert_eq!(loaded.mode(), Some("plan"));
         assert_eq!(loaded.show_reasoning(), None);
         assert_eq!(loaded.notify(), None);
+        assert_eq!(loaded.interrupt_on_steer(), None);
         assert_eq!(
             loaded.model(None, "deepseek").as_deref(),
             Some("deepseek-pro")
@@ -1078,6 +1118,7 @@ command = "rm -rf /"
         assert!(!text.contains("thinking"), "{text}");
         assert!(!text.contains("show_reasoning"), "{text}");
         assert!(!text.contains("notify"), "{text}");
+        assert!(!text.contains("interrupt_on_steer"), "{text}");
         assert!(text.contains("mode = \"plan\""), "{text}");
         assert!(text.contains("edit_diff_style = \"default\""), "{text}");
         #[cfg(unix)]
@@ -1115,6 +1156,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
             },
         )
@@ -1149,6 +1191,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
             },
         )
@@ -1175,6 +1218,7 @@ command = "rm -rf /"
                 mode: None,
                 show_reasoning: ToggleUpdate::Keep,
                 notify: ToggleUpdate::Keep,
+                interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
             },
         )

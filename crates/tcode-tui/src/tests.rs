@@ -785,6 +785,7 @@ fn command_palette_filters_and_keeps_models_single() {
             "/btw",
             "/rename",
             "/compact",
+            "/queue",
             "/export",
             "/copy",
             "/init",
@@ -906,6 +907,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         mode: "manual".to_string(),
         show_reasoning: true,
         notify: true,
+        interrupt_on_steer: false,
         edit_diff_style: tcode_core::EditDiffStyle::Current,
         mode_state: ModeState::new(ApprovalMode::Manual),
         mode_editable: false,
@@ -4549,6 +4551,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             mode: "manual".to_string(),
             show_reasoning: true,
             notify: true,
+            interrupt_on_steer: false,
             edit_diff_style: tcode_core::EditDiffStyle::Current,
             mode_state: ModeState::new(ApprovalMode::Manual),
             mode_editable: false,
@@ -5514,7 +5517,7 @@ async fn submitting_while_active_stages_pending_input_above_composer() {
         "{screen:?}"
     );
     assert!(
-        screen.iter().any(|row| row.contains("Alt+Up edit")),
+        screen.iter().any(|row| row.contains("Alt+Up/click edit")),
         "{screen:?}"
     );
 
@@ -5530,7 +5533,7 @@ async fn submitting_while_active_stages_pending_input_above_composer() {
     assert!(cells_contain_text(&app.live_cells, "steer the run"));
     let screen = render_screen(&mut app, 80, 20);
     assert!(
-        !screen.iter().any(|row| row.contains("Alt+Up edit")),
+        !screen.iter().any(|row| row.contains("Alt+Up/click edit")),
         "{screen:?}"
     );
     assert!(
@@ -5570,6 +5573,7 @@ async fn dequeue_restores_queued_prompt_and_attachments_to_composer() {
     let attachment = tiny_attachment("shot.png");
     app.on_event(AgentEvent::PromptDequeued {
         submission_id: Some(id),
+        kind: UserPromptKind::Prompt,
         text: "queued first".to_string(),
         attachments: vec![attachment],
     });
@@ -5578,10 +5582,184 @@ async fn dequeue_restores_queued_prompt_and_attachments_to_composer() {
     assert_eq!(app.input, "queued first\n\ndraft in progress");
     assert_eq!(app.cursor, app.input.len());
     assert_eq!(app.draft_attachments.len(), 1);
+    assert!(app.restored_follow_up);
     assert!(app
         .toast
         .as_ref()
-        .is_some_and(|toast| toast.text.contains("restored queued message")));
+        .is_some_and(|toast| toast.text.contains("restored follow-up")));
+}
+
+#[tokio::test]
+async fn dequeued_follow_up_submits_as_follow_up_again() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("after the run");
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    let id = app.pending_inputs.back().expect("pending").submission_id;
+    assert_eq!(
+        app.pending_inputs.back().expect("pending").kind,
+        PendingInputKind::FollowUp
+    );
+    app.on_event(AgentEvent::PromptDequeued {
+        submission_id: Some(id),
+        kind: UserPromptKind::Prompt,
+        text: "after the run".to_string(),
+        attachments: Vec::new(),
+    });
+    app.commit_pending();
+    assert_eq!(app.input, "after the run");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        app.pending_inputs.back().expect("pending").kind,
+        PendingInputKind::FollowUp
+    );
+}
+
+#[tokio::test]
+async fn clicking_pending_row_targets_its_submission() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("first queued");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    app.insert_text("second queued");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let _ = render_screen(&mut app, 80, 20);
+    assert_eq!(app.pending_row_areas.len(), 2);
+    let (first_id, first_area) = app.pending_row_areas[0];
+    assert_eq!(
+        app.pending_row_at(first_area.x + 1, first_area.y),
+        Some(first_id)
+    );
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: first_area.x + 1,
+        row: first_area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.selection.is_none());
+}
+
+#[tokio::test]
+async fn queue_command_lists_and_clears_pending_inputs() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("first steer");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    app.insert_text("second follow-up");
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    let ids: Vec<u64> = app
+        .pending_inputs
+        .iter()
+        .map(|item| item.submission_id)
+        .collect();
+
+    app.run_command("/queue");
+    let listing = last_notice_text(&app).expect("queue listing");
+    assert!(listing.contains("queued inputs: 2"), "{listing}");
+    assert!(listing.contains("steer: first steer"), "{listing}");
+    assert!(listing.contains("after run: second follow-up"), "{listing}");
+
+    app.commit_pending();
+    app.run_command("/queue clear");
+    app.on_event(AgentEvent::QueueCleared {
+        submission_ids: ids,
+    });
+    assert!(app.pending_inputs.is_empty());
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.text.contains("cleared 2 queued")));
+}
+
+#[tokio::test]
+async fn orphan_tool_finished_renders_error_notice() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::ToolFinished {
+        call_id: Arc::from("missing_call"),
+        ok: false,
+        summary: "blocked: catastrophic command".to_string(),
+        duration_ms: 0,
+        usage: None,
+        ui: None,
+        attachment_modalities: Vec::new(),
+    });
+    app.commit_pending();
+    let notice = last_notice_text(&app).expect("error notice");
+    assert!(notice.contains("blocked: catastrophic command"), "{notice}");
+}
+
+#[tokio::test]
+async fn background_result_delivery_renders_as_notice() {
+    let mut app = offline_test_app().await;
+    let synthetic =
+        "[background-task-result]\nBackground subagent task #1 completed.\n[/background-task-result]";
+    app.on_event(AgentEvent::UserPromptDelivered {
+        submission_id: None,
+        kind: UserPromptKind::Prompt,
+        text: synthetic.to_string(),
+        attachments: Vec::new(),
+    });
+    app.commit_pending();
+    assert!(cells_contain_text(&app.live_cells, synthetic));
+    assert!(first_user_cell(&app.live_cells).is_none());
+}
+
+#[tokio::test]
+async fn session_change_clears_pending_inputs() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("queued");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.pending_inputs.len(), 1);
+    app.on_event(AgentEvent::SessionChanged {
+        reason: "resume".to_string(),
+        path: None,
+        title: None,
+        variant: None,
+        messages: Vec::new(),
+        subagent_usage: Usage::default(),
+    });
+    assert!(app.pending_inputs.is_empty());
+}
+
+#[tokio::test]
+async fn interrupt_on_steer_setting_toggles_and_persists() {
+    let path = temp_config_file("interrupt-on-steer");
+    let mut app = auth_test_app(None);
+    app.config_path = Some(path.clone());
+    assert!(!app.interrupt_on_steer);
+    assert!(app
+        .settings_items()
+        .iter()
+        .any(|item| { item.value == "toggle_interrupt_on_steer" && item.detail == "off" }));
+    app.set_interrupt_on_steer(true);
+    assert!(app.interrupt_on_steer);
+    assert!(app
+        .settings_items()
+        .iter()
+        .any(|item| item.value == "toggle_interrupt_on_steer" && item.detail == "on"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("interrupt_on_steer = true"), "{text}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[tokio::test]
@@ -7191,6 +7369,7 @@ async fn model_selection_persists_provider_model_and_variant() {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
         },
     )
@@ -7255,6 +7434,7 @@ async fn session_restore_and_catalog_clear_do_not_persist_selection() {
             mode: None,
             show_reasoning: tcode_core::ToggleUpdate::Keep,
             notify: tcode_core::ToggleUpdate::Keep,
+            interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
         },
     )

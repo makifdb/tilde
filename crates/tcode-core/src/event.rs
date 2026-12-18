@@ -109,9 +109,15 @@ pub enum AgentEvent {
     PromptDequeued {
         #[serde(default)]
         submission_id: Option<u64>,
+        kind: UserPromptKind,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentBlock>,
+    },
+    /// Emitted after `/queue clear` removed queued user submissions.
+    QueueCleared {
+        #[serde(default)]
+        submission_ids: Vec<u64>,
     },
     /// Emitted in response to a host idle probe after all queued prompts and
     /// synthetic background deliveries have drained.

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tcode_core::agent::{normalized_messages, Agent};
 use tcode_core::approval::Approver;
 use tcode_core::config::AgentConfig;
-use tcode_core::event::{AgentEvent, RunEnd};
+use tcode_core::event::{AgentEvent, RunEnd, UserPromptKind};
 use tcode_core::message::{conversation_usage, Message, Role, Usage, UserPrompt};
 use tcode_core::output::tool_output_usage;
 use tcode_core::provider::Provider;
@@ -45,6 +45,10 @@ enum AgentCommand {
     },
     SetModel(String),
     SetReasoningEffort(Option<String>),
+    SetInterruptOnSteer(bool),
+    /// Removes all queued user submissions (follow-ups and steers) without
+    /// restoring them to the editor.
+    ClearQueue,
     NewSession,
     Undo,
     Resume(PathBuf),
@@ -340,6 +344,15 @@ impl AgentHandle {
         let _ = self.tx.send(AgentCommand::SetReasoningEffort(effort));
     }
 
+    pub fn set_interrupt_on_steer(&self, enabled: bool) {
+        let _ = self.tx.send(AgentCommand::SetInterruptOnSteer(enabled));
+    }
+
+    /// Drops all queued user submissions (follow-ups and steers).
+    pub fn clear_queue(&self) {
+        let _ = self.tx.send(AgentCommand::ClearQueue);
+    }
+
     pub fn new_session(&self) {
         let _ = self.tx.send(AgentCommand::NewSession);
     }
@@ -597,7 +610,6 @@ async fn run_loop(
             let outcome = run_prompt(
                 &mut agent,
                 queued.prompt,
-                synthetic,
                 &steering,
                 &mut commands,
                 &mut queue,
@@ -689,12 +701,23 @@ async fn run_loop(
             }
             Some(AgentCommand::Abort) => {}
             Some(AgentCommand::Dequeue { submission_id }) => {
-                if let Some(prompt) = dequeue_submission(submission_id, &mut queue, &steering) {
-                    emit_prompt_dequeued(&event_tx, submission_id, &prompt);
+                if let Some((prompt, kind)) =
+                    dequeue_submission(submission_id, &mut queue, &steering)
+                {
+                    emit_prompt_dequeued(&event_tx, submission_id, kind, &prompt);
                 }
+            }
+            Some(AgentCommand::ClearQueue) => {
+                let cleared = clear_queued_submissions(&mut queue, &steering);
+                let _ = event_tx.send(AgentEvent::QueueCleared {
+                    submission_ids: cleared,
+                });
             }
             Some(AgentCommand::SetModel(model)) => agent.set_model(model),
             Some(AgentCommand::SetReasoningEffort(effort)) => agent.set_reasoning_effort(effort),
+            Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
+                agent.set_interrupt_on_steer(enabled)
+            }
             Some(AgentCommand::NewSession) if lazy_session => {
                 clear_steering(&steering);
                 pending_new_session =
@@ -821,7 +844,6 @@ async fn run_loop(
 async fn run_prompt(
     agent: &mut Agent,
     prompt: UserPrompt,
-    synthetic: bool,
     steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
     commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
     queue: &mut VecDeque<QueuedPrompt>,
@@ -831,7 +853,8 @@ async fn run_prompt(
     btw: &mut BtwHost,
 ) -> PromptOutcome {
     let cancel = CancellationToken::new();
-    let run = agent.run_user_with_display(prompt, !synthetic, cancel.clone());
+    let interrupt_flag = agent.interrupt_on_steer_flag();
+    let run = agent.run_user(prompt, cancel.clone());
     tokio::pin!(run);
     let mut pending_model = None;
     let mut pending_effort = None;
@@ -880,12 +903,23 @@ async fn run_prompt(
                 | Some(AgentCommand::SetSessionSwitchHook(_)) => {}
                 Some(AgentCommand::Abort) => cancel.cancel(),
                 Some(AgentCommand::Dequeue { submission_id }) => {
-                    if let Some(prompt) = dequeue_submission(submission_id, queue, steering) {
-                        emit_prompt_dequeued(events, submission_id, &prompt);
+                    if let Some((prompt, kind)) =
+                        dequeue_submission(submission_id, queue, steering)
+                    {
+                        emit_prompt_dequeued(events, submission_id, kind, &prompt);
                     }
+                }
+                Some(AgentCommand::ClearQueue) => {
+                    let cleared = clear_queued_submissions(queue, steering);
+                    let _ = events.send(AgentEvent::QueueCleared {
+                        submission_ids: cleared,
+                    });
                 }
                 Some(AgentCommand::SetModel(model)) => pending_model = Some(model),
                 Some(AgentCommand::SetReasoningEffort(effort)) => pending_effort = Some(effort),
+                Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
+                    interrupt_flag.store(enabled, std::sync::atomic::Ordering::Relaxed)
+                }
                 Some(AgentCommand::HistoryPage {
                     request_id,
                     end_index,
@@ -1034,27 +1068,59 @@ fn dequeue_submission(
     submission_id: u64,
     queue: &mut VecDeque<QueuedPrompt>,
     steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
-) -> Option<UserPrompt> {
+) -> Option<(UserPrompt, UserPromptKind)> {
     if let Some(index) = queue
         .iter()
         .position(|queued| !queued.synthetic && queued.prompt.submission_id == Some(submission_id))
     {
-        return queue.remove(index).map(|queued| queued.prompt);
+        return queue
+            .remove(index)
+            .map(|queued| (queued.prompt, UserPromptKind::Prompt));
     }
     let mut pending = steering.lock().ok()?;
     let index = pending
         .iter()
         .position(|prompt| prompt.submission_id == Some(submission_id))?;
-    pending.remove(index)
+    pending
+        .remove(index)
+        .map(|prompt| (prompt, UserPromptKind::Steer))
+}
+
+fn clear_queued_submissions(
+    queue: &mut VecDeque<QueuedPrompt>,
+    steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
+) -> Vec<u64> {
+    let mut cleared = Vec::new();
+    queue.retain(|queued| {
+        if !queued.synthetic {
+            if let Some(id) = queued.prompt.submission_id {
+                cleared.push(id);
+                return false;
+            }
+        }
+        true
+    });
+    if let Ok(mut pending) = steering.lock() {
+        pending.retain(|prompt| {
+            if let Some(id) = prompt.submission_id {
+                cleared.push(id);
+                return false;
+            }
+            true
+        });
+    }
+    cleared
 }
 
 fn emit_prompt_dequeued(
     events: &mpsc::UnboundedSender<AgentEvent>,
     submission_id: u64,
+    kind: UserPromptKind,
     prompt: &UserPrompt,
 ) {
     let _ = events.send(AgentEvent::PromptDequeued {
         submission_id: Some(submission_id),
+        kind,
         text: prompt.text.clone(),
         attachments: prompt.attachments.clone(),
     });

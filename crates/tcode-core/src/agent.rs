@@ -22,6 +22,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
@@ -105,6 +106,9 @@ pub struct Agent {
     events: UnboundedSender<AgentEvent>,
     session: Option<Session>,
     steering: Arc<Mutex<VecDeque<UserPrompt>>>,
+    /// Live `interrupt_on_steer` switch shared with the host so toggling the
+    /// setting affects an already-running turn.
+    interrupt_on_steer: Arc<AtomicBool>,
     budget_warned: bool,
     last_undo_restored: usize,
     last_undo_errors: Vec<String>,
@@ -142,6 +146,9 @@ struct StreamedTurn {
     usage: Usage,
     stop: StopReason,
     tool_calls: Vec<ToolCall>,
+    /// True when the stream was cut short because a steer arrived and
+    /// `interrupt_on_steer` is enabled.
+    steer_interrupt: bool,
 }
 
 struct PreparedCall {
@@ -185,6 +192,7 @@ impl Agent {
             .into_iter()
             .filter(|spec| active_tools.contains(&spec.name))
             .collect();
+        let interrupt_on_steer = Arc::new(AtomicBool::new(config.interrupt_on_steer));
         Self {
             provider,
             config,
@@ -198,6 +206,7 @@ impl Agent {
             events,
             session: None,
             steering: Arc::new(Mutex::new(VecDeque::new())),
+            interrupt_on_steer,
             budget_warned: false,
             last_undo_restored: 0,
             last_undo_errors: Vec::new(),
@@ -774,6 +783,17 @@ impl Agent {
         self.config.reasoning_effort.as_deref()
     }
 
+    /// Enables or disables cutting the active model stream when a steer arrives.
+    pub fn set_interrupt_on_steer(&mut self, enabled: bool) {
+        self.config.interrupt_on_steer = enabled;
+        self.interrupt_on_steer.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Live switch for the host to update while a run holds `&mut Agent`.
+    pub fn interrupt_on_steer_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt_on_steer)
+    }
+
     /// How many times this agent has rewritten its in-memory transcript with a
     /// compaction checkpoint. Side forks use this to decide whether their
     /// session log still contains the raw appended turns.
@@ -875,21 +895,27 @@ impl Agent {
         self.publish_messages();
     }
 
-    /// Appends a user-authored prompt and, when requested, tells UIs that it is
-    /// now part of the conversation (`display == false` for synthetic deliveries).
-    fn commit_user_prompt(&mut self, prompt: UserPrompt, kind: UserPromptKind, display: bool) {
+    /// Appends a user-authored prompt and tells UIs it is now part of the
+    /// conversation, rendered at delivery time rather than at submit time.
+    fn commit_user_prompt(&mut self, prompt: UserPrompt, kind: UserPromptKind) {
         let submission_id = prompt.submission_id;
         let text = prompt.text.clone();
         let attachments = prompt.attachments.clone();
         self.append(prompt.into_message());
-        if display {
-            self.emit(AgentEvent::UserPromptDelivered {
-                submission_id,
-                kind,
-                text,
-                attachments,
-            });
-        }
+        self.emit(AgentEvent::UserPromptDelivered {
+            submission_id,
+            kind,
+            text,
+            attachments,
+        });
+    }
+
+    /// Whether a steering message is waiting for the next safe boundary.
+    fn has_steering(&self) -> bool {
+        self.steering
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
     }
 
     /// Drains steering messages queued while the agent was running and appends
@@ -904,7 +930,7 @@ impl Agent {
             return false;
         }
         for prompt in steered {
-            self.commit_user_prompt(prompt, UserPromptKind::Steer, true);
+            self.commit_user_prompt(prompt, UserPromptKind::Steer);
         }
         true
     }
@@ -937,17 +963,6 @@ impl Agent {
         prompt: UserPrompt,
         cancel: CancellationToken,
     ) -> Result<RunEnd, ProviderError> {
-        self.run_user_with_display(prompt, true, cancel).await
-    }
-
-    /// Like [`run_user`](Self::run_user), but suppresses the UI delivery event
-    /// for host-injected synthetic prompts (background task reports).
-    pub async fn run_user_with_display(
-        &mut self,
-        prompt: UserPrompt,
-        display: bool,
-        cancel: CancellationToken,
-    ) -> Result<RunEnd, ProviderError> {
         if self.own_undo_turn {
             self.tool_context.snapshots().begin_turn();
         }
@@ -970,7 +985,7 @@ impl Agent {
             return Ok(RunEnd::Aborted);
         }
         let run_cancel = cancel.clone();
-        let result = self.run_user_inner(prompt, display, run_cancel).await;
+        let result = self.run_user_inner(prompt, run_cancel).await;
         let reason = match &result {
             Ok(end) => format!("{end:?}").to_ascii_lowercase(),
             Err(error) => format!("error: {error}"),
@@ -1014,10 +1029,9 @@ impl Agent {
     async fn run_user_inner(
         &mut self,
         prompt: UserPrompt,
-        display: bool,
         cancel: CancellationToken,
     ) -> Result<RunEnd, ProviderError> {
-        self.commit_user_prompt(prompt, UserPromptKind::Prompt, display);
+        self.commit_user_prompt(prompt, UserPromptKind::Prompt);
         self.emit(AgentEvent::RunStarted);
         self.budget_warned = false;
         let budget_started = Instant::now();
@@ -1147,12 +1161,34 @@ impl Agent {
                 usage,
                 stop,
                 tool_calls,
+                steer_interrupt,
             } = streamed;
             if usage.input > 0 {
                 // Messages are unchanged between the request and this point, so
                 // the current estimate is the one the provider just answered.
                 let request_estimate = self.estimate_tokens();
                 self.learn_estimate_calibration(request_estimate, usage.input as usize);
+            }
+            if steer_interrupt && !cancel.is_cancelled() {
+                let mut blocks = Vec::new();
+                if !reasoning.is_empty() && !text.is_empty() {
+                    blocks.push(ContentBlock::Reasoning(Arc::from(reasoning)));
+                }
+                if !text.is_empty() {
+                    blocks.push(ContentBlock::Text(Arc::from(text)));
+                }
+                if !blocks.is_empty() {
+                    self.append_timed(
+                        Message::assistant_blocks(blocks, usage, StopReason::Aborted),
+                        Some(turn_started.elapsed().as_millis() as u64),
+                    );
+                }
+                self.emit(AgentEvent::MessageCompleted {
+                    stop: StopReason::Aborted,
+                });
+                // The steer that cut the stream starts the next turn in this run.
+                self.drain_steering();
+                continue;
             }
             let tool_calls = if last_turn { Vec::new() } else { tool_calls };
             let mut blocks: Vec<ContentBlock> = Vec::new();
@@ -1362,10 +1398,31 @@ impl Agent {
         let mut calls = ToolCallAccumulator::default();
         let mut emitted = false;
         let mut saw_done = false;
+        let interrupt_on_steer = self.interrupt_on_steer.load(Ordering::Relaxed);
+        let mut steer_interrupted = false;
+        let steering = Arc::clone(&self.steering);
+        let steer_watch = async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if steering
+                    .lock()
+                    .map(|queue| !queue.is_empty())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(steer_watch);
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    stop = StopReason::Aborted;
+                    break;
+                }
+                _ = &mut steer_watch, if interrupt_on_steer && !steer_interrupted => {
+                    steer_interrupted = true;
                     stop = StopReason::Aborted;
                     break;
                 }
@@ -1402,19 +1459,24 @@ impl Agent {
                 }
             }
         }
-        if !saw_done && !cancel.is_cancelled() {
+        if !saw_done && !cancel.is_cancelled() && !steer_interrupted {
             return Err((ProviderError::StreamIncomplete, emitted));
         }
 
-        let tool_calls = calls
-            .finish()
-            .map_err(|error| (ProviderError::Other(error.to_string()), emitted))?;
+        let tool_calls = if steer_interrupted {
+            Vec::new()
+        } else {
+            calls
+                .finish()
+                .map_err(|error| (ProviderError::Other(error.to_string()), emitted))?
+        };
         Ok(StreamedTurn {
             text,
             reasoning,
             usage,
             stop,
             tool_calls,
+            steer_interrupt: steer_interrupted,
         })
     }
 
@@ -2135,6 +2197,15 @@ impl Agent {
             if cancel.is_cancelled() {
                 break;
             }
+            if index > 0 && self.has_steering() {
+                for later in index..call_list.len() {
+                    if outcomes[later].is_none() {
+                        outcomes[later] =
+                            Some(error_outcome(&call_list[later], "not executed: steered"));
+                    }
+                }
+                break;
+            }
             let tool = match self.tools.get(&call.name) {
                 Some(tool) => tool,
                 None => {
@@ -2243,7 +2314,13 @@ impl Agent {
         }
 
         let mut parallel_group: Vec<PreparedCall> = Vec::new();
+        let mut steered_skip = false;
         for prepared in ready {
+            if steered_skip {
+                outcomes[prepared.index] =
+                    Some(error_outcome(&prepared.call, "not executed: steered"));
+                continue;
+            }
             if prepared.tool.parallel_safe() {
                 parallel_group.push(prepared);
                 continue;
@@ -2251,6 +2328,12 @@ impl Agent {
             if !parallel_group.is_empty() {
                 self.run_parallel_group(std::mem::take(&mut parallel_group), &mut outcomes, cancel)
                     .await;
+                if self.has_steering() {
+                    steered_skip = true;
+                    outcomes[prepared.index] =
+                        Some(error_outcome(&prepared.call, "not executed: steered"));
+                    continue;
+                }
             }
             let started = Instant::now();
             let result = prepared
@@ -2260,10 +2343,20 @@ impl Agent {
             let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             outcomes[prepared.index] =
                 Some(outcome_from_result(prepared.call, result, duration_ms));
+            if self.has_steering() {
+                steered_skip = true;
+            }
         }
         if !parallel_group.is_empty() {
-            self.run_parallel_group(parallel_group, &mut outcomes, cancel)
-                .await;
+            if steered_skip {
+                for prepared in parallel_group {
+                    outcomes[prepared.index] =
+                        Some(error_outcome(&prepared.call, "not executed: steered"));
+                }
+            } else {
+                self.run_parallel_group(parallel_group, &mut outcomes, cancel)
+                    .await;
+            }
         }
 
         if cancel.is_cancelled() {
@@ -6075,6 +6168,302 @@ mod tests {
                 ),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct SteeringTool {
+        steering: Arc<Mutex<VecDeque<UserPrompt>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SteeringTool {
+        fn name(&self) -> &str {
+            "steer_tool"
+        }
+
+        fn description(&self) -> &str {
+            "queues a steering message and succeeds"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+
+        fn tier(&self) -> ToolTier {
+            ToolTier::Read
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _args: Value,
+            _cancel: CancellationToken,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            let mut steer = UserPrompt::text("cut the batch");
+            steer.submission_id = Some(11);
+            self.steering.lock().unwrap().push_back(steer);
+            Ok(ToolOutput::new("first done", "first done"))
+        }
+    }
+
+    struct CountingTool {
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            "second_tool"
+        }
+
+        fn description(&self) -> &str {
+            "must be skipped after a steer"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+
+        fn tier(&self) -> ToolTier {
+            ToolTier::Read
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _args: Value,
+            _cancel: CancellationToken,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::new("second ran", "second ran"))
+        }
+    }
+
+    struct BatchSteerProvider {
+        requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for BatchSteerProvider {
+        fn name(&self) -> &str {
+            "batch-steer-test"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.messages);
+                requests.len() == 1
+            };
+            let events = if first {
+                vec![
+                    Ok(ProviderEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some(Arc::from("c1")),
+                        name: Some(Arc::from("steer_tool")),
+                        arguments: Arc::from("{}"),
+                    }),
+                    Ok(ProviderEvent::ToolCallDelta {
+                        index: 1,
+                        id: Some(Arc::from("c2")),
+                        name: Some(Arc::from("second_tool")),
+                        arguments: Arc::from("{}"),
+                    }),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderEvent::Text(Arc::from("finished"))),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ]
+            };
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_skips_the_remaining_tool_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-batch-steering-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(SteeringTool {
+            steering: Arc::clone(&steering),
+        });
+        tools.register(CountingTool {
+            runs: Arc::clone(&runs),
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(BatchSteerProvider {
+                requests: Arc::clone(&requests),
+            }),
+            AgentConfig {
+                max_turns: 4,
+                ..Default::default()
+            },
+            Arc::new(tools),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(&dir, &[]).unwrap(),
+            tx,
+        );
+        agent.steering = steering;
+        let end = agent
+            .run("start".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(end, RunEnd::Completed);
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "tool after the steer must not run"
+        );
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let results: Vec<String> = recorded[1]
+            .iter()
+            .flat_map(|message| message.tool_results().map(|result| result.content.clone()))
+            .collect();
+        assert!(results.iter().any(|content| content == "first done"));
+        assert!(results
+            .iter()
+            .any(|content| content == "not executed: steered"));
+        assert!(recorded[1]
+            .iter()
+            .any(|message| message.text() == "cut the batch"));
+        drop(recorded);
+        let mut delivered = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::UserPromptDelivered {
+                submission_id,
+                kind,
+                text,
+                ..
+            } = event
+            {
+                delivered.push((submission_id, kind, text));
+            }
+        }
+        assert!(delivered.contains(&(
+            Some(11),
+            UserPromptKind::Steer,
+            "cut the batch".to_string()
+        )));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct InterruptStreamProvider {
+        steering: Arc<Mutex<VecDeque<UserPrompt>>>,
+        requests: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for InterruptStreamProvider {
+        fn name(&self) -> &str {
+            "interrupt-stream-test"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(texts);
+                requests.len() == 1
+            };
+            if first {
+                let mut steer = UserPrompt::text("steer mid-stream");
+                steer.submission_id = Some(9);
+                self.steering.lock().unwrap().push_back(steer);
+                let head = stream::iter(vec![Ok(ProviderEvent::Text(Arc::from("partial answer")))]);
+                let tail = stream::pending::<Result<ProviderEvent, ProviderError>>();
+                Ok(Box::pin(head.chain(tail)))
+            } else {
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ProviderEvent::Text(Arc::from("full answer"))),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ])))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_on_steer_cuts_the_stream_and_continues_the_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-interrupt-steer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(InterruptStreamProvider {
+                steering: Arc::clone(&steering),
+                requests: Arc::clone(&requests),
+            }),
+            AgentConfig {
+                max_turns: 4,
+                interrupt_on_steer: true,
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(&dir, &[]).unwrap(),
+            tx,
+        );
+        agent.steering = steering;
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run("start".to_string(), CancellationToken::new()),
+        )
+        .await
+        .expect("interrupt_on_steer timed out")
+        .unwrap();
+        assert_eq!(end, RunEnd::Completed);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "steer must re-request immediately");
+        assert!(recorded[1].iter().any(|text| text == "partial answer"));
+        assert!(recorded[1].iter().any(|text| text == "steer mid-stream"));
+        drop(recorded);
+        let messages = agent.messages();
+        assert!(messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.text() == "partial answer"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == Role::User && message.text() == "steer mid-stream"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.text() == "full answer"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
