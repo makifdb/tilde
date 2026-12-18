@@ -346,7 +346,7 @@ fn catastrophic_reason(command: &str) -> Option<String> {
     let normalized = command.replace('\n', " ");
     let lower = normalized.to_ascii_lowercase();
 
-    if lower.contains(":(){") || lower.contains(": () {") {
+    if fork_bomb(command) {
         return Some("fork bomb".to_string());
     }
     for token in ["mkfs", "shutdown", "reboot", "poweroff", "halt"] {
@@ -509,10 +509,89 @@ fn git_clean_root(command: &str) -> bool {
     false
 }
 
-/// AST scan for a recursive `rm` aimed at a protected root. Covers heredocs,
-/// here-strings, trap actions and nested shells (`bash -c '...'`) while
-/// treating quoted text and heredoc bodies passed to non-shell commands as
-/// data. A segment-level fallback covers commands tree-sitter cannot parse.
+/// Detects a `:(){ ... };:` fork bomb in executable shell syntax, not text
+/// quoted or passed as heredoc data. A string fallback covers commands
+/// tree-sitter cannot parse.
+fn fork_bomb(command: &str) -> bool {
+    fork_bomb_depth(command, 0)
+}
+
+fn fork_bomb_depth(command: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if let Some(found) = fork_bomb_in_ast(command, depth) {
+        return found;
+    }
+    let lower = command.to_ascii_lowercase();
+    lower.contains(":(){") || lower.contains(": () {")
+}
+
+fn fork_bomb_in_ast(command: &str, depth: usize) -> Option<bool> {
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return None;
+    }
+    let tree = parser.parse(command, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    Some(fork_bomb_in_node(tree.root_node(), command, depth))
+}
+
+fn fork_bomb_in_node(node: Node<'_>, source: &str, depth: usize) -> bool {
+    match node.kind() {
+        "function_definition" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if node_text(name, source).trim() == ":" {
+                    return true;
+                }
+            }
+        }
+        "command" => {
+            let words = command_words(node, source);
+            let index = leading_command_index(&words);
+            if let Some(first_word) = words.get(index) {
+                let first = first_word
+                    .text
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&first_word.text);
+                let args = &words[index + 1..];
+                if let Some(script) = shell_inline_script(first, args) {
+                    if fork_bomb_depth(&script, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        "heredoc_redirect" => {
+            if let Some(script) = heredoc_shell_script(node, source) {
+                if fork_bomb_depth(&script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        "herestring_redirect" => {
+            if let Some(script) = herestring_shell_script(node, source) {
+                if fork_bomb_depth(&script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .any(|child| fork_bomb_in_node(child, source, depth))
+}
+
+/// AST scan for write redirects aimed at a block device. Handles nested
+/// shells and heredocs while ignoring quoted or heredoc text passed as data.
+/// A string fallback covers commands tree-sitter cannot parse.
 fn block_device_redirect(command: &str) -> bool {
     block_device_redirect_depth(command, 0)
 }
@@ -633,6 +712,10 @@ fn block_device_redirect_target(node: Node<'_>, source: &str) -> bool {
     is_block_device_target(&word.text)
 }
 
+/// AST scan for a recursive `rm` aimed at a protected root. Covers heredocs,
+/// here-strings, trap actions and nested shells (`bash -c '...'`) while
+/// treating quoted text and heredoc bodies passed to non-shell commands as
+/// data. A segment-level fallback covers commands tree-sitter cannot parse.
 fn raw_catastrophic_rm(command: &str) -> bool {
     raw_catastrophic_rm_depth(command, 0)
 }
@@ -1972,6 +2055,9 @@ mod tests {
             "echo \"echo hi > /dev/sda\"",
             "git commit -m \"document > /dev/disk0 handling\"",
             "cat <<'EOF'\necho hi > /dev/sda\nEOF",
+            "echo \":(){ :|:& };:\"",
+            "git commit -m \"document :(){ :|:& };: as fork bomb\"",
+            "cat <<'EOF'\n:(){ :|:& };:\nEOF",
         ] {
             assert_ne!(
                 review_command(command).risk,
@@ -1979,10 +2065,17 @@ mod tests {
                 "quoted or heredoc text should not be catastrophic: {command}"
             );
         }
-        assert_eq!(
-            review_command(":(){ :|:& };:").risk,
-            RiskLevel::Catastrophic
-        );
+        for command in [
+            ":(){ :|:& };:",
+            "bash -c ':(){ :|:& };:'",
+            "bash <<'EOF'\n:(){ :|:& };:\nEOF",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should be catastrophic: {command}"
+            );
+        }
         let blocked = review_command("rm -rf /tmp/agent-research; ls /tmp");
         assert_eq!(blocked.risk, RiskLevel::Confirm);
         let detail = review_command("rm -rf /").details.unwrap_or_default();
