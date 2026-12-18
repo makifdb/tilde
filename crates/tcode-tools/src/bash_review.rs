@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use tcode_core::{
-    sed_script_writes, split_shell_segments, RiskLevel, ToolReview, SENSITIVE_PATH_FRAGMENTS,
+    sed_script_writes, split_shell_segments, RiskLevel, ShellWord, ToolReview,
+    SENSITIVE_PATH_FRAGMENTS,
 };
 use tree_sitter::{Node, Parser};
 
@@ -386,40 +387,12 @@ fn catastrophic_reason(command: &str) -> Option<String> {
 
 /// Recursive delete/overwrite aimed at a credential store or sensitive path.
 fn destructive_sensitive_target(command: &str) -> bool {
-    for words in split_shell_segments(command) {
-        let mut destructive = false;
-        for (index, word) in words.iter().enumerate() {
-            let token = word.text.as_str();
-            if token.chars().any(char::is_whitespace) && destructive_sensitive_target(token) {
-                return true;
-            }
-            if let Some(pos) = token.find('>') {
-                if !token[pos..].starts_with(">>") {
-                    let after = &token[pos + 1..];
-                    let target = if after.is_empty() {
-                        words.get(index + 1).map(|next| next.text.as_str())
-                    } else {
-                        Some(after)
-                    };
-                    if target.is_some_and(is_sensitive_word) {
-                        return true;
-                    }
-                }
-            }
-            let name = token.rsplit('/').next().unwrap_or(token);
-            if matches!(
-                name,
-                "rm" | "rmdir" | "shred" | "unlink" | "truncate" | "dd"
-            ) {
-                destructive = true;
-                continue;
-            }
-            if destructive && !token.starts_with('-') && token != "--" && is_sensitive_word(token) {
-                return true;
-            }
-        }
-    }
-    false
+    let mut ops = Vec::new();
+    collect_destructive_ops(command, 0, &mut ops);
+    ops.iter().any(|op| match op {
+        DestructiveOp::Target { raw, .. } => is_sensitive_word(raw),
+        DestructiveOp::Reason(_) => false,
+    })
 }
 
 fn first_word_is(command: &str, word: &str) -> bool {
@@ -529,7 +502,7 @@ pub fn reflection_prompt(command: &str, cwd: &Path, justification: Option<&str>)
         ));
     }
     let mut reasons = Vec::new();
-    collect_destructive_reasons(command, cwd, 0, &mut reasons);
+    collect_destructive_reasons(command, cwd, &mut reasons);
     if reasons.is_empty() || justification_is_substantive(justification) {
         return None;
     }
@@ -685,215 +658,449 @@ fn check_destructive_target(raw: &str, unknown: bool, cwd: &Path, reasons: &mut 
     }
 }
 
-fn collect_destructive_reasons(command: &str, cwd: &Path, depth: usize, reasons: &mut Vec<String>) {
-    if depth > 3 {
-        return;
-    }
-    for words in split_shell_segments(command) {
-        let mut index = 0usize;
-        let mut wrapped = false;
-        // Skip wrappers and leading environment assignments.
-        while let Some(word) = words.get(index) {
-            let text = word.text.as_str();
-            let name = text.rsplit('/').next().unwrap_or(text);
-            if matches!(
-                name,
-                "sudo" | "doas" | "env" | "command" | "nohup" | "time" | "builtin" | "exec"
-            ) {
-                wrapped = true;
-                index += 1;
-                continue;
+enum DestructiveOp {
+    Target { raw: String, unknown: bool },
+    Reason(String),
+}
+
+fn collect_destructive_reasons(command: &str, cwd: &Path, reasons: &mut Vec<String>) {
+    let mut ops = Vec::new();
+    collect_destructive_ops(command, 0, &mut ops);
+    for op in ops {
+        match op {
+            DestructiveOp::Target { raw, unknown } => {
+                check_destructive_target(&raw, unknown, cwd, reasons);
             }
-            if text.contains('=') && !text.starts_with('-') {
-                index += 1;
-                continue;
-            }
-            if wrapped && text.starts_with('-') {
-                let takes_value =
-                    matches!(text, "-u" | "--user" | "-g" | "--group" | "-C" | "--chdir");
-                index += if takes_value { 2 } else { 1 };
-                continue;
-            }
-            break;
-        }
-        for (position, word) in words.iter().enumerate() {
-            let token = word.text.as_str();
-            if token.chars().any(char::is_whitespace) && contains_destructive_keyword(token) {
-                collect_destructive_reasons(token, cwd, depth + 1, reasons);
-            }
-            if let Some(pos) = token.find('>') {
-                if token[pos..].starts_with(">>") {
-                    continue;
-                }
-                let after = &token[pos + 1..];
-                let (target, unknown) = if after.is_empty() {
-                    match words.get(position + 1) {
-                        Some(next) => (next.text.as_str(), next.glob || next.expansion),
-                        None => continue,
-                    }
-                } else {
-                    (after, word.glob || word.expansion)
-                };
-                if target == "&1" || target == "&2" || target == "/dev/null" {
-                    continue;
-                }
-                check_destructive_target(target, unknown, cwd, reasons);
-            }
-        }
-        let Some(first_word) = words.get(index) else {
-            continue;
-        };
-        let first = first_word
-            .text
-            .rsplit('/')
-            .next()
-            .unwrap_or(&first_word.text);
-        let args = &words[index + 1..];
-        let non_flag_targets = |skip_flags: bool| {
-            args.iter()
-                .enumerate()
-                .filter(|(_, word)| {
-                    !(word.text.is_empty()
-                        || (skip_flags && word.text.starts_with('-'))
-                        || word.text == "--")
-                })
-                .map(|(_, word)| word)
-                .collect::<Vec<_>>()
-        };
-        match first {
-            "rm" | "rmdir" | "shred" | "unlink" | "truncate" => {
-                let targets = non_flag_targets(true);
-                if targets.is_empty() {
-                    reasons.push(format!(
-                        "`{first}` is destructive but its target could not be determined statically"
-                    ));
-                }
-                for target in targets {
-                    check_destructive_target(
-                        &target.text,
-                        target.glob || target.expansion,
-                        cwd,
-                        reasons,
-                    );
-                }
-            }
-            "find" => {
-                let destructive = args
-                    .iter()
-                    .any(|word| matches!(word.text.as_str(), "-delete" | "-exec" | "-execdir"));
-                if destructive {
-                    let root = args
-                        .iter()
-                        .find(|word| !word.text.starts_with('-'))
-                        .map(|word| word.text.as_str())
-                        .unwrap_or(".");
-                    let unknown = args
-                        .iter()
-                        .find(|word| !word.text.starts_with('-'))
-                        .is_some_and(|word| word.glob || word.expansion);
-                    check_destructive_target(root, unknown, cwd, reasons);
-                }
-            }
-            "dd" => {
-                for word in args {
-                    if let Some(target) = word.text.strip_prefix("of=") {
-                        check_destructive_target(target, word.glob || word.expansion, cwd, reasons);
-                    }
-                }
-            }
-            "git" => {
-                let sub = args
-                    .iter()
-                    .find(|word| !word.text.starts_with('-'))
-                    .map(|word| word.text.as_str())
-                    .unwrap_or("");
-                let has_flag = |name: &str| {
-                    args.iter().any(|word| {
-                        word.text == name
-                            || (word.text.starts_with('-')
-                                && word.text.contains(name.trim_start_matches('-')))
-                    })
-                };
-                match sub {
-                    "rm" => {
-                        let targets: Vec<_> = args
-                            .iter()
-                            .skip_while(|word| word.text != "rm")
-                            .skip(1)
-                            .filter(|word| !word.text.starts_with('-'))
-                            .collect();
-                        if targets.is_empty() {
-                            reasons.push("`git rm` deletes tracked files but its target could not be determined statically".to_string());
-                        }
-                        for target in targets {
-                            check_destructive_target(
-                                &target.text,
-                                target.glob || target.expansion,
-                                cwd,
-                                reasons,
-                            );
-                        }
-                    }
-                    "clean" if has_flag("-f") || has_flag("-x") || has_flag("-d") => {
-                        reasons.push(
-                            "`git clean` permanently removes untracked files; name the need for it explicitly"
-                                .to_string(),
-                        );
-                    }
-                    "reset" if args.iter().any(|word| word.text == "--hard") => {
-                        reasons.push("`git reset --hard` discards uncommitted changes".to_string());
-                    }
-                    "checkout" if args.iter().any(|word| word.text == "--") => {
-                        reasons.push(
-                            "`git checkout --` discards uncommitted file changes".to_string(),
-                        );
-                    }
-                    "restore" => {
-                        reasons.push("`git restore` discards uncommitted file changes".to_string());
-                    }
-                    _ => {}
-                }
-            }
-            "chmod" | "chown"
-                if args.iter().any(|word| {
-                    word.text == "--recursive"
-                        || (word.text.starts_with('-')
-                            && !word.text.starts_with("--")
-                            && word.text.chars().skip(1).any(|ch| ch == 'R'))
-                }) =>
-            {
-                let target = args.iter().rev().find(|word| !word.text.starts_with('-'));
-                if let Some(target) = target {
-                    check_destructive_target(
-                        &target.text,
-                        target.glob || target.expansion,
-                        cwd,
-                        reasons,
-                    );
-                }
-            }
-            _ => {}
+            DestructiveOp::Reason(reason) => reasons.push(reason),
         }
     }
 }
 
-fn contains_destructive_keyword(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "rm ",
-        "rmdir ",
-        "shred ",
-        "unlink ",
-        "truncate ",
-        "git rm",
-        "git clean",
-        "git reset",
-        "git restore",
-        " > ",
-        " >",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+fn collect_destructive_ops(command: &str, depth: usize, ops: &mut Vec<DestructiveOp>) {
+    if depth > 3 {
+        return;
+    }
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return;
+    }
+    let Some(tree) = parser.parse(command, None) else {
+        return;
+    };
+    walk_destructive(tree.root_node(), command, depth, ops);
+}
+
+fn walk_destructive(node: Node<'_>, source: &str, depth: usize, ops: &mut Vec<DestructiveOp>) {
+    match node.kind() {
+        "command" => analyze_destructive_command(node, source, depth, ops),
+        "file_redirect" => {
+            if let Some((raw, unknown)) = overwrite_redirect_target(node, source) {
+                ops.push(DestructiveOp::Target { raw, unknown });
+            }
+        }
+        "heredoc_redirect" => {
+            if let Some(script) = heredoc_shell_script(node, source) {
+                collect_destructive_ops(&script, depth + 1, ops);
+            }
+        }
+        "herestring_redirect" => {
+            if let Some(script) = herestring_shell_script(node, source) {
+                collect_destructive_ops(&script, depth + 1, ops);
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    for child in children {
+        walk_destructive(child, source, depth, ops);
+    }
+}
+
+fn analyze_destructive_command(
+    node: Node<'_>,
+    source: &str,
+    depth: usize,
+    ops: &mut Vec<DestructiveOp>,
+) {
+    let words = command_words(node, source);
+    let index = leading_command_index(&words);
+    let Some(first_word) = words.get(index) else {
+        return;
+    };
+    let first = first_word
+        .text
+        .rsplit('/')
+        .next()
+        .unwrap_or(&first_word.text);
+    let args = &words[index + 1..];
+    let non_flag_targets = |skip_flags: bool| {
+        args.iter()
+            .filter(|word| {
+                !(word.text.is_empty()
+                    || (skip_flags && word.text.starts_with('-'))
+                    || word.text == "--")
+            })
+            .collect::<Vec<_>>()
+    };
+    match first {
+        "rm" | "rmdir" | "shred" | "unlink" | "truncate" => {
+            let targets = non_flag_targets(true);
+            if targets.is_empty() {
+                ops.push(DestructiveOp::Reason(format!(
+                    "`{first}` is destructive but its target could not be determined statically"
+                )));
+            }
+            for target in targets {
+                ops.push(DestructiveOp::Target {
+                    raw: target.text.clone(),
+                    unknown: target.glob || target.expansion,
+                });
+            }
+        }
+        "find" => {
+            let delete = args.iter().any(|word| word.text == "-delete");
+            if delete || find_exec_destructive(args) {
+                let root = args.iter().find(|word| !word.text.starts_with('-'));
+                let (raw, unknown) = match root {
+                    Some(word) => (word.text.clone(), word.glob || word.expansion),
+                    None => (".".to_string(), false),
+                };
+                ops.push(DestructiveOp::Target { raw, unknown });
+            }
+        }
+        "dd" => {
+            for word in args {
+                if let Some(target) = word.text.strip_prefix("of=") {
+                    ops.push(DestructiveOp::Target {
+                        raw: target.to_string(),
+                        unknown: word.glob || word.expansion,
+                    });
+                }
+            }
+        }
+        "git" => {
+            let sub = args
+                .iter()
+                .find(|word| !word.text.starts_with('-'))
+                .map(|word| word.text.as_str())
+                .unwrap_or("");
+            let has_flag = |name: &str| {
+                args.iter().any(|word| {
+                    word.text == name
+                        || (word.text.starts_with('-')
+                            && word.text.contains(name.trim_start_matches('-')))
+                })
+            };
+            match sub {
+                "rm" => {
+                    let targets: Vec<_> = args
+                        .iter()
+                        .skip_while(|word| word.text != "rm")
+                        .skip(1)
+                        .filter(|word| !word.text.starts_with('-'))
+                        .collect();
+                    if targets.is_empty() {
+                        ops.push(DestructiveOp::Reason(
+                            "`git rm` deletes tracked files but its target could not be determined statically".to_string(),
+                        ));
+                    }
+                    for target in targets {
+                        ops.push(DestructiveOp::Target {
+                            raw: target.text.clone(),
+                            unknown: target.glob || target.expansion,
+                        });
+                    }
+                }
+                "clean" if has_flag("-f") || has_flag("-x") || has_flag("-d") => {
+                    ops.push(DestructiveOp::Reason(
+                        "`git clean` permanently removes untracked files; name the need for it explicitly"
+                            .to_string(),
+                    ));
+                }
+                "reset" if args.iter().any(|word| word.text == "--hard") => {
+                    ops.push(DestructiveOp::Reason(
+                        "`git reset --hard` discards uncommitted changes".to_string(),
+                    ));
+                }
+                "checkout" if args.iter().any(|word| word.text == "--") => {
+                    ops.push(DestructiveOp::Reason(
+                        "`git checkout --` discards uncommitted file changes".to_string(),
+                    ));
+                }
+                "restore" => {
+                    ops.push(DestructiveOp::Reason(
+                        "`git restore` discards uncommitted file changes".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        "chmod" | "chown"
+            if args.iter().any(|word| {
+                word.text == "--recursive"
+                    || (word.text.starts_with('-')
+                        && !word.text.starts_with("--")
+                        && word.text.chars().skip(1).any(|ch| ch == 'R'))
+            }) =>
+        {
+            if let Some(target) = args.iter().rev().find(|word| !word.text.starts_with('-')) {
+                ops.push(DestructiveOp::Target {
+                    raw: target.text.clone(),
+                    unknown: target.glob || target.expansion,
+                });
+            }
+        }
+        _ => {}
+    }
+    if let Some(script) = shell_inline_script(first, args) {
+        collect_destructive_ops(&script, depth + 1, ops);
+    }
+}
+
+fn command_words(node: Node<'_>, source: &str) -> Vec<ShellWord> {
+    let mut words = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "file_redirect" | "herestring_redirect" | "heredoc_redirect" | "variable_assignment"
+        ) {
+            continue;
+        }
+        if !child.is_named() {
+            continue;
+        }
+        if let Some(word) = lex_word(&node_text(child, source)) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+fn lex_word(text: &str) -> Option<ShellWord> {
+    let mut words: Vec<ShellWord> = split_shell_segments(text).into_iter().flatten().collect();
+    match words.len() {
+        0 => None,
+        1 => words.pop(),
+        _ => Some(ShellWord {
+            text: text.trim().to_string(),
+            glob: false,
+            expansion: true,
+        }),
+    }
+}
+
+fn leading_command_index(words: &[ShellWord]) -> usize {
+    let mut index = 0usize;
+    let mut wrapped = false;
+    // Skip wrappers and leading environment assignments.
+    while let Some(word) = words.get(index) {
+        let text = word.text.as_str();
+        let name = text.rsplit('/').next().unwrap_or(text);
+        if matches!(
+            name,
+            "sudo" | "doas" | "env" | "command" | "nohup" | "time" | "builtin" | "exec"
+        ) {
+            wrapped = true;
+            index += 1;
+            continue;
+        }
+        if text.contains('=') && !text.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if wrapped && text.starts_with('-') {
+            let takes_value = matches!(text, "-u" | "--user" | "-g" | "--group" | "-C" | "--chdir");
+            index += if takes_value { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+fn overwrite_redirect_target(node: Node<'_>, source: &str) -> Option<(String, bool)> {
+    let mut operator = None;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() {
+            continue;
+        }
+        let kind = child.kind();
+        if matches!(
+            kind,
+            ">" | ">>" | "&>" | "&>>" | ">|" | ">&" | "<" | "<&" | "<&-" | ">&-"
+        ) {
+            operator = Some(kind);
+        }
+    }
+    let operator = operator?;
+    if !matches!(operator, ">" | ">|" | "&>" | ">&") {
+        return None;
+    }
+    let mut dest_parts = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children_by_field_name("destination", &mut cursor) {
+        dest_parts.push(node_text(child, source));
+    }
+    if dest_parts.is_empty() {
+        return None;
+    }
+    let word = lex_word(&dest_parts.concat())?;
+    if operator == ">&" && word.text.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    if word.text == "/dev/null" || word.text == "&1" || word.text == "&2" {
+        return None;
+    }
+    Some((word.text, word.glob || word.expansion))
+}
+
+fn find_exec_destructive(args: &[ShellWord]) -> bool {
+    for (index, word) in args.iter().enumerate() {
+        if !matches!(word.text.as_str(), "-exec" | "-execdir") {
+            continue;
+        }
+        let mut exec_words = Vec::new();
+        for next in &args[index + 1..] {
+            if matches!(next.text.as_str(), ";" | "+") {
+                break;
+            }
+            exec_words.push(next);
+        }
+        let Some(command) = exec_words.first() else {
+            return true;
+        };
+        let name = command.text.rsplit('/').next().unwrap_or(&command.text);
+        if !find_exec_read_only(name, &exec_words[1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_exec_read_only(name: &str, args: &[&ShellWord]) -> bool {
+    match name {
+        "cat" | "head" | "tail" | "wc" | "grep" | "echo" | "printf" | "ls" | "stat" | "file"
+        | "du" | "df" | "tree" | "jq" | "cut" | "uniq" | "date" | "whoami" | "id" | "test"
+        | "[" | "true" | "false" | "which" => true,
+        "rg" => !args
+            .iter()
+            .any(|word| word.text == "--pre" || word.text.starts_with("--pre=")),
+        "sed" => !args.iter().any(|word| {
+            word.text == "-i"
+                || word.text.starts_with("-i")
+                || word.text == "--in-place"
+                || word.text.starts_with("--in-place")
+                || sed_script_writes(&word.text)
+        }),
+        _ => false,
+    }
+}
+
+fn is_shell_interpreter(name: &str) -> bool {
+    matches!(
+        name,
+        "bash" | "sh" | "zsh" | "fish" | "dash" | "ksh" | "ash" | "csh" | "tcsh" | "eval"
+    )
+}
+
+fn shell_inline_script(name: &str, args: &[ShellWord]) -> Option<String> {
+    if name == "eval" {
+        if args.is_empty() {
+            return None;
+        }
+        return Some(
+            args.iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    if !is_shell_interpreter(name) {
+        return None;
+    }
+    let mut expect_script = false;
+    let mut skip_next = false;
+    for arg in args {
+        let text = arg.text.as_str();
+        if expect_script {
+            if text == "--" {
+                continue;
+            }
+            return Some(text.to_string());
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if text == "--" {
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            if matches!(text, "-o" | "+o" | "-O" | "+O") {
+                skip_next = true;
+                continue;
+            }
+            if !text.starts_with("--") && text[1..].contains('c') {
+                expect_script = true;
+            }
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn shell_parent_command<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    let parent = node.parent()?;
+    match parent.kind() {
+        "redirected_statement" => {
+            let body = parent.child_by_field_name("body")?;
+            (body.kind() == "command").then_some(body)
+        }
+        "command" => Some(parent),
+        _ => None,
+    }
+}
+
+fn parent_command_runs_stdin_script(node: Node<'_>, source: &str) -> bool {
+    let Some(command) = shell_parent_command(node) else {
+        return false;
+    };
+    let words = command_words(command, source);
+    let index = leading_command_index(&words);
+    let Some(first_word) = words.get(index) else {
+        return false;
+    };
+    let first = first_word
+        .text
+        .rsplit('/')
+        .next()
+        .unwrap_or(&first_word.text);
+    is_shell_interpreter(first) && shell_inline_script(first, &words[index + 1..]).is_none()
+}
+
+fn heredoc_shell_script(node: Node<'_>, source: &str) -> Option<String> {
+    if !parent_command_runs_stdin_script(node, source) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let body = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "heredoc_body")?;
+    Some(node_text(body, source))
+}
+
+fn herestring_shell_script(node: Node<'_>, source: &str) -> Option<String> {
+    if !parent_command_runs_stdin_script(node, source) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let child = node.children(&mut cursor).find(|child| child.is_named())?;
+    lex_word(&node_text(child, source)).map(|word| word.text)
 }
 
 /// Commands that the deterministic auto mode may run without a prompt.
@@ -1681,6 +1888,64 @@ mod tests {
         assert!(justification_is_substantive(Some(
             "User asked to remove the obsolete main entry file"
         )));
+    }
+
+    #[test]
+    fn quoted_and_heredoc_text_is_not_treated_as_redirection() {
+        let cwd = Path::new("/workspace/freeride");
+        for command in [
+            "python3 - <<'PY'\nimport re\nif i>start:\n    pass\nx = re.findall(r'<option value=\"[^\"]*\">', h)\nPY",
+            "python3 -c \"\nimport json\nif i>12: break\nhigh = [i for i in x if i >= 2.5]\n\"",
+            "grep -n \"KeyCode::Esc =>\" crates/tcode-tui/src/lib.rs | head -20",
+            "grep -n 'Some(AgentCommand::Steer\\|steering:' crates/tcode-core/src/agent.rs",
+            "grep -rn \"Handle<Scene>\\|AssetServer\" crates | head -30",
+            "grep -n \"config_path: Option<PathBuf>\" -B 3 -A 3 crates/tcode-tui/src/lib.rs",
+            "git log --oneline -15 -S'\"max\" => \"high\"' -- crates/",
+            "env | grep -i \"^TCODE_\" | sed 's/=.*/=<set>/' || true; for i in 1 2 3; do ./run.sh >/tmp/pa.out 2>&1 && echo ok || echo fail; done",
+            "cargo check -p fps --all-targets 2>&1 | grep -E \"^(error|warning: unused|  -->)\" | head -60",
+            "sed 's/=.*/=<set>/' file.txt",
+            "cat >> src/foo.rs <<'EOF'\nlet x: Vec<u32> = foo();\nlet arrow = a -> b;\nEOF",
+            "cat > /tmp/out.rs <<'EOF'\nstruct S { a: Vec<u32> }\nEOF",
+            "echo hi >> src/lib.rs",
+        ] {
+            assert!(
+                reflection_prompt(command, cwd, None).is_none(),
+                "should not trigger reflection: {command}"
+            );
+        }
+        assert!(
+            review_command("echo \"a > ~/.config/tcode/permissions.json\"").risk
+                != RiskLevel::Catastrophic
+        );
+    }
+
+    #[test]
+    fn real_redirection_and_nested_shells_still_need_reflection() {
+        let cwd = Path::new("/workspace/freeride");
+        for command in [
+            "echo hi > src/main.rs",
+            "cat > src/main.rs <<'EOF'\nfn main() {}\nEOF",
+            "bash -c 'rm -f src/main.rs'",
+            "sh -c \"echo hi > src/lib.rs\"",
+            "bash <<'EOF'\nrm -f src/main.rs\nEOF",
+            "bash <<< 'rm -f src/main.rs'",
+            "find src -name '*.rs' -exec rm -f {} \\;",
+            "find . -type d -name __pycache__ -exec rm -r {} +",
+        ] {
+            assert!(
+                reflection_prompt(command, cwd, None).is_some(),
+                "should trigger reflection: {command}"
+            );
+        }
+        for command in [
+            "find /Users/me/.cargo/registry/src -name foo.wesl -exec sed -n '1,120p' {} \\;",
+            "find tools -name '*.py' -exec cat {} \\;",
+        ] {
+            assert!(
+                reflection_prompt(command, cwd, None).is_none(),
+                "should not trigger reflection: {command}"
+            );
+        }
     }
 
     #[test]
