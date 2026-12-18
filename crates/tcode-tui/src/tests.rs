@@ -317,7 +317,14 @@ fn global_actions_map_control_and_alt_keys() {
     assert_eq!(alt(KeyCode::Delete), Some(GlobalAction::DeleteWordForward));
     assert_eq!(ctrl(KeyCode::Backspace), None);
     assert_eq!(alt(KeyCode::Char('>')), None);
-    assert_eq!(alt(KeyCode::Enter), Some(GlobalAction::SteerSubmit));
+    assert_eq!(alt(KeyCode::Enter), Some(GlobalAction::FollowUpSubmit));
+    assert_eq!(ctrl(KeyCode::Char('q')), Some(GlobalAction::FollowUpSubmit));
+    assert_eq!(alt(KeyCode::Up), Some(GlobalAction::Dequeue));
+    assert_eq!(ctrl(KeyCode::Up), Some(GlobalAction::Dequeue));
+    assert_eq!(
+        map_global_action(&KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+        Some(GlobalAction::Dequeue)
+    );
     assert_eq!(alt(KeyCode::Char('t')), Some(GlobalAction::CycleVariant));
     assert_eq!(
         map_global_action(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
@@ -4641,6 +4648,7 @@ fn composer_height_accounts_for_the_attachment_strip() {
 async fn clipboard_image_adds_a_draft_attachment_and_submit_sends_it() {
     let mut app = image_test_app("mock", "mock-model");
     let normalized = tcode_media::normalize_image(TINY_PNG, Some("shot.png")).unwrap();
+    let attachment = normalized.block.clone();
     app.on_clipboard_outcome(ClipboardOutcome::Image(Ok(normalized)));
     assert_eq!(app.draft_attachments.len(), 1);
     assert!(app
@@ -4653,30 +4661,24 @@ async fn clipboard_image_adds_a_draft_attachment_and_submit_sends_it() {
     app.submit_with(false);
     assert!(app.draft_attachments.is_empty());
     assert!(app.input.is_empty());
-    let user = app
-        .pending
-        .iter()
-        .find_map(|cell| match cell {
-            TranscriptCell::User { text, attachments } => Some((text, attachments)),
-            _ => None,
-        })
-        .expect("user cell");
-    assert_eq!(user.0, "what is this");
-    assert_eq!(user.1.len(), 1);
-    assert_eq!(user.1[0].name.as_deref(), Some("shot.png"));
+    deliver_prompt(&mut app, "what is this", vec![attachment]);
+    let (text, attachments) = first_user_cell(&app.live_cells).expect("user cell");
+    assert_eq!(text, "what is this");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].name.as_deref(), Some("shot.png"));
 }
 
 #[tokio::test]
 async fn image_only_prompt_is_accepted() {
     let mut app = image_test_app("mock", "mock-model");
-    app.draft_attachments.push(tiny_attachment("shot.png"));
+    let attachment = tiny_attachment("shot.png");
+    app.draft_attachments.push(attachment.clone());
     app.submit_with(false);
     assert!(app.draft_attachments.is_empty());
-    assert!(app.pending.iter().any(|cell| matches!(
-        cell,
-        TranscriptCell::User { text, attachments }
-            if text.is_empty() && attachments.len() == 1
-    )));
+    deliver_prompt(&mut app, "", vec![attachment]);
+    let (text, attachments) = first_user_cell(&app.live_cells).expect("user cell");
+    assert!(text.is_empty());
+    assert_eq!(attachments.len(), 1);
 }
 
 #[tokio::test]
@@ -5048,6 +5050,23 @@ fn cells_contain_text(cells: &[TranscriptCell], needle: &str) -> bool {
     })
 }
 
+fn first_user_cell(cells: &[TranscriptCell]) -> Option<(String, Vec<AttachmentBlock>)> {
+    for cell in cells {
+        match cell {
+            TranscriptCell::User { text, attachments } => {
+                return Some((text.clone(), attachments.clone()))
+            }
+            TranscriptCell::Group(inner) => {
+                if let Some(found) = first_user_cell(inner) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Renders the full app frame and returns the screen rows.
 fn render_screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
     use ratatui::backend::TestBackend;
@@ -5079,6 +5098,16 @@ fn stream_text(app: &mut App, text: &str) {
     app.on_event(AgentEvent::MessageDelta {
         delta: Arc::from(text),
     });
+}
+
+fn deliver_prompt(app: &mut App, text: &str, attachments: Vec<AttachmentBlock>) {
+    app.on_event(AgentEvent::UserPromptDelivered {
+        submission_id: None,
+        kind: tcode_core::UserPromptKind::Prompt,
+        text: text.to_string(),
+        attachments,
+    });
+    app.commit_pending();
 }
 
 #[tokio::test]
@@ -5370,6 +5399,7 @@ async fn ctrl_enter_still_submits_at_the_latest_output() {
         KeyCode::Enter,
         KeyModifiers::CONTROL,
     )));
+    deliver_prompt(&mut app, "ctrl enter prompt", Vec::new());
     app.commit_pending();
     let screen = render_screen(&mut app, 60, 20);
     assert!(
@@ -5448,6 +5478,7 @@ async fn submitting_prompt_returns_to_the_latest_output() {
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
+    deliver_prompt(&mut app, "next prompt", Vec::new());
     app.commit_pending();
     assert!(app.transcript_scroll.is_latest());
     let screen = render_screen(&mut app, 60, 20);
@@ -5457,6 +5488,119 @@ async fn submitting_prompt_returns_to_the_latest_output() {
         after.iter().any(|row| row.contains("next prompt")),
         "{after:?}"
     );
+}
+
+#[tokio::test]
+async fn submitting_while_active_stages_pending_input_above_composer() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+
+    app.insert_text("steer the run");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    app.commit_pending();
+    assert_eq!(app.pending_inputs.len(), 1);
+    assert_eq!(app.pending_inputs[0].kind, PendingInputKind::Steer);
+    assert!(!app.live_cells.iter().any(|cell| matches!(
+        cell,
+        TranscriptCell::User { text, .. } if text == "steer the run"
+    )));
+    let screen = render_screen(&mut app, 80, 20);
+    assert!(
+        screen.iter().any(|row| row.contains("steer the run")),
+        "{screen:?}"
+    );
+    assert!(
+        screen.iter().any(|row| row.contains("Alt+Up edit")),
+        "{screen:?}"
+    );
+
+    let id = app.pending_inputs[0].submission_id;
+    app.on_event(AgentEvent::UserPromptDelivered {
+        submission_id: Some(id),
+        kind: tcode_core::UserPromptKind::Steer,
+        text: "steer the run".to_string(),
+        attachments: Vec::new(),
+    });
+    app.commit_pending();
+    assert!(app.pending_inputs.is_empty());
+    assert!(cells_contain_text(&app.live_cells, "steer the run"));
+    let screen = render_screen(&mut app, 80, 20);
+    assert!(
+        !screen.iter().any(|row| row.contains("Alt+Up edit")),
+        "{screen:?}"
+    );
+    assert!(
+        screen.iter().any(|row| row.contains("steer the run")),
+        "{screen:?}"
+    );
+}
+
+#[tokio::test]
+async fn enter_steers_and_alt_enter_queues_follow_up_while_active() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("steer now");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    app.insert_text("after the run");
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    let kinds: Vec<PendingInputKind> = app.pending_inputs.iter().map(|item| item.kind).collect();
+    assert_eq!(kinds, [PendingInputKind::Steer, PendingInputKind::FollowUp]);
+}
+
+#[tokio::test]
+async fn dequeue_restores_queued_prompt_and_attachments_to_composer() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("queued first");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    app.insert_text("draft in progress");
+    let id = app.pending_inputs.back().expect("pending").submission_id;
+    let attachment = tiny_attachment("shot.png");
+    app.on_event(AgentEvent::PromptDequeued {
+        submission_id: Some(id),
+        text: "queued first".to_string(),
+        attachments: vec![attachment],
+    });
+    app.commit_pending();
+    assert!(app.pending_inputs.is_empty());
+    assert_eq!(app.input, "queued first\n\ndraft in progress");
+    assert_eq!(app.cursor, app.input.len());
+    assert_eq!(app.draft_attachments.len(), 1);
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.text.contains("restored queued message")));
+}
+
+#[tokio::test]
+async fn empty_enter_interrupts_active_run_when_input_is_queued() {
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("queued steer");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.pending_inputs.len(), 1);
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.state, "aborting");
+    assert_eq!(app.pending_inputs.len(), 1);
 }
 
 #[tokio::test]

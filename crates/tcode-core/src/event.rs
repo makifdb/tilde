@@ -1,9 +1,18 @@
-use crate::message::{Message, Modality, StopReason, Usage};
+use crate::message::{AttachmentBlock, Message, Modality, StopReason, Usage};
 use crate::output::ToolUsageStat;
 use crate::tool::ToolUi;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserPromptKind {
+    /// A run-starting prompt (idle submit, queued follow-up, or retry).
+    Prompt,
+    /// A steering message delivered into the next turn of an active run.
+    Steer,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +93,25 @@ pub enum AgentEvent {
     },
     RunFinished {
         reason: RunEnd,
+    },
+    /// Emitted when a user-authored prompt is appended to the conversation,
+    /// so UIs can render it at delivery time instead of at submit time.
+    UserPromptDelivered {
+        #[serde(default)]
+        submission_id: Option<u64>,
+        kind: UserPromptKind,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentBlock>,
+    },
+    /// Emitted when a queued submission was withdrawn before delivery (for
+    /// example the dequeue/edit key); the UI restores it to the composer.
+    PromptDequeued {
+        #[serde(default)]
+        submission_id: Option<u64>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentBlock>,
     },
     /// Emitted in response to a host idle probe after all queued prompts and
     /// synthetic background deliveries have drained.

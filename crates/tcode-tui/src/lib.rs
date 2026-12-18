@@ -568,7 +568,8 @@ enum GlobalAction {
     DeleteWordForward,
     WordLeft,
     WordRight,
-    SteerSubmit,
+    FollowUpSubmit,
+    Dequeue,
     CycleVariant,
     ToggleThinking,
     CycleMode,
@@ -660,9 +661,14 @@ const GLOBAL_ACTIONS: &[ActionSpec] = &[
         description: "Move forward one word",
     },
     ActionSpec {
-        action: GlobalAction::SteerSubmit,
-        keys: "Alt+Enter",
-        description: "Steer the active run after the current tool batch",
+        action: GlobalAction::FollowUpSubmit,
+        keys: "Alt+Enter / Ctrl+Q",
+        description: "Queue a follow-up for after the active run (Enter steers while active)",
+    },
+    ActionSpec {
+        action: GlobalAction::Dequeue,
+        keys: "Alt+Up / Shift+Up",
+        description: "Recall the last queued message into the composer",
     },
     ActionSpec {
         action: GlobalAction::CycleVariant,
@@ -713,6 +719,9 @@ fn map_global_action(key: &KeyEvent) -> Option<GlobalAction> {
     {
         return Some(GlobalAction::CycleMode);
     }
+    if key.code == KeyCode::Up && key.modifiers.contains(KeyModifiers::SHIFT) {
+        return Some(GlobalAction::Dequeue);
+    }
     match (ctrl, alt, key.code) {
         (true, false, KeyCode::Char(ch)) => match ch.to_ascii_lowercase() {
             'c' => Some(GlobalAction::Abort),
@@ -729,17 +738,20 @@ fn map_global_action(key: &KeyEvent) -> Option<GlobalAction> {
             't' => Some(GlobalAction::ToggleThinking),
             'b' => Some(GlobalAction::ToggleTasks),
             'w' => Some(GlobalAction::DeleteWordBackward),
+            'q' => Some(GlobalAction::FollowUpSubmit),
             _ => None,
         },
         (true, false, KeyCode::Delete) => Some(GlobalAction::DeleteWordForward),
         (true, false, KeyCode::Left) => Some(GlobalAction::WordLeft),
         (true, false, KeyCode::Right) => Some(GlobalAction::WordRight),
         (true, false, KeyCode::End) => Some(GlobalAction::FollowLatest),
+        (true, false, KeyCode::Up) => Some(GlobalAction::Dequeue),
         (false, true, KeyCode::Backspace) => Some(GlobalAction::DeleteWordBackward),
         (false, true, KeyCode::Delete) => Some(GlobalAction::DeleteWordForward),
         (false, true, KeyCode::Left) => Some(GlobalAction::WordLeft),
         (false, true, KeyCode::Right) => Some(GlobalAction::WordRight),
-        (false, true, KeyCode::Enter) => Some(GlobalAction::SteerSubmit),
+        (false, true, KeyCode::Up) => Some(GlobalAction::Dequeue),
+        (false, true, KeyCode::Enter) => Some(GlobalAction::FollowUpSubmit),
         (false, true, KeyCode::Char(ch)) if ch.eq_ignore_ascii_case(&'t') => {
             Some(GlobalAction::CycleVariant)
         }
@@ -1605,6 +1617,22 @@ struct TextSelection {
 struct Toast {
     text: String,
     until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingInputKind {
+    Steer,
+    FollowUp,
+}
+
+/// A submission held by the host while a run is active. It stays in the
+/// composer band until the host confirms delivery (or a dequeue).
+#[derive(Debug, Clone)]
+struct PendingInput {
+    submission_id: u64,
+    kind: PendingInputKind,
+    text: String,
+    attachment_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2659,6 +2687,8 @@ struct App {
     /// A left press landed on the chip and still awaits its release.
     follow_hint_pressed: bool,
     toast: Option<Toast>,
+    pending_inputs: VecDeque<PendingInput>,
+    pending_input_seq: u64,
     input: String,
     cursor: usize,
     composer_scroll: usize,
@@ -4169,6 +4199,8 @@ impl App {
             follow_hint_pointer: None,
             follow_hint_pressed: false,
             toast: None,
+            pending_inputs: VecDeque::new(),
+            pending_input_seq: 0,
             input: String::new(),
             cursor: 0,
             composer_scroll: 0,
@@ -5103,6 +5135,8 @@ impl App {
             | AgentEvent::BtwSaved { .. }
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::SessionAttached { .. }
+            | AgentEvent::UserPromptDelivered { .. }
+            | AgentEvent::PromptDequeued { .. }
             | AgentEvent::Idle => {}
         }
         self.dirty = true;
@@ -5165,6 +5199,9 @@ impl App {
         }
         if self.tasks_running > 0 {
             segments.push((format!(" · tasks: {} · Ctrl+B", self.tasks_running), 1));
+        }
+        if !self.pending_inputs.is_empty() {
+            segments.push((format!(" · queued: {}", self.pending_inputs.len()), 2));
         }
         segments
     }
@@ -6275,6 +6312,21 @@ impl App {
             }
         }
         match event {
+            AgentEvent::UserPromptDelivered {
+                submission_id,
+                kind: _,
+                text,
+                attachments,
+            } => {
+                self.on_user_prompt_delivered(submission_id, text, attachments);
+            }
+            AgentEvent::PromptDequeued {
+                submission_id,
+                text,
+                attachments,
+            } => {
+                self.on_prompt_dequeued(submission_id, text, attachments);
+            }
             AgentEvent::RunStarted => {
                 self.active = true;
                 self.state = "running";
@@ -6581,6 +6633,7 @@ impl App {
         self.composer_scroll = 0;
         self.drop_approvals(|_| false);
         self.btw_modal = None;
+        self.pending_inputs.clear();
         self.active = false;
         self.started_at = None;
         self.last_spinner_frame = 0;
@@ -7177,6 +7230,74 @@ impl App {
             text: text.to_string(),
             attachments: attachments.to_vec(),
         });
+    }
+
+    fn on_user_prompt_delivered(
+        &mut self,
+        submission_id: Option<u64>,
+        text: String,
+        attachments: Vec<AttachmentBlock>,
+    ) {
+        if let Some(id) = submission_id {
+            if let Some(index) = self
+                .pending_inputs
+                .iter()
+                .position(|pending| pending.submission_id == id)
+            {
+                self.pending_inputs.remove(index);
+            }
+        } else if let Some(index) = self.pending_inputs.iter().position(|pending| {
+            pending.text == text && pending.attachment_count == attachments.len()
+        }) {
+            self.pending_inputs.remove(index);
+        }
+        if text.starts_with("[background-task-result]") {
+            self.ensure_blank();
+            self.pending.push(TranscriptCell::Notice {
+                text,
+                style: theme::accent(),
+                wrap: true,
+            });
+        } else {
+            self.push_user_message(&text, &attachments);
+        }
+        self.dirty = true;
+    }
+
+    fn on_prompt_dequeued(
+        &mut self,
+        submission_id: Option<u64>,
+        text: String,
+        attachments: Vec<AttachmentBlock>,
+    ) {
+        if let Some(id) = submission_id {
+            if let Some(index) = self
+                .pending_inputs
+                .iter()
+                .position(|pending| pending.submission_id == id)
+            {
+                self.pending_inputs.remove(index);
+            }
+        } else if let Some(index) = self.pending_inputs.iter().position(|pending| {
+            pending.text == text && pending.attachment_count == attachments.len()
+        }) {
+            self.pending_inputs.remove(index);
+        }
+        let mut restored = text;
+        if !self.input.is_empty() {
+            if !restored.is_empty() {
+                restored.push_str("\n\n");
+            }
+            restored.push_str(&self.input);
+        }
+        self.input = restored;
+        self.cursor = self.input.len();
+        self.composer_scroll = 0;
+        let mut combined = attachments;
+        combined.extend(std::mem::take(&mut self.draft_attachments));
+        self.draft_attachments = combined;
+        self.show_toast("restored queued message".to_string());
+        self.dirty = true;
     }
 
     fn push_attachment_error(&mut self, message: String) {
@@ -8439,8 +8560,35 @@ impl App {
         self.submit_with(false);
     }
 
-    fn submit_steer(&mut self) {
+    fn submit_follow_up(&mut self) {
         self.submit_with(true);
+    }
+
+    fn next_submission_id(&mut self) -> u64 {
+        self.pending_input_seq = self.pending_input_seq.wrapping_add(1);
+        if self.pending_input_seq == 0 {
+            self.pending_input_seq = 1;
+        }
+        self.pending_input_seq
+    }
+
+    fn interrupt_for_pending(&mut self) {
+        if !self.active || self.pending_inputs.is_empty() {
+            return;
+        }
+        self.quit_armed = false;
+        self.handle.abort();
+        self.state = "aborting";
+        self.show_toast("interrupting \u{b7} sending queued input".to_string());
+        self.dirty = true;
+    }
+
+    fn dequeue_last_pending(&mut self) {
+        let Some(last) = self.pending_inputs.back() else {
+            self.show_toast("no queued messages to restore".to_string());
+            return;
+        };
+        self.handle.dequeue(last.submission_id);
     }
 
     fn startcode_prompt(&mut self, prompt: String) {
@@ -8455,9 +8603,12 @@ impl App {
         self.dirty = true;
     }
 
-    fn submit_with(&mut self, steer: bool) {
+    fn submit_with(&mut self, follow_up: bool) {
         let text = self.input.trim().to_string();
         if text.is_empty() && self.draft_attachments.is_empty() {
+            if self.active && !self.pending_inputs.is_empty() {
+                self.interrupt_for_pending();
+            }
             return;
         }
         if text.starts_with('/') {
@@ -8482,19 +8633,34 @@ impl App {
         self.input_history.record(&text);
         self.clear_input();
         let attachments = std::mem::take(&mut self.draft_attachments);
-        self.push_user_message(&text, &attachments);
         self.transcript_scroll.reset();
         self.scroll_unseen = false;
-        let prompt = UserPrompt::with_attachments(text, attachments);
+        let submission_id = self.next_submission_id();
+        let mut prompt = UserPrompt::with_attachments(text.clone(), attachments);
+        prompt.submission_id = Some(submission_id);
+        let attachment_count = prompt.attachments.len();
         let was_active = self.active;
-        if steer && was_active {
-            self.handle.steer(prompt);
-            self.show_toast("steering current run".to_string());
-        } else {
-            self.handle.prompt(prompt);
-            if was_active {
+        if was_active {
+            let kind = if follow_up {
+                PendingInputKind::FollowUp
+            } else {
+                PendingInputKind::Steer
+            };
+            self.pending_inputs.push_back(PendingInput {
+                submission_id,
+                kind,
+                text,
+                attachment_count,
+            });
+            if kind == PendingInputKind::Steer {
+                self.handle.steer(prompt);
+                self.show_toast("steering current run".to_string());
+            } else {
+                self.handle.prompt(prompt);
                 self.show_toast("queued follow-up".to_string());
             }
+        } else {
+            self.handle.prompt(prompt);
         }
         self.message_count = self.message_count.saturating_add(1);
         if !self.active {
@@ -8550,7 +8716,8 @@ impl App {
             GlobalAction::DeleteWordForward => self.delete_word_forward(),
             GlobalAction::WordLeft => self.move_cursor_word(-1),
             GlobalAction::WordRight => self.move_cursor_word(1),
-            GlobalAction::SteerSubmit => self.submit_steer(),
+            GlobalAction::FollowUpSubmit => self.submit_follow_up(),
+            GlobalAction::Dequeue => self.dequeue_last_pending(),
             GlobalAction::CycleVariant => self.cycle_variant(),
             GlobalAction::ToggleThinking => self.toggle_reasoning_visibility(),
             GlobalAction::CycleMode => self.cycle_mode(),
@@ -10576,18 +10743,50 @@ impl App {
                 Vec::new()
             };
             let strip_height = strip_lines.len() as u16;
+            let pending_lines = if self.pending_inputs.is_empty()
+                || self.auth_modal.is_some()
+                || !self.pending_approvals.is_empty()
+                || self.tasks_modal.is_some()
+                || self.usage_modal.is_some()
+                || self.btw_modal.is_some()
+            {
+                Vec::new()
+            } else {
+                let budget = if area.height <= 12 { 2 } else { 4 };
+                pending_input_lines(&self.pending_inputs, area.width as usize, budget)
+            };
+            let pending_height = pending_lines.len() as u16;
             let mut constraints = vec![Constraint::Min(3), Constraint::Length(1)];
             if strip_height > 0 {
                 constraints.push(Constraint::Length(strip_height));
             }
             constraints.push(Constraint::Length(1));
+            if pending_height > 0 {
+                constraints.push(Constraint::Length(pending_height));
+            }
             constraints.push(Constraint::Length(self.composer_height(area)));
             let chunks = Layout::vertical(constraints).split(area);
-            let (transcript_area, strip_area, status_area, composer_area) = if strip_height > 0 {
-                (chunks[0], Some(chunks[2]), chunks[3], chunks[4])
+            let mut chunk = 0;
+            let transcript_area = chunks[chunk];
+            chunk += 1;
+            chunk += 1;
+            let strip_area = if strip_height > 0 {
+                let area = Some(chunks[chunk]);
+                chunk += 1;
+                area
             } else {
-                (chunks[0], None, chunks[2], chunks[3])
+                None
             };
+            let status_area = chunks[chunk];
+            chunk += 1;
+            let pending_area = if pending_height > 0 {
+                let area = Some(chunks[chunk]);
+                chunk += 1;
+                area
+            } else {
+                None
+            };
+            let composer_area = chunks[chunk];
             let width = transcript_area.width.max(1) as usize;
             let config = LayoutConfig {
                 width,
@@ -10658,6 +10857,9 @@ impl App {
             self.maybe_request_newer_history(placeholder_visible);
             if let (Some(strip_area), false) = (strip_area, strip_lines.is_empty()) {
                 frame.render_widget(Paragraph::new(Text::from(strip_lines)), strip_area);
+            }
+            if let Some(pending_area) = pending_area {
+                frame.render_widget(Paragraph::new(Text::from(pending_lines)), pending_area);
             }
             if self.auth_modal.is_some() {
                 let spinner = self.spinner_icon();
@@ -13084,6 +13286,66 @@ fn render_permission_modal(
     let action_lines =
         approval_action_lines(&choices, selected, inner.width as usize, action_columns);
     frame.render_widget(Paragraph::new(Text::from(action_lines)), actions_area);
+}
+
+fn pending_input_lines(
+    pending: &VecDeque<PendingInput>,
+    width: usize,
+    budget: usize,
+) -> Vec<Line<'static>> {
+    if pending.is_empty() || width < 12 || budget == 0 {
+        return Vec::new();
+    }
+    let hint = " Alt+Up edit \u{b7} Esc interrupt & send";
+    let show_hint = budget >= 2;
+    let item_budget = if show_hint { budget - 1 } else { budget };
+    if item_budget == 0 {
+        return Vec::new();
+    }
+    let total = pending.len();
+    let mut shown = total.min(item_budget);
+    if total > item_budget && item_budget > 1 {
+        shown = item_budget - 1;
+    }
+    let mut lines = Vec::new();
+    for item in pending.iter().take(shown) {
+        let (label, style) = match item.kind {
+            PendingInputKind::Steer => ("steer", theme::warn()),
+            PendingInputKind::FollowUp => ("after run", theme::muted()),
+        };
+        let prefix = format!(" \u{21b3} {label} \u{b7} ");
+        let mut body = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if item.attachment_count > 0 {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            let suffix = if item.attachment_count == 1 {
+                "[+1 attachment]".to_string()
+            } else {
+                format!("[+{} attachments]", item.attachment_count)
+            };
+            body.push_str(&suffix);
+        }
+        let available = width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
+        let clipped = clip_line(&body, available);
+        lines.push(Line::from(vec![
+            Span::styled(prefix, style),
+            Span::styled(clipped, theme::subtle()),
+        ]));
+    }
+    if shown < total && lines.len() < item_budget {
+        lines.push(Line::from(Span::styled(
+            format!(" \u{21b3} \u{2026} +{} more queued", total - shown),
+            theme::muted(),
+        )));
+    }
+    if show_hint && lines.len() < budget {
+        lines.push(Line::from(Span::styled(
+            clip_line(hint, width),
+            theme::muted(),
+        )));
+    }
+    lines
 }
 
 fn render_toast(frame: &mut Frame, area: Rect, toast: Option<&Toast>) {

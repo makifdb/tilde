@@ -47,7 +47,7 @@ pub use config::{
 };
 pub use context::ProjectContext;
 pub use diagnostics::{diagnostics_for, format_diagnostics, Diagnostic, LspServerConfig};
-pub use event::{AgentEvent, RunEnd};
+pub use event::{AgentEvent, RunEnd, UserPromptKind};
 pub use extensions::{
     discover_agents, discover_commands, discover_skills, expand_command, find_agent, find_command,
     find_skill, skill_prompt, skills_index, AgentProfile, CustomCommand, Skill,

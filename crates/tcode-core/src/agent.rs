@@ -1,7 +1,7 @@
 use crate::approval::{ApprovalOutcome, ApprovalRequest, Approver};
 use crate::config::AgentConfig;
 use crate::context::ProjectContext;
-use crate::event::{AgentEvent, RunEnd};
+use crate::event::{AgentEvent, RunEnd, UserPromptKind};
 use crate::extensions::skills_index;
 use crate::hooks::{run_hooks, HookEvent, HookOutcome};
 use crate::logging;
@@ -617,6 +617,7 @@ impl Agent {
             .map(|message| UserPrompt {
                 text: message.text(),
                 attachments: message.attachments().cloned().collect(),
+                submission_id: None,
             })
             .filter(|prompt| !prompt.is_empty())
     }
@@ -874,6 +875,40 @@ impl Agent {
         self.publish_messages();
     }
 
+    /// Appends a user-authored prompt and, when requested, tells UIs that it is
+    /// now part of the conversation (`display == false` for synthetic deliveries).
+    fn commit_user_prompt(&mut self, prompt: UserPrompt, kind: UserPromptKind, display: bool) {
+        let submission_id = prompt.submission_id;
+        let text = prompt.text.clone();
+        let attachments = prompt.attachments.clone();
+        self.append(prompt.into_message());
+        if display {
+            self.emit(AgentEvent::UserPromptDelivered {
+                submission_id,
+                kind,
+                text,
+                attachments,
+            });
+        }
+    }
+
+    /// Drains steering messages queued while the agent was running and appends
+    /// them before the next model request. Returns whether any were delivered.
+    fn drain_steering(&mut self) -> bool {
+        let steered: Vec<UserPrompt> = self
+            .steering
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        if steered.is_empty() {
+            return false;
+        }
+        for prompt in steered {
+            self.commit_user_prompt(prompt, UserPromptKind::Steer, true);
+        }
+        true
+    }
+
     fn finish(&mut self, reason: RunEnd) {
         // Turn boundary: make the append log durable. A crash now loses at
         // most the turn in flight.
@@ -902,6 +937,17 @@ impl Agent {
         prompt: UserPrompt,
         cancel: CancellationToken,
     ) -> Result<RunEnd, ProviderError> {
+        self.run_user_with_display(prompt, true, cancel).await
+    }
+
+    /// Like [`run_user`](Self::run_user), but suppresses the UI delivery event
+    /// for host-injected synthetic prompts (background task reports).
+    pub async fn run_user_with_display(
+        &mut self,
+        prompt: UserPrompt,
+        display: bool,
+        cancel: CancellationToken,
+    ) -> Result<RunEnd, ProviderError> {
         if self.own_undo_turn {
             self.tool_context.snapshots().begin_turn();
         }
@@ -924,7 +970,7 @@ impl Agent {
             return Ok(RunEnd::Aborted);
         }
         let run_cancel = cancel.clone();
-        let result = self.run_user_inner(prompt, run_cancel).await;
+        let result = self.run_user_inner(prompt, display, run_cancel).await;
         let reason = match &result {
             Ok(end) => format!("{end:?}").to_ascii_lowercase(),
             Err(error) => format!("error: {error}"),
@@ -968,9 +1014,10 @@ impl Agent {
     async fn run_user_inner(
         &mut self,
         prompt: UserPrompt,
+        display: bool,
         cancel: CancellationToken,
     ) -> Result<RunEnd, ProviderError> {
-        self.append(prompt.into_message());
+        self.commit_user_prompt(prompt, UserPromptKind::Prompt, display);
         self.emit(AgentEvent::RunStarted);
         self.budget_warned = false;
         let budget_started = Instant::now();
@@ -1018,14 +1065,7 @@ impl Agent {
             }
             self.inject_workspace_notices();
             self.emit(AgentEvent::TurnStarted { turn });
-            let steered: Vec<UserPrompt> = self
-                .steering
-                .lock()
-                .map(|mut queue| queue.drain(..).collect())
-                .unwrap_or_default();
-            for prompt in steered {
-                self.append(prompt.into_message());
-            }
+            self.drain_steering();
             let last_turn = configured_turns > 0 && turn == max_turns;
             if last_turn {
                 self.emit(AgentEvent::Notice {
@@ -1195,6 +1235,11 @@ impl Agent {
                         self.finish(RunEnd::Aborted);
                         return Ok(RunEnd::Aborted);
                     }
+                    continue;
+                }
+                // User steering wins over automatic todo continuation and keeps
+                // the run alive even when the model stopped without tool calls.
+                if self.drain_steering() {
                     continue;
                 }
                 let incomplete = incomplete_todos(&self.tool_context);
@@ -5914,6 +5959,122 @@ mod tests {
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert!(recorded[1].iter().any(|text| text == "steer me"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct FinalTurnSteeringProvider {
+        steering: Arc<Mutex<VecDeque<UserPrompt>>>,
+        requests: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for FinalTurnSteeringProvider {
+        fn name(&self) -> &str {
+            "final-turn-steering-test"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>
+        {
+            let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(texts);
+                requests.len() == 1
+            };
+            let events = if first {
+                let mut steer = UserPrompt::text("steer during final answer");
+                steer.submission_id = Some(8);
+                self.steering.lock().unwrap().push_back(steer);
+                vec![
+                    Ok(ProviderEvent::Text(Arc::from("first answer"))),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderEvent::Text(Arc::from("second answer"))),
+                    Ok(ProviderEvent::Done {
+                        stop: StopReason::Stop,
+                    }),
+                ]
+            };
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_during_final_answer_continues_the_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-final-steering-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let context = ToolContext::new(&dir, &[]).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(FinalTurnSteeringProvider {
+                steering: steering.clone(),
+                requests: requests.clone(),
+            }),
+            AgentConfig {
+                max_turns: 4,
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            context,
+            tx,
+        );
+        agent.steering = steering;
+        let mut prompt = UserPrompt::text("start");
+        prompt.submission_id = Some(7);
+        let end = agent
+            .run_user(prompt, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(end, RunEnd::Completed);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "steer must start another turn");
+        assert_eq!(recorded[1][0], "start");
+        assert!(recorded[1].iter().any(|text| text == "first answer"));
+        assert!(recorded[1]
+            .iter()
+            .any(|text| text == "steer during final answer"));
+        drop(recorded);
+        let mut delivered = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::UserPromptDelivered {
+                submission_id,
+                kind,
+                text,
+                ..
+            } = event
+            {
+                delivered.push((submission_id, kind, text));
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (Some(7), UserPromptKind::Prompt, "start".to_string()),
+                (
+                    Some(8),
+                    UserPromptKind::Steer,
+                    "steer during final answer".to_string()
+                ),
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

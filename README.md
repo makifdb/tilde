@@ -109,9 +109,14 @@ draft (recoverable with `Ctrl+Z`), and pressing it twice on an empty composer
 quits. Multi-line paste is preserved, and ↑/↓ recall
 previously sent prompts when the cursor is on the first/last composer row
 (including rows created by wrapping).
-While a run is active, `Enter` queues a follow-up for after the run; `Alt+Enter`
-steers the current run after its current tool batch. `/keys` lists the global
-bindings.
+While a run is active, `Enter` steers the current run: the message is delivered at
+the next safe point (after the model response and its tool calls, before the next
+model request). `Alt+Enter` (or `Ctrl+Q`) queues a follow-up for after the run.
+Queued messages stay in a pending band above the composer until the agent
+actually admits them, then enter the transcript at that point; `Alt+Up`
+(`Shift+Up` or `Ctrl+Up`) recalls the last queued message into the editor, and an
+empty `Enter` (or `Esc`) aborts the active run so queued steering is sent next.
+`/keys` lists the global bindings.
 Type `@` to open the workspace file palette; Tab or Enter inserts the selected
 path. Selecting an image or PDF attaches it instead of inserting the path.
 `Ctrl+V` pastes an image from the clipboard as an attachment (or falls back to

@@ -2714,6 +2714,7 @@ name = "tcode-host"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "serde_json",
  "tcode-core",
  "tcode-providers",

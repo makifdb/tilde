@@ -372,6 +372,8 @@ impl Message {
 pub struct UserPrompt {
     pub text: String,
     pub attachments: Vec<AttachmentBlock>,
+    /// Correlates a queued UI submission with its delivery/dequeue events.
+    pub submission_id: Option<u64>,
 }
 
 impl UserPrompt {
@@ -379,6 +381,7 @@ impl UserPrompt {
         Self {
             text: text.into(),
             attachments: Vec::new(),
+            submission_id: None,
         }
     }
 
@@ -386,6 +389,7 @@ impl UserPrompt {
         Self {
             text: text.into(),
             attachments,
+            submission_id: None,
         }
     }
 

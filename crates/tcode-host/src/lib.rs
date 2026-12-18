@@ -39,6 +39,10 @@ enum AgentCommand {
     /// Installs a callback used after any session switch.
     SetSessionSwitchHook(SessionSwitchHook),
     Abort,
+    /// Withdraws a still-queued submission from the follow-up or steering queue.
+    Dequeue {
+        submission_id: u64,
+    },
     SetModel(String),
     SetReasoningEffort(Option<String>),
     NewSession,
@@ -323,6 +327,11 @@ impl AgentHandle {
         let _ = self.tx.send(AgentCommand::Abort);
     }
 
+    /// Withdraws a queued submission so the UI can restore it to the editor.
+    pub fn dequeue(&self, submission_id: u64) {
+        let _ = self.tx.send(AgentCommand::Dequeue { submission_id });
+    }
+
     pub fn set_model(&self, model: impl Into<String>) {
         let _ = self.tx.send(AgentCommand::SetModel(model.into()));
     }
@@ -588,6 +597,7 @@ async fn run_loop(
             let outcome = run_prompt(
                 &mut agent,
                 queued.prompt,
+                synthetic,
                 &steering,
                 &mut commands,
                 &mut queue,
@@ -597,6 +607,11 @@ async fn run_loop(
                 &mut btw_host,
             )
             .await;
+            if !outcome.shutdown {
+                // Any steering left behind by an abort, a max-turn stop, or a
+                // race at the final boundary runs next instead of stranding.
+                requeue_steering(&steering, &mut queue);
+            }
             if outcome.completed
                 && !synthetic
                 && agent.auto_title_enabled()
@@ -673,17 +688,28 @@ async fn run_loop(
                 let _ = event_tx.send(AgentEvent::Idle);
             }
             Some(AgentCommand::Abort) => {}
+            Some(AgentCommand::Dequeue { submission_id }) => {
+                if let Some(prompt) = dequeue_submission(submission_id, &mut queue, &steering) {
+                    emit_prompt_dequeued(&event_tx, submission_id, &prompt);
+                }
+            }
             Some(AgentCommand::SetModel(model)) => agent.set_model(model),
             Some(AgentCommand::SetReasoningEffort(effort)) => agent.set_reasoning_effort(effort),
             Some(AgentCommand::NewSession) if lazy_session => {
+                clear_steering(&steering);
                 pending_new_session =
                     handle_lazy_new_session(&mut agent, &event_tx, session_hook.as_ref());
             }
             Some(AgentCommand::NewSession) => {
+                clear_steering(&steering);
                 handle_new_session(&mut agent, &event_tx, session_hook.as_ref())
             }
-            Some(AgentCommand::Undo) => handle_undo(&mut agent, &event_tx, session_hook.as_ref()),
+            Some(AgentCommand::Undo) => {
+                clear_steering(&steering);
+                handle_undo(&mut agent, &event_tx, session_hook.as_ref())
+            }
             Some(AgentCommand::Resume(path)) => {
+                clear_steering(&steering);
                 handle_resume(&mut agent, &event_tx, path, session_hook.as_ref())
             }
             Some(AgentCommand::Compact(focus)) => {
@@ -710,6 +736,7 @@ async fn run_loop(
             }
             Some(AgentCommand::Export(path)) => handle_export(&agent, &event_tx, path),
             Some(AgentCommand::Retry) => {
+                clear_steering(&steering);
                 if let Some(prompt) = handle_retry(&mut agent, &event_tx, session_hook.as_ref()) {
                     queue.push_back(QueuedPrompt {
                         prompt,
@@ -719,8 +746,12 @@ async fn run_loop(
                     });
                 }
             }
-            Some(AgentCommand::Fork) => handle_fork(&mut agent, &event_tx, session_hook.as_ref()),
+            Some(AgentCommand::Fork) => {
+                clear_steering(&steering);
+                handle_fork(&mut agent, &event_tx, session_hook.as_ref())
+            }
             Some(AgentCommand::Leaf(id)) => {
+                clear_steering(&steering);
                 handle_leaf(&mut agent, &event_tx, id, session_hook.as_ref())
             }
             Some(AgentCommand::ContextReport) => emit_notice(&event_tx, agent.context_report()),
@@ -790,6 +821,7 @@ async fn run_loop(
 async fn run_prompt(
     agent: &mut Agent,
     prompt: UserPrompt,
+    synthetic: bool,
     steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
     commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
     queue: &mut VecDeque<QueuedPrompt>,
@@ -799,7 +831,7 @@ async fn run_prompt(
     btw: &mut BtwHost,
 ) -> PromptOutcome {
     let cancel = CancellationToken::new();
-    let run = agent.run_user(prompt, cancel.clone());
+    let run = agent.run_user_with_display(prompt, !synthetic, cancel.clone());
     tokio::pin!(run);
     let mut pending_model = None;
     let mut pending_effort = None;
@@ -847,6 +879,11 @@ async fn run_prompt(
                 Some(AgentCommand::RequestIdle)
                 | Some(AgentCommand::SetSessionSwitchHook(_)) => {}
                 Some(AgentCommand::Abort) => cancel.cancel(),
+                Some(AgentCommand::Dequeue { submission_id }) => {
+                    if let Some(prompt) = dequeue_submission(submission_id, queue, steering) {
+                        emit_prompt_dequeued(events, submission_id, &prompt);
+                    }
+                }
                 Some(AgentCommand::SetModel(model)) => pending_model = Some(model),
                 Some(AgentCommand::SetReasoningEffort(effort)) => pending_effort = Some(effort),
                 Some(AgentCommand::HistoryPage {
@@ -967,6 +1004,60 @@ async fn run_prompt(
             }
         }
     }
+}
+
+fn requeue_steering(
+    steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
+    queue: &mut VecDeque<QueuedPrompt>,
+) {
+    let leftover: Vec<UserPrompt> = steering
+        .lock()
+        .map(|mut pending| pending.drain(..).collect())
+        .unwrap_or_default();
+    for prompt in leftover.into_iter().rev() {
+        queue.push_front(QueuedPrompt {
+            prompt,
+            synthetic: false,
+            notice: None,
+            usage: None,
+        });
+    }
+}
+
+fn clear_steering(steering: &Arc<Mutex<VecDeque<UserPrompt>>>) {
+    if let Ok(mut pending) = steering.lock() {
+        pending.clear();
+    }
+}
+
+fn dequeue_submission(
+    submission_id: u64,
+    queue: &mut VecDeque<QueuedPrompt>,
+    steering: &Arc<Mutex<VecDeque<UserPrompt>>>,
+) -> Option<UserPrompt> {
+    if let Some(index) = queue
+        .iter()
+        .position(|queued| !queued.synthetic && queued.prompt.submission_id == Some(submission_id))
+    {
+        return queue.remove(index).map(|queued| queued.prompt);
+    }
+    let mut pending = steering.lock().ok()?;
+    let index = pending
+        .iter()
+        .position(|prompt| prompt.submission_id == Some(submission_id))?;
+    pending.remove(index)
+}
+
+fn emit_prompt_dequeued(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    submission_id: u64,
+    prompt: &UserPrompt,
+) {
+    let _ = events.send(AgentEvent::PromptDequeued {
+        submission_id: Some(submission_id),
+        text: prompt.text.clone(),
+        attachments: prompt.attachments.clone(),
+    });
 }
 
 fn send_history_page(
