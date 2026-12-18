@@ -367,10 +367,7 @@ fn catastrophic_reason(command: &str) -> Option<String> {
     if raw_catastrophic_rm(command) {
         return Some("recursive delete of a protected root".to_string());
     }
-    if lower.contains("> /dev/sd")
-        || lower.contains("> /dev/disk")
-        || lower.contains("> /dev/rdisk")
-    {
+    if block_device_redirect(command) {
         return Some("redirect to a block device".to_string());
     }
     if recursive_permission_root(command) {
@@ -516,6 +513,126 @@ fn git_clean_root(command: &str) -> bool {
 /// here-strings, trap actions and nested shells (`bash -c '...'`) while
 /// treating quoted text and heredoc bodies passed to non-shell commands as
 /// data. A segment-level fallback covers commands tree-sitter cannot parse.
+fn block_device_redirect(command: &str) -> bool {
+    block_device_redirect_depth(command, 0)
+}
+
+fn block_device_redirect_depth(command: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if let Some(found) = block_device_redirect_in_ast(command, depth) {
+        return found;
+    }
+    let lower = command.to_ascii_lowercase();
+    lower.contains("> /dev/sd") || lower.contains("> /dev/disk") || lower.contains("> /dev/rdisk")
+}
+
+fn block_device_redirect_in_ast(command: &str, depth: usize) -> Option<bool> {
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return None;
+    }
+    let tree = parser.parse(command, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    Some(block_device_redirect_in_node(
+        tree.root_node(),
+        command,
+        depth,
+    ))
+}
+
+fn block_device_redirect_in_node(node: Node<'_>, source: &str, depth: usize) -> bool {
+    match node.kind() {
+        "file_redirect" => {
+            if block_device_redirect_target(node, source) {
+                return true;
+            }
+        }
+        "command" => {
+            let words = command_words(node, source);
+            let index = leading_command_index(&words);
+            if let Some(first_word) = words.get(index) {
+                let first = first_word
+                    .text
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&first_word.text);
+                let args = &words[index + 1..];
+                if let Some(script) = shell_inline_script(first, args) {
+                    if block_device_redirect_depth(&script, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        "heredoc_redirect" => {
+            if let Some(script) = heredoc_shell_script(node, source) {
+                if block_device_redirect_depth(&script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        "herestring_redirect" => {
+            if let Some(script) = herestring_shell_script(node, source) {
+                if block_device_redirect_depth(&script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .any(|child| block_device_redirect_in_node(child, source, depth))
+}
+
+fn block_device_redirect_target(node: Node<'_>, source: &str) -> bool {
+    let mut operator = None;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() {
+            continue;
+        }
+        let kind = child.kind();
+        if matches!(
+            kind,
+            ">" | ">>" | ">|" | "&>" | "&>>" | ">&" | "<" | "<&" | "<&-" | ">&-"
+        ) {
+            operator = Some(kind);
+        }
+    }
+    let Some(operator) = operator else {
+        return false;
+    };
+    if !matches!(operator, ">" | ">>" | ">|" | "&>" | "&>>" | ">&") {
+        return false;
+    }
+    let mut dest_parts = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children_by_field_name("destination", &mut cursor) {
+        dest_parts.push(node_text(child, source));
+    }
+    if dest_parts.is_empty() {
+        return false;
+    }
+    let Some(word) = lex_word(&dest_parts.concat()) else {
+        return false;
+    };
+    if operator == ">&" && word.text.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    if word.text == "/dev/null" || word.text == "&1" || word.text == "&2" {
+        return false;
+    }
+    is_block_device_target(&word.text)
+}
+
 fn raw_catastrophic_rm(command: &str) -> bool {
     raw_catastrophic_rm_depth(command, 0)
 }
@@ -1819,6 +1936,18 @@ mod tests {
             review_command("dd if=/dev/zero of=/dev/null count=1").risk,
             RiskLevel::Confirm
         );
+        for command in [
+            "echo hi > /dev/sda",
+            "cat >> /dev/disk0",
+            "bash -c 'echo hi > /dev/disk0'",
+            "cat <<'EOF' > /dev/rdisk1\nhi\nEOF",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should be catastrophic: {command}"
+            );
+        }
         assert_eq!(
             review_command("chmod -R 777 /tmp/foo").risk,
             RiskLevel::Confirm
@@ -1840,6 +1969,9 @@ mod tests {
             "grep \"rm -rf /\" src/lib.rs",
             "git commit -m \"fix rm -rf / guard\"",
             "cat <<'EOF'\nrm -rf /\nEOF",
+            "echo \"echo hi > /dev/sda\"",
+            "git commit -m \"document > /dev/disk0 handling\"",
+            "cat <<'EOF'\necho hi > /dev/sda\nEOF",
         ] {
             assert_ne!(
                 review_command(command).risk,
