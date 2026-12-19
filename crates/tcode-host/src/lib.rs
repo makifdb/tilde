@@ -28,6 +28,11 @@ pub type SessionSwitchHook = Arc<dyn Fn(Option<&Path>, &ToolContext) + Send + Sy
 enum AgentCommand {
     Prompt(UserPrompt),
     Steer(UserPrompt),
+    /// Appends contextual user-role text without starting a model run.
+    InjectContext {
+        kind: MessageKind,
+        text: String,
+    },
     /// A synthetic automated event (for example a background subagent report)
     /// that wakes the agent and is not shown as a user-authored message.
     Synthetic {
@@ -316,6 +321,15 @@ impl AgentHandle {
 
     pub fn steer(&self, prompt: impl Into<UserPrompt>) {
         let _ = self.tx.send(AgentCommand::Steer(prompt.into()));
+    }
+
+    /// Adds contextual text for the model's next prompt without starting a
+    /// turn immediately.
+    pub fn inject_context(&self, kind: MessageKind, text: impl Into<String>) {
+        let _ = self.tx.send(AgentCommand::InjectContext {
+            kind,
+            text: text.into(),
+        });
     }
 
     /// Delivers an automated event that wakes the agent when idle or queues it
@@ -702,6 +716,7 @@ async fn run_loop(
     }
     let mut queue: VecDeque<QueuedPrompt> = VecDeque::new();
     let mut inbox: VecDeque<AgentCommand> = VecDeque::new();
+    let mut pending_context: VecDeque<Message> = VecDeque::new();
     let mut session_hook: Option<SessionSwitchHook> = None;
     let mut btw_host = BtwHost::default();
     let mut fork_source = ForkSource::capture(&agent);
@@ -761,8 +776,12 @@ async fn run_loop(
                 &event_tx,
                 &fork_source,
                 &mut btw_host,
+                &mut pending_context,
             )
             .await;
+            for message in pending_context.drain(..) {
+                agent.inject_context_message(message);
+            }
             if !outcome.shutdown {
                 // Any steering left behind by an abort, a max-turn stop, or a
                 // race at the final boundary runs next instead of stranding.
@@ -844,6 +863,9 @@ async fn run_loop(
                 notice: Some(notice),
                 usage,
             }),
+            Some(AgentCommand::InjectContext { kind, text }) => {
+                agent.inject_context(kind, text);
+            }
             Some(AgentCommand::Goal(command)) => {
                 handle_goal_command(&mut agent, &event_tx, &mut queue, command);
                 if !agent.goal_should_continue() {
@@ -1005,6 +1027,7 @@ async fn run_prompt(
     events: &mpsc::UnboundedSender<AgentEvent>,
     fork_source: &ForkSource,
     btw: &mut BtwHost,
+    pending_context: &mut VecDeque<Message>,
 ) -> PromptOutcome {
     let cancel = CancellationToken::new();
     let interrupt_flag = agent.interrupt_on_steer_flag();
@@ -1054,6 +1077,9 @@ async fn run_prompt(
                         notice: Some(notice),
                         usage,
                     });
+                }
+                Some(AgentCommand::InjectContext { kind, text }) => {
+                    pending_context.push_back(Message::synthetic_user(kind, text));
                 }
                 Some(AgentCommand::Goal(command)) => {
                     if matches!(command, GoalCommand::Pause | GoalCommand::Drop) {

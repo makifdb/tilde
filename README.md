@@ -839,11 +839,20 @@ Session commands in the TUI:
   only while N jobs are still running; finished jobs keep their output readable
   but are pruned to the 8 newest. Jobs are kept across `/new` and `/resume`
   because they are real processes, and are killed when the TUI exits.
-- `!<command>` runs a shell command in the workspace without waking the agent
-  and without an approval prompt; the opt-in sandbox wraps it like `/bg`. The
-  transcript shows the command, its output (ANSI stripped, 120 lines per
-  stream) and a non-zero exit code. Esc/Ctrl+C kills the process group instead
-  of quitting, the status bar shows `!<command> · Ns` while it runs, and the
+- `!<command>` opens an interactive shell modal in the workspace without
+  waking the agent and without an approval prompt; the opt-in sandbox wraps it
+  like `/bg`. Commands run on a PTY sized to the modal body so prompts that
+  need a terminal (`brew update`/`brew upgrade` confirmation, `sudo`/`ssh`
+  passwords, `read`) accept keyboard input. Output streams live (ANSI/OSC
+  stripped, CRLF normalized) into a scrollback with the command, its output
+  and non-zero exit codes; while a command runs, keys go to the child and
+  `Esc` cancels the process group, `Ctrl+C` is sent to the child. When idle,
+  the modal returns to the command prompt: use `↑/↓` history, `cd` (persists
+  across commands in the modal), `clear`/Ctrl+L to clear the scrollback, and
+  `exit` to close. `Ctrl+S` shares the last completed command's bounded,
+  sanitized result with the model for its next prompt (default is local-only).
+  Full-screen terminal applications (`vim`, `htop`) are not supported yet.
+  The status bar shows `!<command> · Ns` while it runs, and the initial
   command is recorded in input history for Up-arrow recall.
 - `/tasks` lists active subagents with live turn/tool/token progress; `/tasks
   all` adds recent finished tasks (kept up to 16), `/tasks <id>` shows details

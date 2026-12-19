@@ -1,8 +1,10 @@
 use async_trait::async_trait;
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tcode_core::{Tool, ToolContext, ToolError, ToolOutput, ToolReview, ToolTier, ToolUi};
@@ -226,8 +228,10 @@ impl Tool for BashTool {
             stdout,
             stdout_capture.clone(),
             activity_tx.clone(),
+            None,
         ));
-        let mut stderr_task = tokio::spawn(read_pipe(stderr, stderr_capture.clone(), activity_tx));
+        let mut stderr_task =
+            tokio::spawn(read_pipe(stderr, stderr_capture.clone(), activity_tx, None));
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut child_done = false;
@@ -481,6 +485,20 @@ pub struct ShellResult {
     pub cancelled: bool,
 }
 
+/// Which pipe a streamed shell output chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellStreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// One normalized chunk of `!` command output, sent while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellChunk {
+    pub stream: ShellStreamKind,
+    pub text: String,
+}
+
 /// Lines kept per stream in a `!` command result before an omission marker.
 const SHELL_OUTPUT_LINES: usize = 120;
 
@@ -494,6 +512,410 @@ pub async fn run_shell_foreground(
     sandbox: Option<&Sandbox>,
     cancel: CancellationToken,
 ) -> Result<ShellResult, String> {
+    run_shell_foreground_inner(cwd, command, sandbox, cancel, None).await
+}
+
+/// Streaming variant of [`run_shell_foreground`]: sends normalized stdout and
+/// stderr chunks as they arrive so the TUI can render output live.
+pub async fn run_shell_foreground_stream(
+    cwd: &std::path::Path,
+    command: &str,
+    sandbox: Option<&Sandbox>,
+    cancel: CancellationToken,
+    chunks: tokio::sync::mpsc::UnboundedSender<ShellChunk>,
+) -> Result<ShellResult, String> {
+    run_shell_foreground_inner(cwd, command, sandbox, cancel, Some(chunks)).await
+}
+
+/// Input/resize control messages for a PTY-backed `!` shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellPtyControl {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Options for [`run_shell_pty_stream`].
+pub struct ShellPtyOptions {
+    pub cols: u16,
+    pub rows: u16,
+    pub control: tokio::sync::mpsc::UnboundedReceiver<ShellPtyControl>,
+}
+
+/// Runs a shell command attached to a real PTY so interactive prompts can
+/// read from stdin. Output is merged (stdout/stderr) and streamed through the
+/// same line-based normalizer as the pipe runner; there is no VT grid yet.
+pub async fn run_shell_pty_stream(
+    cwd: &std::path::Path,
+    command: &str,
+    sandbox: Option<&Sandbox>,
+    cancel: CancellationToken,
+    mut options: ShellPtyOptions,
+    chunks: tokio::sync::mpsc::UnboundedSender<ShellChunk>,
+) -> Result<ShellResult, String> {
+    if command.trim().is_empty() {
+        return Err("command must not be empty".to_string());
+    }
+    let (shell, shell_args) = shell_invocation(command);
+    let (program, shell_args) = if let Some(sandbox) = sandbox {
+        sandbox.wrap(&shell, &shell_args)
+    } else {
+        (shell, shell_args)
+    };
+    let initial_cols = options.cols.max(1);
+    let initial_rows = options.rows.max(1);
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: initial_rows,
+            cols: initial_cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| format!("cannot open pty: {error}"))?;
+    let mut cmd = CommandBuilder::new(&program);
+    cmd.args(&shell_args);
+    cmd.cwd(cwd);
+    let pwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    cmd.env("PWD", &pwd);
+    if std::env::var("TERM").map_or(true, |value| value.is_empty() || value == "dumb") {
+        cmd.env("TERM", "xterm-256color");
+    }
+    cmd.set_controlling_tty(true);
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|error| format!("cannot run command: {error}"))?;
+    drop(pair.slave);
+    let pid = child.process_id();
+    let master = pair.master;
+    let size = Arc::new(AtomicU32::new(pack_pty_size(initial_cols, initial_rows)));
+    let capture = Arc::new(Mutex::new(BoundedCapture::new()));
+    let (pty_tx, pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let processor = PtyOutputProcessor::new(capture.clone(), chunks, pty_tx.clone(), size.clone());
+
+    #[cfg(unix)]
+    let (mut reader_task, mut writer_task) = {
+        use std::os::fd::OwnedFd;
+        let raw_fd = master
+            .as_raw_fd()
+            .ok_or_else(|| "pty master has no file descriptor".to_string())?;
+        let read_fd =
+            dup_nonblocking(raw_fd).map_err(|error| format!("pty dup failed: {error}"))?;
+        let write_fd =
+            dup_nonblocking(raw_fd).map_err(|error| format!("pty dup failed: {error}"))?;
+        // SAFETY: `OwnedFd` owns the duplicated descriptor and we keep it
+        // alive until the AsyncFd is dropped.
+        let reader = unsafe { tokio::io::unix::AsyncFd::<OwnedFd>::register(read_fd) }
+            .map_err(|error| format!("pty read registration failed: {error:?}"))?;
+        let writer = unsafe { tokio::io::unix::AsyncFd::<OwnedFd>::register(write_fd) }
+            .map_err(|error| format!("pty write registration failed: {error:?}"))?;
+        (
+            tokio::spawn(read_pty_unix(reader, processor)),
+            tokio::spawn(write_pty_unix(writer, pty_rx)),
+        )
+    };
+
+    #[cfg(not(unix))]
+    let (mut reader_task, mut writer_task) = {
+        use std::io::{Read, Write};
+        let mut reader = master
+            .try_clone_reader()
+            .map_err(|error| format!("pty reader failed: {error}"))?;
+        let mut writer = master
+            .take_writer()
+            .map_err(|error| format!("pty writer failed: {error}"))?;
+        let mut reader_processor = processor;
+        let reader_task = tokio::task::spawn_blocking(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => reader_processor.process(&buffer[..read], false),
+                }
+            }
+            reader_processor.process(&[], true);
+        });
+        let writer_task = tokio::task::spawn_blocking(move || {
+            let mut writer = writer;
+            while let Some(bytes) = pty_rx.blocking_recv() {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+        (reader_task, writer_task)
+    };
+
+    let mut cancelled = false;
+    let mut kill_deadline: Option<tokio::time::Instant> = None;
+    let mut status = None;
+    let mut wait_error = None;
+    let mut control_open = true;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled(), if !cancelled => {
+                cancelled = true;
+                kill_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                kill_group(pid);
+                let _ = child.kill();
+            }
+            control = options.control.recv(), if control_open => {
+                match control {
+                    Some(ShellPtyControl::Input(bytes)) => {
+                        if !bytes.is_empty() {
+                            let _ = pty_tx.send(bytes);
+                        }
+                    }
+                    Some(ShellPtyControl::Resize { cols, rows }) => {
+                        let cols = cols.max(1);
+                        let rows = rows.max(1);
+                        let _ = master.resize(PtySize {
+                            rows,
+                            cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        });
+                        size.store(pack_pty_size(cols, rows), Ordering::Relaxed);
+                    }
+                    None => control_open = false,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                match child.try_wait() {
+                    Ok(Some(exit)) => {
+                        status = Some(exit);
+                        break;
+                    }
+                    Ok(None) => {
+                        if kill_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        wait_error = Some(format!("shell wait failed: {error}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let drain = if cancelled {
+        KILL_DRAIN
+    } else {
+        EXIT_STDIO_GRACE
+    };
+    if tokio::time::timeout(drain, &mut reader_task).await.is_err() {
+        reader_task.abort();
+    }
+    drop(pty_tx);
+    if tokio::time::timeout(Duration::from_millis(100), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    if let Some(error) = wait_error {
+        return Err(error);
+    }
+    let exit_code = if cancelled {
+        None
+    } else {
+        status.map(|status| status.exit_code() as i32)
+    };
+    let raw = capture
+        .lock()
+        .map(|capture| capture.finish())
+        .unwrap_or_default();
+    let mut clean = String::new();
+    let mut replies = Vec::new();
+    let mut normalizer = StreamNormalizer::new();
+    let packed = size.load(Ordering::Relaxed);
+    let cols = (packed & 0xffff) as u16;
+    let rows = (packed >> 16) as u16;
+    normalizer.push_with_replies(&raw, true, &mut clean, &mut replies, cols, rows);
+    let stdout = crate::jobs::cap_lines(
+        &normalize_terminal_text(clean.trim_end()),
+        SHELL_OUTPUT_LINES,
+    );
+    Ok(ShellResult {
+        exit_code,
+        stdout,
+        stderr: String::new(),
+        cancelled,
+    })
+}
+
+fn pack_pty_size(cols: u16, rows: u16) -> u32 {
+    (u32::from(rows) << 16) | u32::from(cols)
+}
+
+struct PtyOutputProcessor {
+    normalizer: StreamNormalizer,
+    capture: Arc<Mutex<BoundedCapture>>,
+    chunks: tokio::sync::mpsc::UnboundedSender<ShellChunk>,
+    replies: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    size: Arc<AtomicU32>,
+}
+
+impl PtyOutputProcessor {
+    fn new(
+        capture: Arc<Mutex<BoundedCapture>>,
+        chunks: tokio::sync::mpsc::UnboundedSender<ShellChunk>,
+        replies: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        size: Arc<AtomicU32>,
+    ) -> Self {
+        Self {
+            normalizer: StreamNormalizer::new(),
+            capture,
+            chunks,
+            replies,
+            size,
+        }
+    }
+
+    fn process(&mut self, data: &[u8], flush: bool) {
+        if !data.is_empty() {
+            if let Ok(mut capture) = self.capture.lock() {
+                capture.push(data);
+            }
+        }
+        let packed = self.size.load(Ordering::Relaxed);
+        let cols = (packed & 0xffff) as u16;
+        let rows = (packed >> 16) as u16;
+        let mut text = String::new();
+        let mut replies = Vec::new();
+        self.normalizer
+            .push_with_replies(data, flush, &mut text, &mut replies, cols, rows);
+        if !text.is_empty() {
+            let _ = self.chunks.send(ShellChunk {
+                stream: ShellStreamKind::Stdout,
+                text,
+            });
+        }
+        if !replies.is_empty() {
+            let _ = self.replies.send(replies);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dup_nonblocking(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    unsafe {
+        let duplicate = libc::dup(fd);
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd_flags = libc::fcntl(duplicate, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(duplicate, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            let error = std::io::Error::last_os_error();
+            libc::close(duplicate);
+            return Err(error);
+        }
+        let status_flags = libc::fcntl(duplicate, libc::F_GETFL);
+        if status_flags < 0
+            || libc::fcntl(duplicate, libc::F_SETFL, status_flags | libc::O_NONBLOCK) < 0
+        {
+            let error = std::io::Error::last_os_error();
+            libc::close(duplicate);
+            return Err(error);
+        }
+        Ok(OwnedFd::from_raw_fd(duplicate))
+    }
+}
+
+#[cfg(unix)]
+async fn read_pty_unix(
+    reader: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    mut processor: PtyOutputProcessor,
+) {
+    use std::os::fd::AsRawFd;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let mut guard = match reader.readable().await {
+            Ok(guard) => guard,
+            Err(_) => break,
+        };
+        let read = match guard.try_io(|inner| {
+            let count =
+                unsafe { libc::read(inner.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EIO) {
+                    return Ok(0);
+                }
+                Err(error)
+            } else {
+                Ok(count as usize)
+            }
+        }) {
+            Ok(Ok(count)) => count,
+            Ok(Err(_)) => break,
+            Err(_) => continue,
+        };
+        if read == 0 {
+            break;
+        }
+        processor.process(&buffer[..read], false);
+    }
+    processor.process(&[], true);
+}
+
+#[cfg(unix)]
+async fn write_pty_unix(
+    writer: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    use std::os::fd::AsRawFd;
+    while let Some(bytes) = rx.recv().await {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let mut guard = match writer.writable().await {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            let written = match guard.try_io(|inner| {
+                let count = unsafe {
+                    libc::write(
+                        inner.as_raw_fd(),
+                        bytes[offset..].as_ptr().cast(),
+                        bytes.len() - offset,
+                    )
+                };
+                if count < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        Err(error)
+                    } else if error.raw_os_error() == Some(libc::EIO) {
+                        Ok(0)
+                    } else {
+                        Err(error)
+                    }
+                } else {
+                    Ok(count as usize)
+                }
+            }) {
+                Ok(Ok(count)) => count,
+                Ok(Err(_)) => return,
+                Err(_) => continue,
+            };
+            if written == 0 {
+                return;
+            }
+            offset += written;
+        }
+    }
+}
+
+async fn run_shell_foreground_inner(
+    cwd: &std::path::Path,
+    command: &str,
+    sandbox: Option<&Sandbox>,
+    cancel: CancellationToken,
+    chunks: Option<tokio::sync::mpsc::UnboundedSender<ShellChunk>>,
+) -> Result<ShellResult, String> {
     if command.trim().is_empty() {
         return Err("command must not be empty".to_string());
     }
@@ -504,9 +926,11 @@ pub async fn run_shell_foreground(
         (shell, shell_args)
     };
     let mut process = Command::new(program);
+    let pwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     process
         .args(shell_args)
         .current_dir(cwd)
+        .env("PWD", pwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -528,12 +952,25 @@ pub async fn run_shell_foreground(
     let stdout_capture = Arc::new(Mutex::new(BoundedCapture::new()));
     let stderr_capture = Arc::new(Mutex::new(BoundedCapture::new()));
     let (activity_tx, _activity_rx) = tokio::sync::mpsc::channel(1);
+    let (stdout_stream, stderr_stream) = match chunks {
+        Some(tx) => (
+            Some((ShellStreamKind::Stdout, tx.clone())),
+            Some((ShellStreamKind::Stderr, tx)),
+        ),
+        None => (None, None),
+    };
     let mut stdout_task = tokio::spawn(read_pipe(
         stdout_pipe,
         stdout_capture.clone(),
         activity_tx.clone(),
+        stdout_stream,
     ));
-    let mut stderr_task = tokio::spawn(read_pipe(stderr_pipe, stderr_capture.clone(), activity_tx));
+    let mut stderr_task = tokio::spawn(read_pipe(
+        stderr_pipe,
+        stderr_capture.clone(),
+        activity_tx,
+        stderr_stream,
+    ));
 
     let status = tokio::select! {
         status = child.wait() => Some(
@@ -655,8 +1092,13 @@ async fn read_pipe(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     capture: Arc<Mutex<BoundedCapture>>,
     activity: tokio::sync::mpsc::Sender<()>,
+    stream: Option<(
+        ShellStreamKind,
+        tokio::sync::mpsc::UnboundedSender<ShellChunk>,
+    )>,
 ) {
     let mut buffer = [0u8; 8192];
+    let mut normalizer = StreamNormalizer::new();
     loop {
         match pipe.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
@@ -664,9 +1106,250 @@ async fn read_pipe(
                 if let Ok(mut capture) = capture.lock() {
                     capture.push(&buffer[..read]);
                 }
+                if let Some((kind, tx)) = &stream {
+                    let mut text = String::new();
+                    normalizer.push(&buffer[..read], false, &mut text);
+                    if !text.is_empty() {
+                        let _ = tx.send(ShellChunk {
+                            stream: *kind,
+                            text,
+                        });
+                    }
+                }
                 let _ = activity.try_send(());
             }
         }
+    }
+    if let Some((kind, tx)) = &stream {
+        let mut text = String::new();
+        normalizer.push(&[], true, &mut text);
+        if !text.is_empty() {
+            let _ = tx.send(ShellChunk {
+                stream: *kind,
+                text,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnsiState {
+    Normal,
+    Esc,
+    EscCharset,
+    Csi,
+    Osc,
+    OscEsc,
+    StringData,
+    StringEsc,
+}
+
+/// Incrementally strips ANSI CSI/OSC/DCS/SOS/PM/APC sequences from a byte
+/// stream without splitting UTF-8 sequences or escape codes across read
+/// chunks. Also answers the small set of terminal queries line-based TUIs
+/// need (DSR, cursor position, window size, DEC mode queries).
+struct StreamNormalizer {
+    bytes: Vec<u8>,
+    ansi: AnsiState,
+    csi: String,
+    pending_cr: bool,
+}
+
+impl StreamNormalizer {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            ansi: AnsiState::Normal,
+            csi: String::new(),
+            pending_cr: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], flush: bool, out: &mut String) {
+        let mut replies = Vec::new();
+        self.push_with_replies(data, flush, out, &mut replies, 80, 24);
+    }
+
+    fn push_with_replies(
+        &mut self,
+        data: &[u8],
+        flush: bool,
+        out: &mut String,
+        replies: &mut Vec<u8>,
+        cols: u16,
+        rows: u16,
+    ) {
+        self.bytes.extend_from_slice(data);
+        while !self.bytes.is_empty() {
+            let chunk = match std::str::from_utf8(&self.bytes) {
+                Ok(text) => {
+                    let text = text.to_string();
+                    self.bytes.clear();
+                    text
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    match error.error_len() {
+                        Some(invalid) => {
+                            let end = valid + invalid;
+                            let text = String::from_utf8_lossy(&self.bytes[..end]).into_owned();
+                            self.bytes.drain(..end);
+                            text
+                        }
+                        None => {
+                            if valid == 0 {
+                                break;
+                            }
+                            let text = String::from_utf8_lossy(&self.bytes[..valid]).into_owned();
+                            self.bytes.drain(..valid);
+                            text
+                        }
+                    }
+                }
+            };
+            self.filter(&chunk, out, replies, cols, rows);
+        }
+        if flush && !self.bytes.is_empty() {
+            let text = String::from_utf8_lossy(&self.bytes).into_owned();
+            self.bytes.clear();
+            self.filter(&text, out, replies, cols, rows);
+        }
+        if flush {
+            if self.pending_cr {
+                out.push('\r');
+                self.pending_cr = false;
+            }
+            self.ansi = AnsiState::Normal;
+            self.csi.clear();
+        }
+    }
+
+    fn filter(
+        &mut self,
+        text: &str,
+        out: &mut String,
+        replies: &mut Vec<u8>,
+        cols: u16,
+        rows: u16,
+    ) {
+        for ch in text.chars() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if ch != '\n' {
+                    out.push('\r');
+                }
+            }
+            match self.ansi {
+                AnsiState::Normal => {
+                    if ch == '\x1b' {
+                        self.ansi = AnsiState::Esc;
+                    } else if ch == '\r' {
+                        self.pending_cr = true;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                AnsiState::Esc => match ch {
+                    '[' => {
+                        self.csi.clear();
+                        self.ansi = AnsiState::Csi;
+                    }
+                    ']' => self.ansi = AnsiState::Osc,
+                    'P' | 'X' | '^' | '_' => self.ansi = AnsiState::StringData,
+                    '(' | ')' | '*' | '+' | '-' | '.' | '/' => {
+                        self.ansi = AnsiState::EscCharset;
+                    }
+                    '\x1b' => {}
+                    _ => self.ansi = AnsiState::Normal,
+                },
+                AnsiState::EscCharset => {
+                    self.ansi = if ch == '\x1b' {
+                        AnsiState::Esc
+                    } else {
+                        AnsiState::Normal
+                    };
+                }
+                AnsiState::Csi => {
+                    if ch == '\x1b' {
+                        self.csi.clear();
+                        self.ansi = AnsiState::Esc;
+                    } else if ch == '\n' || ch == '\r' {
+                        self.csi.clear();
+                        self.ansi = AnsiState::Normal;
+                        out.push(ch);
+                    } else if ('@'..='~').contains(&ch) {
+                        let body = std::mem::take(&mut self.csi);
+                        self.ansi = AnsiState::Normal;
+                        handle_csi(&body, ch, out, replies, cols, rows);
+                    } else if (' '..='?').contains(&ch) {
+                        if self.csi.len() < 64 {
+                            self.csi.push(ch);
+                        }
+                    } else {
+                        self.csi.clear();
+                        self.ansi = AnsiState::Normal;
+                    }
+                }
+                AnsiState::Osc => match ch {
+                    '\x07' => self.ansi = AnsiState::Normal,
+                    '\x1b' => self.ansi = AnsiState::OscEsc,
+                    _ => {}
+                },
+                AnsiState::OscEsc => match ch {
+                    '\\' => self.ansi = AnsiState::Normal,
+                    '\x1b' => {}
+                    _ => self.ansi = AnsiState::Osc,
+                },
+                AnsiState::StringData => {
+                    if ch == '\x1b' {
+                        self.ansi = AnsiState::StringEsc;
+                    }
+                }
+                AnsiState::StringEsc => {
+                    self.ansi = if ch == '\\' {
+                        AnsiState::Normal
+                    } else if ch == '\x1b' {
+                        AnsiState::StringEsc
+                    } else {
+                        AnsiState::StringData
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn handle_csi(
+    body: &str,
+    final_byte: char,
+    out: &mut String,
+    replies: &mut Vec<u8>,
+    cols: u16,
+    rows: u16,
+) {
+    match final_byte {
+        'n' => match body {
+            "5" => replies.extend_from_slice(b"\x1b[0n"),
+            "6" => replies.extend_from_slice(b"\x1b[1;1R"),
+            _ => {}
+        },
+        't' if body == "18" => {
+            let cols = cols.max(1);
+            let rows = rows.max(1);
+            replies.extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+        }
+        'p' => {
+            if let Some(mode) = body
+                .strip_prefix('?')
+                .and_then(|rest| rest.strip_suffix('$'))
+            {
+                if !mode.is_empty() && mode.bytes().all(|byte| byte.is_ascii_digit()) {
+                    replies.extend_from_slice(format!("\x1b[?{mode};0$y").as_bytes());
+                }
+            }
+        }
+        'K' if matches!(body, "" | "0" | "2") => out.push('\r'),
+        _ => {}
     }
 }
 
@@ -1029,6 +1712,196 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         cancel.cancel();
         let result = handle.await.unwrap().unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.exit_code, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn foreground_shell_streams_normalized_chunks() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = run_shell_foreground_stream(
+            &std::env::temp_dir(),
+            "printf '\\033[31mred\\033[0m\\n'; echo err >&2; exit 2",
+            None,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .unwrap();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        while let Some(chunk) = rx.recv().await {
+            match chunk.stream {
+                ShellStreamKind::Stdout => stdout.push_str(&chunk.text),
+                ShellStreamKind::Stderr => stderr.push_str(&chunk.text),
+            }
+        }
+        assert_eq!(stdout, "red\n");
+        assert!(stderr.contains("err"), "{stderr:?}");
+        assert_eq!(result.exit_code, Some(2));
+    }
+
+    #[test]
+    fn stream_normalizer_handles_split_utf8_and_escape_sequences() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut out = String::new();
+        let bytes = "h\u{e9}llo \x1b[31mred\x1b[0m\n".as_bytes();
+        for byte in bytes {
+            normalizer.push(std::slice::from_ref(byte), false, &mut out);
+        }
+        normalizer.push(&[], true, &mut out);
+        assert_eq!(out, "h\u{e9}llo red\n");
+    }
+
+    #[test]
+    fn stream_normalizer_normalizes_crlf_across_chunks() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut out = String::new();
+        normalizer.push(b"one\r", false, &mut out);
+        normalizer.push(b"\ntwo\r\n", false, &mut out);
+        normalizer.push(&[], true, &mut out);
+        assert_eq!(out, "one\ntwo\n");
+    }
+
+    #[test]
+    fn stream_normalizer_strips_osc_and_answers_terminal_queries() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut out = String::new();
+        let mut replies = Vec::new();
+        let bytes = b"\x1b]0;title\x07ok\x1b[5n\x1b[18t\x1b[6n\x1b[?2026$p10%\r\x1b[2K20%\r";
+        for byte in bytes {
+            normalizer.push_with_replies(
+                std::slice::from_ref(byte),
+                false,
+                &mut out,
+                &mut replies,
+                100,
+                30,
+            );
+        }
+        normalizer.push_with_replies(&[], true, &mut out, &mut replies, 100, 30);
+        assert_eq!(out, "ok10%\r\r20%\r");
+        assert_eq!(
+            String::from_utf8(replies).unwrap(),
+            "\x1b[0n\x1b[8;30;100t\x1b[1;1R\x1b[?2026;0$y"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn pty_run(
+        command: &str,
+        cols: u16,
+        rows: u16,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<ShellPtyControl>,
+        tokio::sync::mpsc::UnboundedReceiver<ShellChunk>,
+        tokio::task::JoinHandle<Result<ShellResult, String>>,
+    ) {
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let command = command.to_string();
+        let cwd = std::env::temp_dir();
+        let handle = tokio::spawn(async move {
+            run_shell_pty_stream(
+                &cwd,
+                &command,
+                None,
+                CancellationToken::new(),
+                ShellPtyOptions {
+                    cols,
+                    rows,
+                    control: control_rx,
+                },
+                chunk_tx,
+            )
+            .await
+        });
+        (control_tx, chunk_rx, handle)
+    }
+
+    #[cfg(unix)]
+    async fn chunks_until(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ShellChunk>,
+        needle: &str,
+    ) -> String {
+        let mut output = String::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("pty output timed out")
+                .expect("pty output closed");
+            output.push_str(&chunk.text);
+            if output.contains(needle) {
+                return output;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_shell_reads_interactive_input_and_returns_output() {
+        let (control, mut chunks, handle) =
+            pty_run("printf 'Continue? '; read answer; echo got=$answer", 80, 24).await;
+        let prompt = chunks_until(&mut chunks, "Continue?").await;
+        assert!(prompt.contains("Continue?"), "{prompt:?}");
+        control
+            .send(ShellPtyControl::Input(b"y\r".to_vec()))
+            .unwrap();
+        let result = handle.await.unwrap().unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout.contains("got=y"), "{:?}", result.stdout);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_shell_resize_updates_child_window_size() {
+        let (control, mut chunks, handle) =
+            pty_run("stty size; read line; stty size", 100, 30).await;
+        let first = chunks_until(&mut chunks, "30 100").await;
+        assert!(first.contains("30 100"), "{first:?}");
+        control
+            .send(ShellPtyControl::Resize {
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        control
+            .send(ShellPtyControl::Input(b"ok\r".to_vec()))
+            .unwrap();
+        let result = handle.await.unwrap().unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout.contains("40 120"), "{:?}", result.stdout);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_shell_is_killed_on_cancel() {
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let started = std::time::Instant::now();
+        let cwd = std::env::temp_dir();
+        let handle = tokio::spawn(async move {
+            run_shell_pty_stream(
+                &cwd,
+                "sleep 30",
+                None,
+                token,
+                ShellPtyOptions {
+                    cols: 80,
+                    rows: 24,
+                    control: control_rx,
+                },
+                chunk_tx,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        let result = handle.await.unwrap().unwrap();
+        drop(control_tx);
         assert!(result.cancelled);
         assert_eq!(result.exit_code, None);
         assert!(started.elapsed() < Duration::from_secs(5));

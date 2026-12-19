@@ -921,6 +921,18 @@ impl Agent {
         &self.messages
     }
 
+    /// Appends a harness-authored contextual user message without starting a
+    /// model request. Persisted with the active session and visible to the
+    /// next prompt.
+    pub fn inject_context(&mut self, kind: MessageKind, text: impl Into<Arc<str>>) {
+        self.append(Message::synthetic_user(kind, text));
+    }
+
+    /// Appends an already-built contextual message without starting a turn.
+    pub fn inject_context_message(&mut self, message: Message) {
+        self.append(message);
+    }
+
     pub fn session_path(&self) -> Option<&Path> {
         self.session.as_ref().map(Session::path)
     }

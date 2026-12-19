@@ -24,6 +24,8 @@ pub enum MessageKind {
     GoalContinuation,
     /// Wrap-up instruction injected once when a goal token budget is exhausted.
     GoalBudgetLimit,
+    /// Bounded result of a local `!` shell command explicitly shared by the user.
+    UserShellResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
