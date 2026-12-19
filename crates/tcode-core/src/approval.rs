@@ -110,6 +110,12 @@ pub trait Approver: Send + Sync {
         None
     }
 
+    /// Whether the active approval mode is read-only plan mode. Goals cannot
+    /// be created in plan mode and an active goal pauses when it is entered.
+    fn is_plan_mode(&self) -> bool {
+        self.system_instruction() == Some(PLAN_MODE_INSTRUCTION)
+    }
+
     /// Returns an approver that tags its prompts with a side-fork source while
     /// sharing the same rules, grants and UI channel. Approvers without a UI
     /// prompt channel return `None` and the caller reuses `self`.
@@ -154,6 +160,10 @@ impl Approver for ApprovalPolicy {
             Self::AllowAll => Some(YOLO_MODE_INSTRUCTION),
             _ => None,
         }
+    }
+
+    fn is_plan_mode(&self) -> bool {
+        matches!(self, Self::Plan)
     }
 }
 

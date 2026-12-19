@@ -3,6 +3,10 @@ use crate::config::AgentConfig;
 use crate::context::ProjectContext;
 use crate::event::{AgentEvent, RunEnd, UserPromptKind};
 use crate::extensions::skills_index;
+use crate::goal::{
+    validate_goal_budget, Goal, GoalCommand, GoalStatus, GOAL_EXECUTION_FAILURE_TURNS,
+    GOAL_NO_PROGRESS_TURNS,
+};
 use crate::hooks::{run_hooks, HookEvent, HookOutcome};
 use crate::logging;
 use crate::message::{
@@ -138,6 +142,7 @@ pub struct Agent {
     /// Sections last communicated to the model. Later changes are appended as
     /// `MessageKind::PromptUpdate` messages after the existing history.
     prompt_sent: Option<crate::prompt::PromptSections>,
+    goal_runtime: GoalRuntime,
 }
 
 struct StreamedTurn {
@@ -170,6 +175,28 @@ struct CallOutcome {
     activate: Vec<String>,
     ui: Option<ToolUi>,
     attachments: Vec<AttachmentBlock>,
+}
+
+#[derive(Debug, Default)]
+struct GoalTurnState {
+    automatic: bool,
+    goal_id: Option<String>,
+    tool_activity: Vec<String>,
+    successful_tool: bool,
+    failed_execution_tool: bool,
+}
+
+#[derive(Debug, Default)]
+struct GoalRuntime {
+    last_snapshot: Option<Goal>,
+    accounting_tokens: u64,
+    active_since: Option<Instant>,
+    automatic_empty_turns: u32,
+    failed_execution_turns: u32,
+    last_activity_digest: Option<String>,
+    budget_limit_injected_for: Option<String>,
+    context_pending: bool,
+    turn: Option<GoalTurnState>,
 }
 
 impl Agent {
@@ -221,6 +248,7 @@ impl Agent {
             hooks_started: false,
             prompt_baseline: None,
             prompt_sent: None,
+            goal_runtime: GoalRuntime::default(),
         }
     }
 
@@ -242,6 +270,542 @@ impl Agent {
         Arc::clone(&self.steering)
     }
 
+    pub fn goal_snapshot(&self) -> Option<Goal> {
+        self.tool_context.with_state(|state| state.goal.clone())
+    }
+
+    /// True when the host may automatically start another goal turn after a
+    /// completed run.
+    pub fn goal_should_continue(&self) -> bool {
+        !self.approver.is_plan_mode()
+            && self
+                .goal_snapshot()
+                .is_some_and(|goal| goal.is_active() && !goal.budget_exhausted())
+    }
+
+    pub fn goal_context_prompt(&self) -> Option<String> {
+        self.goal_snapshot().map(|goal| goal.render_context())
+    }
+
+    pub fn goal_continuation_prompt(&self) -> Option<String> {
+        let goal = self.goal_snapshot()?;
+        let todo_detail = self.goal_todo_detail();
+        Some(goal.render_continuation(todo_detail.as_deref()))
+    }
+
+    fn goal_todo_detail(&self) -> Option<String> {
+        let items = incomplete_todos(&self.tool_context);
+        if items.is_empty() {
+            return None;
+        }
+        let mut ordered: Vec<&TodoItem> = items.iter().collect();
+        ordered.sort_by_key(|item| item.status != TodoStatus::InProgress);
+        let mut text = String::new();
+        for item in ordered.iter().take(TODO_CONTINUATION_NAMED_LIMIT) {
+            let status = match item.status {
+                TodoStatus::Pending => "pending",
+                TodoStatus::InProgress => "in_progress",
+                TodoStatus::Done => "done",
+            };
+            text.push_str(&format!("- [{status}] {}. {}\n", item.id, item.text));
+        }
+        if ordered.len() > TODO_CONTINUATION_NAMED_LIMIT {
+            text.push_str(&format!(
+                "- ... +{} more\n",
+                ordered.len() - TODO_CONTINUATION_NAMED_LIMIT
+            ));
+        }
+        Some(text)
+    }
+
+    /// Applies a user-level goal command and persists/emits the resulting
+    /// snapshot. Setting a goal replaces any unfinished goal with a fresh one.
+    pub fn apply_goal_command(&mut self, command: GoalCommand) -> Result<Option<Goal>, String> {
+        match command {
+            GoalCommand::Set {
+                objective,
+                token_budget,
+            } => self.goal_set(&objective, token_budget).map(Some),
+            GoalCommand::Pause => self.goal_pause("paused by user").map(Some),
+            GoalCommand::Resume => self.goal_resume().map(Some),
+            GoalCommand::Drop => self.goal_drop(),
+            GoalCommand::SetBudget(budget) => self.goal_set_budget(budget).map(Some),
+        }
+    }
+
+    pub fn goal_set(&mut self, objective: &str, token_budget: Option<u64>) -> Result<Goal, String> {
+        if self.approver.is_plan_mode() {
+            return Err(
+                "goal mode is unavailable in plan mode; leave plan mode before setting a goal"
+                    .to_string(),
+            );
+        }
+        validate_goal_budget(token_budget, self.config.max_goal_token_budget)?;
+        let goal = Goal::new(objective, token_budget)?;
+        if self
+            .goal_snapshot()
+            .is_some_and(|current| current.is_active())
+        {
+            self.account_goal_progress();
+        }
+        self.tool_context
+            .with_state(|state| state.goal = Some(goal.clone()));
+        self.goal_runtime.automatic_empty_turns = 0;
+        self.goal_runtime.failed_execution_turns = 0;
+        self.goal_runtime.last_activity_digest = None;
+        self.goal_runtime.budget_limit_injected_for = None;
+        self.goal_runtime.context_pending = true;
+        self.sync_goal_snapshot();
+        Ok(goal)
+    }
+
+    pub fn goal_pause(&mut self, reason: &str) -> Result<Goal, String> {
+        let Some(current) = self.goal_snapshot() else {
+            return Err("no goal to pause".to_string());
+        };
+        if current.status == GoalStatus::Complete {
+            return Err("goal is already complete".to_string());
+        }
+        if current.status == GoalStatus::Active {
+            self.account_goal_progress();
+        }
+        let mut changed = false;
+        self.tool_context.with_state(|state| {
+            if let Some(goal) = state.goal.as_mut() {
+                if goal.status != GoalStatus::Paused {
+                    goal.set_status(GoalStatus::Paused, Some(reason.to_string()));
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.goal_runtime.active_since = None;
+            self.sync_goal_snapshot();
+        }
+        self.goal_snapshot()
+            .ok_or_else(|| "no goal to pause".to_string())
+    }
+
+    pub fn goal_resume(&mut self) -> Result<Goal, String> {
+        let Some(current) = self.goal_snapshot() else {
+            return Err("no goal to resume".to_string());
+        };
+        match current.status {
+            GoalStatus::Active => return Ok(current),
+            GoalStatus::Complete => {
+                return Err(
+                    "goal is already complete; set a new goal with /goal <objective>".into(),
+                )
+            }
+            GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::BudgetLimited => {}
+        }
+        if self.approver.is_plan_mode() {
+            return Err("goal mode is unavailable in plan mode".to_string());
+        }
+        if current.budget_exhausted() {
+            return Err(
+                "goal token budget is exhausted; raise it with /goal budget <N> or /goal budget off"
+                    .to_string(),
+            );
+        }
+        let mut changed = false;
+        self.tool_context.with_state(|state| {
+            if let Some(goal) = state.goal.as_mut() {
+                goal.set_status(GoalStatus::Active, None);
+                changed = true;
+            }
+        });
+        if changed {
+            self.goal_runtime.automatic_empty_turns = 0;
+            self.goal_runtime.failed_execution_turns = 0;
+            self.goal_runtime.last_activity_digest = None;
+            self.goal_runtime.budget_limit_injected_for = None;
+            self.goal_runtime.context_pending = true;
+            self.sync_goal_snapshot();
+        }
+        self.goal_snapshot()
+            .ok_or_else(|| "no goal to resume".to_string())
+    }
+
+    pub fn goal_drop(&mut self) -> Result<Option<Goal>, String> {
+        let Some(current) = self.goal_snapshot() else {
+            return Ok(None);
+        };
+        if current.status == GoalStatus::Active {
+            self.account_goal_progress();
+        }
+        self.tool_context.with_state(|state| state.goal = None);
+        self.goal_runtime.active_since = None;
+        self.goal_runtime.context_pending = false;
+        self.sync_goal_snapshot();
+        Ok(None)
+    }
+
+    pub fn goal_set_budget(&mut self, budget: Option<u64>) -> Result<Goal, String> {
+        let Some(current) = self.goal_snapshot() else {
+            return Err("no goal to update budget for".to_string());
+        };
+        if current.status == GoalStatus::Complete {
+            return Err("goal is already complete".to_string());
+        }
+        validate_goal_budget(budget, self.config.max_goal_token_budget)?;
+        if current.status == GoalStatus::Active {
+            self.account_goal_progress();
+        }
+        let mut changed = false;
+        let mut became_budget_limited = false;
+        self.tool_context.with_state(|state| {
+            if let Some(goal) = state.goal.as_mut() {
+                if goal.token_budget != budget && goal.set_token_budget(budget).is_ok() {
+                    changed = true;
+                }
+                if goal.status == GoalStatus::Active && goal.budget_exhausted() {
+                    goal.set_status(
+                        GoalStatus::BudgetLimited,
+                        Some("token budget exhausted".to_string()),
+                    );
+                    became_budget_limited = true;
+                    changed = true;
+                } else if goal.status == GoalStatus::BudgetLimited && !goal.budget_exhausted() {
+                    goal.set_status(GoalStatus::Active, None);
+                    changed = true;
+                }
+            }
+        });
+        if became_budget_limited {
+            self.goal_runtime.active_since = None;
+            self.goal_runtime.budget_limit_injected_for = None;
+        }
+        if changed {
+            self.sync_goal_snapshot();
+        }
+        self.goal_snapshot()
+            .ok_or_else(|| "no goal to update budget for".to_string())
+    }
+
+    /// Syncs the cached snapshot after a tool batch mutated the goal state.
+    fn sync_goal_after_tools(&mut self) {
+        self.sync_goal_snapshot();
+        self.account_goal_progress();
+    }
+
+    fn sync_goal_snapshot(&mut self) {
+        let snapshot = self.goal_snapshot();
+        let previous = self.goal_runtime.last_snapshot.clone();
+        if snapshot == previous {
+            return;
+        }
+        let previous_id = previous.as_ref().map(|goal| goal.id.clone());
+        let snapshot_id = snapshot.as_ref().map(|goal| goal.id.clone());
+        if previous_id != snapshot_id {
+            self.goal_runtime.automatic_empty_turns = 0;
+            self.goal_runtime.failed_execution_turns = 0;
+            self.goal_runtime.last_activity_digest = None;
+            self.goal_runtime.budget_limit_injected_for = None;
+            self.goal_runtime.turn = None;
+            match snapshot.as_ref() {
+                Some(goal) => {
+                    self.goal_runtime.accounting_tokens = self.total_usage.goal_tokens();
+                    self.goal_runtime.active_since = goal.is_active().then(Instant::now);
+                    if goal.is_active() {
+                        self.goal_runtime.context_pending = true;
+                    }
+                }
+                None => {
+                    self.goal_runtime.active_since = None;
+                    self.goal_runtime.context_pending = false;
+                }
+            }
+        } else if let (Some(previous), Some(snapshot)) = (previous.as_ref(), snapshot.as_ref()) {
+            if previous.status == snapshot.status {
+                // Same goal, accounting/objective-only update.
+            } else if snapshot.is_active() {
+                self.goal_runtime.accounting_tokens = self.total_usage.goal_tokens();
+                self.goal_runtime.active_since = Some(Instant::now());
+                self.goal_runtime.automatic_empty_turns = 0;
+                self.goal_runtime.failed_execution_turns = 0;
+                self.goal_runtime.last_activity_digest = None;
+                self.goal_runtime.budget_limit_injected_for = None;
+                self.goal_runtime.context_pending = true;
+            } else if previous.is_active() {
+                self.goal_runtime.active_since = None;
+                self.goal_runtime.context_pending = false;
+            }
+        }
+        if let Some(session) = self.session.as_mut() {
+            if let Err(error) = session.record_goal(snapshot.as_ref()) {
+                let message = format!(
+                    "session goal append failed ({}): {error}",
+                    session.path().display()
+                );
+                self.emit(AgentEvent::Notice { message });
+            }
+        }
+        if snapshot.is_some() {
+            self.activate_tool("goal");
+        }
+        self.emit(AgentEvent::GoalUpdated {
+            goal: snapshot.clone(),
+        });
+        self.goal_runtime.last_snapshot = snapshot;
+    }
+
+    /// Accounts token usage and wall time for an active goal. Returns true when
+    /// the token budget was just exhausted by this accounting step.
+    fn account_goal_progress(&mut self) -> bool {
+        let Some(goal) = self.goal_snapshot() else {
+            return false;
+        };
+        if !matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited) {
+            return false;
+        }
+        let accounting_active = goal.status == GoalStatus::Active;
+        let total = self.total_usage.goal_tokens();
+        let mut baseline = self.goal_runtime.accounting_tokens;
+        let mut active_since = self.goal_runtime.active_since;
+        let now = Instant::now();
+        let mut updated = false;
+        let mut just_exhausted = false;
+        self.tool_context.with_state(|state| {
+            let Some(current) = state.goal.as_mut() else {
+                return;
+            };
+            if current.id != goal.id || current.status != goal.status {
+                return;
+            }
+            if total > baseline {
+                current.tokens_used = current.tokens_used.saturating_add(total - baseline);
+                baseline = total;
+                updated = true;
+            }
+            if accounting_active {
+                if let Some(since) = active_since {
+                    let seconds = now.saturating_duration_since(since).as_secs();
+                    if seconds > 0 {
+                        current.time_used_seconds =
+                            current.time_used_seconds.saturating_add(seconds);
+                        active_since = Some(since + std::time::Duration::from_secs(seconds));
+                        updated = true;
+                    }
+                }
+                if current.budget_exhausted() {
+                    current.set_status(
+                        GoalStatus::BudgetLimited,
+                        Some("token budget exhausted".to_string()),
+                    );
+                    just_exhausted = true;
+                    updated = true;
+                } else if updated {
+                    current.touch();
+                }
+            } else if updated {
+                // Budget-limited wrap-up turns still count tokens so reported
+                // usage reflects the real work performed.
+                current.touch();
+            }
+        });
+        self.goal_runtime.accounting_tokens = baseline;
+        if just_exhausted {
+            self.goal_runtime.active_since = None;
+        } else {
+            self.goal_runtime.active_since = active_since;
+        }
+        if updated {
+            self.sync_goal_snapshot();
+        }
+        just_exhausted
+    }
+
+    fn begin_goal_turn(&mut self, prompt_kind: Option<MessageKind>) {
+        let automatic = prompt_kind == Some(MessageKind::GoalContinuation);
+        if matches!(
+            prompt_kind,
+            Some(MessageKind::GoalContext | MessageKind::GoalContinuation)
+        ) {
+            self.goal_runtime.context_pending = false;
+        }
+        let goal = self.goal_snapshot();
+        let active_id = goal.filter(Goal::is_active).map(|goal| goal.id);
+        self.goal_runtime.turn = active_id.map(|id| GoalTurnState {
+            automatic,
+            goal_id: Some(id),
+            ..GoalTurnState::default()
+        });
+        if self.goal_runtime.turn.is_some() && self.goal_runtime.active_since.is_none() {
+            self.goal_runtime.active_since = Some(Instant::now());
+            self.goal_runtime.accounting_tokens = self.total_usage.goal_tokens();
+        }
+    }
+
+    fn inject_goal_context_if_pending(&mut self) {
+        if !self.goal_runtime.context_pending {
+            return;
+        }
+        self.goal_runtime.context_pending = false;
+        let Some(goal) = self.goal_snapshot() else {
+            return;
+        };
+        if !goal.is_active() {
+            return;
+        }
+        self.append(Message::synthetic_user(
+            MessageKind::GoalContext,
+            goal.render_context(),
+        ));
+    }
+
+    fn inject_goal_budget_limit_if_needed(&mut self) -> bool {
+        let Some(goal) = self.goal_snapshot() else {
+            return false;
+        };
+        if goal.status != GoalStatus::BudgetLimited {
+            return false;
+        }
+        if self.goal_runtime.budget_limit_injected_for.as_deref() == Some(goal.id.as_str()) {
+            return false;
+        }
+        self.goal_runtime.budget_limit_injected_for = Some(goal.id.clone());
+        self.append(Message::synthetic_user(
+            MessageKind::GoalBudgetLimit,
+            goal.render_budget_limit(),
+        ));
+        true
+    }
+
+    fn goal_allows_todo_continuation(&self) -> bool {
+        self.goal_snapshot().is_none_or(|goal| {
+            !matches!(
+                goal.status,
+                GoalStatus::BudgetLimited | GoalStatus::Complete
+            )
+        })
+    }
+
+    fn note_goal_tool_outcome(
+        &mut self,
+        call: &ToolCall,
+        is_error: bool,
+        summary: &str,
+        content: &str,
+    ) {
+        let Some(turn) = self.goal_runtime.turn.as_mut() else {
+            return;
+        };
+        let name = call.name.as_ref();
+        let output_hash = blake3::hash(content.as_bytes()).to_hex();
+        let digest = format!(
+            "{}:{}:{}:{}:{}",
+            name,
+            call.arguments,
+            is_error,
+            summary,
+            &output_hash.as_str()[..16]
+        );
+        turn.tool_activity.push(digest);
+        if name == "goal" {
+            return;
+        }
+        if is_error {
+            if name == "bash" {
+                turn.failed_execution_tool = true;
+            }
+        } else {
+            turn.successful_tool = true;
+        }
+    }
+
+    fn finish_goal_run(&mut self, reason: RunEnd) {
+        if self
+            .goal_snapshot()
+            .is_some_and(|goal| goal.status == GoalStatus::Active)
+        {
+            self.account_goal_progress();
+        }
+        let turn = self.goal_runtime.turn.take();
+        let Some(current) = self.goal_snapshot() else {
+            return;
+        };
+        if current.status != GoalStatus::Active {
+            return;
+        }
+        let mut transition: Option<(GoalStatus, String)> = None;
+        match reason {
+            RunEnd::Completed => {
+                let Some(turn) =
+                    turn.filter(|turn| turn.goal_id.as_deref() == Some(current.id.as_str()))
+                else {
+                    return;
+                };
+                let mut empty_turns = self.goal_runtime.automatic_empty_turns;
+                let mut last_digest = self.goal_runtime.last_activity_digest.clone();
+                if turn.automatic {
+                    let digest = if turn.tool_activity.is_empty() {
+                        "empty".to_string()
+                    } else {
+                        turn.tool_activity.join("\n")
+                    };
+                    if digest == "empty" || last_digest.as_deref() == Some(digest.as_str()) {
+                        empty_turns = empty_turns.saturating_add(1);
+                    } else {
+                        empty_turns = 0;
+                        last_digest = Some(digest);
+                    }
+                    if empty_turns >= GOAL_NO_PROGRESS_TURNS {
+                        transition = Some((
+                            GoalStatus::Blocked,
+                            format!(
+                                "no progress across {GOAL_NO_PROGRESS_TURNS} automatic goal turns"
+                            ),
+                        ));
+                    }
+                } else {
+                    empty_turns = 0;
+                    last_digest = None;
+                }
+                let mut failed = self.goal_runtime.failed_execution_turns;
+                if turn.successful_tool {
+                    failed = 0;
+                } else if turn.failed_execution_tool {
+                    failed = failed.saturating_add(1);
+                    if failed >= GOAL_EXECUTION_FAILURE_TURNS && transition.is_none() {
+                        transition = Some((
+                            GoalStatus::Blocked,
+                            format!(
+                                "repeated bash execution failures across {GOAL_EXECUTION_FAILURE_TURNS} goal turns"
+                            ),
+                        ));
+                    }
+                }
+                self.goal_runtime.automatic_empty_turns = empty_turns;
+                self.goal_runtime.last_activity_digest = last_digest;
+                self.goal_runtime.failed_execution_turns = failed;
+            }
+            RunEnd::Aborted => {
+                transition = Some((GoalStatus::Paused, "interrupted".to_string()));
+            }
+            RunEnd::Error => {
+                transition = Some((GoalStatus::Blocked, "run error".to_string()));
+            }
+            RunEnd::Budget => {
+                transition = Some((GoalStatus::Paused, "run budget exceeded".to_string()));
+            }
+            RunEnd::MaxTurns => {
+                transition = Some((GoalStatus::Paused, "turn limit reached".to_string()));
+            }
+        }
+        if let Some((status, stop_reason)) = transition {
+            self.tool_context.with_state(|state| {
+                if let Some(goal) = state.goal.as_mut() {
+                    if goal.id == current.id && goal.status == GoalStatus::Active {
+                        goal.set_status(status, Some(stop_reason));
+                    }
+                }
+            });
+            self.goal_runtime.active_since = None;
+            self.sync_goal_snapshot();
+        }
+    }
+
     pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
         self.messages = messages;
         if self.session.is_none() {
@@ -252,6 +816,7 @@ impl Agent {
     }
 
     pub fn with_session(mut self, session: Session) -> Self {
+        let loaded_goal = session.goal().cloned();
         self.subagent_usage = session.subagent_usage();
         self.total_usage = restored_usage(Some(&session), &self.messages);
         self.last_compaction_at = session.compaction_boundary();
@@ -260,7 +825,40 @@ impl Agent {
         self.prompt_baseline = session.prompt_baseline().cloned();
         self.prompt_sent = session.prompt_sent().cloned();
         self.session = Some(session);
+        self.restore_goal_state(loaded_goal);
         self
+    }
+
+    /// Restores a persisted goal into the live tool state. Cold resume and
+    /// forks pause an active goal so two branches never auto-continue at once.
+    fn restore_goal_state(&mut self, loaded: Option<Goal>) {
+        let original = loaded.clone();
+        let mut goal = loaded;
+        if let Some(current) = goal.as_mut() {
+            if current.status == GoalStatus::Active {
+                current.set_status(GoalStatus::Paused, Some("session resumed".to_string()));
+            }
+        }
+        self.tool_context
+            .with_state(|state| state.goal = goal.clone());
+        self.goal_runtime = GoalRuntime::default();
+        self.goal_runtime.last_snapshot = goal.clone();
+        if let Some(current) = goal.as_ref() {
+            self.goal_runtime.accounting_tokens = self.total_usage.goal_tokens();
+            self.activate_tool("goal");
+            if goal != original {
+                let snapshot = Some(current.clone());
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(error) = session.record_goal(snapshot.as_ref()) {
+                        let message = format!(
+                            "session goal append failed ({}): {error}",
+                            session.path().display()
+                        );
+                        self.emit(AgentEvent::Notice { message });
+                    }
+                }
+            }
+        }
     }
 
     pub fn prompt_baseline(&self) -> Option<&crate::prompt::PromptSections> {
@@ -433,7 +1031,9 @@ impl Agent {
         self.prompt_sent = session
             .as_ref()
             .and_then(|session| session.prompt_sent().cloned());
+        let loaded_goal = session.as_ref().and_then(|session| session.goal().cloned());
         self.session = session;
+        self.restore_goal_state(loaded_goal);
         self.tool_context.snapshots().clear();
         self.publish_messages();
     }
@@ -450,12 +1050,14 @@ impl Agent {
         let messages = session.switch_leaf(leaf)?;
         let compaction_boundary = session.compaction_boundary();
         let total_usage = restored_usage(Some(session), &messages);
+        let loaded_goal = session.goal().cloned();
         self.messages = messages.clone();
         self.total_usage = total_usage;
         self.review_context = None;
         self.last_compaction_at = compaction_boundary;
         self.prompt_baseline = None;
         self.prompt_sent = None;
+        self.restore_goal_state(loaded_goal);
         self.publish_messages();
         Ok(messages)
     }
@@ -475,7 +1077,9 @@ impl Agent {
         self.prompt_sent = session
             .as_ref()
             .and_then(|session| session.prompt_sent().cloned());
+        let loaded_goal = session.as_ref().and_then(|session| session.goal().cloned());
         self.session = session;
+        self.restore_goal_state(loaded_goal);
         self.review_context = None;
         self.publish_messages();
     }
@@ -483,6 +1087,7 @@ impl Agent {
     /// Attaches a freshly opened session file and writes any messages already
     /// held in memory into it.
     pub fn attach_session(&mut self, mut session: Session) -> std::io::Result<()> {
+        let existing_goal = self.goal_snapshot();
         for message in &self.messages {
             session.append(message)?;
         }
@@ -497,7 +1102,24 @@ impl Agent {
             self.prompt_baseline = session.prompt_baseline().cloned();
             self.prompt_sent = session.prompt_sent().cloned();
         }
+        let session_goal = session.goal().cloned();
+        let preserve_live_goal = session_goal.is_none() && existing_goal.is_some();
+        if preserve_live_goal {
+            if let Some(goal) = existing_goal.as_ref() {
+                session.record_goal(Some(goal))?;
+            }
+            if self.active_tools.contains("goal") {
+                session.record_tool_change(&["goal".to_string()], &[])?;
+            }
+        }
+        let loaded_goal = session_goal.or(existing_goal);
         self.session = Some(session);
+        if preserve_live_goal {
+            self.tool_context
+                .with_state(|state| state.goal = loaded_goal);
+        } else {
+            self.restore_goal_state(loaded_goal);
+        }
         self.publish_messages();
         Ok(())
     }
@@ -627,6 +1249,7 @@ impl Agent {
                 text: message.text(),
                 attachments: message.attachments().cloned().collect(),
                 submission_id: None,
+                kind: None,
             })
             .filter(|prompt| !prompt.is_empty())
     }
@@ -901,13 +1524,16 @@ impl Agent {
         let submission_id = prompt.submission_id;
         let text = prompt.text.clone();
         let attachments = prompt.attachments.clone();
+        let synthetic_kind = prompt.kind;
         self.append(prompt.into_message());
-        self.emit(AgentEvent::UserPromptDelivered {
-            submission_id,
-            kind,
-            text,
-            attachments,
-        });
+        if synthetic_kind.is_none() {
+            self.emit(AgentEvent::UserPromptDelivered {
+                submission_id,
+                kind,
+                text,
+                attachments,
+            });
+        }
     }
 
     /// Whether a steering message is waiting for the next safe boundary.
@@ -936,6 +1562,7 @@ impl Agent {
     }
 
     fn finish(&mut self, reason: RunEnd) {
+        self.finish_goal_run(reason);
         // Turn boundary: make the append log durable. A crash now loses at
         // most the turn in flight.
         if let Some(session) = self.session.as_mut() {
@@ -967,22 +1594,25 @@ impl Agent {
             self.tool_context.snapshots().begin_turn();
         }
         self.run_session_start_hooks(&cancel).await;
-        let prompt_text = prompt.text.clone();
-        let submit = run_hooks(
-            &self.config.hooks,
-            HookEvent::UserPromptSubmit,
-            serde_json::json!({"prompt": prompt_text}),
-            self.tool_context.cwd(),
-            &cancel,
-        )
-        .await;
-        self.emit_hook_outcome(&submit);
-        if let Some(reason) = submit.denied {
-            self.emit(AgentEvent::Notice {
-                message: format!("prompt blocked by hook: {reason}"),
-            });
-            self.finish(RunEnd::Aborted);
-            return Ok(RunEnd::Aborted);
+        let synthetic_prompt = prompt.kind.is_some();
+        if !synthetic_prompt {
+            let prompt_text = prompt.text.clone();
+            let submit = run_hooks(
+                &self.config.hooks,
+                HookEvent::UserPromptSubmit,
+                serde_json::json!({"prompt": prompt_text}),
+                self.tool_context.cwd(),
+                &cancel,
+            )
+            .await;
+            self.emit_hook_outcome(&submit);
+            if let Some(reason) = submit.denied {
+                self.emit(AgentEvent::Notice {
+                    message: format!("prompt blocked by hook: {reason}"),
+                });
+                self.finish(RunEnd::Aborted);
+                return Ok(RunEnd::Aborted);
+            }
         }
         let run_cancel = cancel.clone();
         let result = self.run_user_inner(prompt, run_cancel).await;
@@ -1031,7 +1661,9 @@ impl Agent {
         prompt: UserPrompt,
         cancel: CancellationToken,
     ) -> Result<RunEnd, ProviderError> {
+        let prompt_kind = prompt.kind;
         self.commit_user_prompt(prompt, UserPromptKind::Prompt);
+        self.begin_goal_turn(prompt_kind);
         self.emit(AgentEvent::RunStarted);
         self.budget_warned = false;
         let budget_started = Instant::now();
@@ -1078,6 +1710,7 @@ impl Agent {
                 }
             }
             self.inject_workspace_notices();
+            self.inject_goal_context_if_pending();
             self.emit(AgentEvent::TurnStarted { turn });
             self.drain_steering();
             let last_turn = configured_turns > 0 && turn == max_turns;
@@ -1216,6 +1849,7 @@ impl Agent {
                 );
             }
             self.emit(AgentEvent::MessageCompleted { stop });
+            self.account_goal_progress();
 
             if aborted {
                 self.finish(RunEnd::Aborted);
@@ -1278,8 +1912,14 @@ impl Agent {
                 if self.drain_steering() {
                     continue;
                 }
+                if self.inject_goal_budget_limit_if_needed() {
+                    continue;
+                }
                 let incomplete = incomplete_todos(&self.tool_context);
-                if !incomplete.is_empty() && todo_continuations < MAX_TODO_CONTINUATIONS {
+                if !incomplete.is_empty()
+                    && self.goal_allows_todo_continuation()
+                    && todo_continuations < MAX_TODO_CONTINUATIONS
+                {
                     let fingerprint = todo_fingerprint(&incomplete);
                     if last_todo_fingerprint.as_deref() != Some(fingerprint.as_str()) {
                         todo_continuations += 1;
@@ -1307,6 +1947,7 @@ impl Agent {
                 self.finish(RunEnd::Aborted);
                 return Ok(RunEnd::Aborted);
             }
+            self.inject_goal_budget_limit_if_needed();
             self.discover_nested_context(&context_targets);
         }
 
@@ -1964,6 +2605,9 @@ impl Agent {
         self.persist_prompt_state();
         self.last_compaction_at = Some(self.messages.len());
         self.compaction_count = self.compaction_count.saturating_add(1);
+        if self.goal_snapshot().is_some_and(|goal| goal.is_active()) {
+            self.goal_runtime.context_pending = true;
+        }
         self.publish_messages();
         let tokens_after = self.estimate_tokens();
         if let Some(session) = self.session.as_mut() {
@@ -2472,6 +3116,7 @@ impl Agent {
                 .iter()
                 .map(AttachmentBlock::modality)
                 .collect::<Vec<_>>();
+            self.note_goal_tool_outcome(&call, is_error, &summary, &content);
             let content = self.record_tool_result(
                 &call,
                 content,
@@ -2496,6 +3141,7 @@ impl Agent {
                 attachment_modalities,
             });
         }
+        self.sync_goal_after_tools();
     }
 
     fn activate_tool(&mut self, name: &str) {
@@ -2994,9 +3640,9 @@ fn provider_messages(messages: &[Message]) -> Vec<Message> {
     out
 }
 
-const COMPACTION_SYSTEM_PROMPT: &str = "You summarize coding-agent conversation history into a detailed context checkpoint that another LLM will use to continue the work without repeating research.\n\nUse these sections in order:\n## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n### Blocked\n## Key Decisions\n## Critical Context\n## Next Steps\n\nRules:\n- Preserve the user's actual requests, constraints, and preferences, including unanswered questions.\n- Preserve exact file paths and line references (path:line), working URLs, exact commands and command results, error messages, and unresolved errors.\n- Record decisions with their rationale, failed approaches that should not be retried, and open or unfinished work.\n- Include concrete technical details (code snippets, signatures, config values, relevant outputs) needed to continue.\n- Be complete rather than terse; omit filler and repetition, not facts.\n- Do not invent details. Do not include <read-files> or <modified-files> tags; the harness appends file lists.";
+const COMPACTION_SYSTEM_PROMPT: &str = "You summarize coding-agent conversation history into a detailed context checkpoint that another LLM will use to continue the work without repeating research.\n\nUse these sections in order:\n## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n### Blocked\n## Key Decisions\n## Critical Context\n## Next Steps\n\nRules:\n- Preserve the user's actual requests, constraints, and preferences, including unanswered questions.\n- If an active session goal is present, preserve its full objective verbatim under ## Goal.\n- Preserve exact file paths and line references (path:line), working URLs, exact commands and command results, error messages, and unresolved errors.\n- Record decisions with their rationale, failed approaches that should not be retried, and open or unfinished work.\n- Include concrete technical details (code snippets, signatures, config values, relevant outputs) needed to continue.\n- Be complete rather than terse; omit filler and repetition, not facts.\n- Do not invent details. Do not include <read-files> or <modified-files> tags; the harness appends file lists.";
 
-const COMPACTION_UPDATE_SYSTEM_PROMPT: &str = "You update an existing structured context checkpoint summary for another LLM to continue the work.\n\nRules:\n- Preserve all existing information from the previous summary.\n- Add new progress, decisions, and context from the new messages.\n- Move completed items from In Progress to Done; update Blocked and Next Steps.\n- Preserve the user's actual requests, constraints, and preferences, including unanswered questions.\n- Preserve exact file paths and line references (path:line), working URLs, exact commands and command results, error messages, and unresolved errors.\n- Record decisions with their rationale, failed approaches that should not be retried, and open or unfinished work.\n- Include concrete technical details (code snippets, signatures, config values, relevant outputs) needed to continue.\n- Be complete rather than terse; omit filler and repetition, not facts.\n- Remove items only when they are clearly no longer relevant.\n- Do not invent details.\n\nUse these sections in order:\n## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n### Blocked\n## Key Decisions\n## Critical Context\n## Next Steps\n\nDo not include <read-files> or <modified-files> tags; the harness appends file lists.";
+const COMPACTION_UPDATE_SYSTEM_PROMPT: &str = "You update an existing structured context checkpoint summary for another LLM to continue the work.\n\nRules:\n- Preserve all existing information from the previous summary.\n- Add new progress, decisions, and context from the new messages.\n- Move completed items from In Progress to Done; update Blocked and Next Steps.\n- Preserve the user's actual requests, constraints, and preferences, including unanswered questions.\n- If an active session goal is present, preserve its full objective verbatim under ## Goal.\n- Preserve exact file paths and line references (path:line), working URLs, exact commands and command results, error messages, and unresolved errors.\n- Record decisions with their rationale, failed approaches that should not be retried, and open or unfinished work.\n- Include concrete technical details (code snippets, signatures, config values, relevant outputs) needed to continue.\n- Be complete rather than terse; omit filler and repetition, not facts.\n- Remove items only when they are clearly no longer relevant.\n- Do not invent details.\n\nUse these sections in order:\n## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n### Blocked\n## Key Decisions\n## Critical Context\n## Next Steps\n\nDo not include <read-files> or <modified-files> tags; the harness appends file lists.";
 
 fn split_previous_summary(messages: &[Message]) -> (Option<String>, Vec<Message>) {
     let mut previous = None;
@@ -7026,6 +7672,272 @@ mod tests {
                 == 1,
             "an unchanged todo list must not be poked again"
         );
+    }
+
+    #[tokio::test]
+    async fn goal_lifecycle_pause_resume_budget_and_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-goal-lifecycle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig {
+                max_goal_token_budget: Some(200),
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(&dir, &[]).unwrap(),
+            tx,
+        );
+        assert!(agent.goal_set("ship it", Some(201)).is_err());
+        let goal = agent.goal_set("ship it", Some(100)).unwrap();
+        assert_eq!(goal.status, GoalStatus::Active);
+        assert!(agent.active_tools.contains("goal"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::GoalUpdated { goal: Some(_) })
+        ));
+
+        assert_eq!(agent.goal_pause("test").unwrap().status, GoalStatus::Paused);
+        assert_eq!(agent.goal_resume().unwrap().status, GoalStatus::Active);
+
+        agent
+            .tool_context
+            .with_state(|state| state.goal.as_mut().unwrap().tokens_used = 100);
+        assert!(agent.account_goal_progress());
+        assert_eq!(
+            agent.goal_snapshot().unwrap().status,
+            GoalStatus::BudgetLimited
+        );
+        assert!(agent.goal_resume().is_err());
+        assert_eq!(
+            agent.goal_set_budget(Some(200)).unwrap().status,
+            GoalStatus::Active
+        );
+        assert!(agent.goal_drop().unwrap().is_none());
+        assert!(agent.goal_snapshot().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn goal_is_rejected_in_plan_mode() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::Plan),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        let error = agent.goal_set("ship it", None).unwrap_err();
+        assert!(error.contains("plan mode"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn goal_context_is_injected_as_synthetic_user_message() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent.goal_set("verify the release", None).unwrap();
+        let end = agent
+            .run("start".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(end, RunEnd::Completed);
+        let context = agent
+            .messages()
+            .iter()
+            .find(|message| message.kind == Some(MessageKind::GoalContext))
+            .expect("goal context message");
+        assert!(context.is_synthetic());
+        assert!(context.text().contains("verify the release"));
+    }
+
+    #[tokio::test]
+    async fn goal_set_replaces_existing_goal_with_fresh_counters() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        let original = agent.goal_set("old objective", Some(500)).unwrap();
+        agent.tool_context.with_state(|state| {
+            let goal = state.goal.as_mut().unwrap();
+            goal.tokens_used = 42;
+            goal.time_used_seconds = 9;
+        });
+        agent.total_usage.input = 30;
+        let replacement = agent.goal_set("new objective", None).unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert_eq!(replacement.objective, "new objective");
+        assert_eq!(replacement.tokens_used, 0);
+        assert_eq!(replacement.time_used_seconds, 0);
+        assert_eq!(replacement.token_budget, None);
+        assert_eq!(replacement.status, GoalStatus::Active);
+        // Session-level usage is never reset by a goal replacement.
+        assert_eq!(agent.total_usage.input, 30);
+
+        agent
+            .run("continue".to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+        let context = agent
+            .messages()
+            .iter()
+            .rev()
+            .find(|message| message.kind == Some(MessageKind::GoalContext))
+            .expect("goal context message");
+        assert!(context.text().contains("new objective"));
+    }
+
+    #[tokio::test]
+    async fn goal_guards_block_on_failed_execution_and_no_progress() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        let call = ToolCall {
+            id: Arc::from("call-1"),
+            name: Arc::from("bash"),
+            arguments: Arc::from(r#"{"command":"false"}"#),
+        };
+        agent.goal_set("fix the build", None).unwrap();
+        for _ in 0..GOAL_EXECUTION_FAILURE_TURNS {
+            agent.begin_goal_turn(Some(MessageKind::GoalContinuation));
+            agent.note_goal_tool_outcome(&call, true, "exit 1", "failed");
+            agent.finish_goal_run(RunEnd::Completed);
+        }
+        let blocked = agent.goal_snapshot().unwrap();
+        assert_eq!(blocked.status, GoalStatus::Blocked);
+        assert!(
+            blocked
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("bash execution failures")),
+            "{:?}",
+            blocked.stop_reason
+        );
+
+        agent.goal_set("finish the audit", None).unwrap();
+        for _ in 0..GOAL_NO_PROGRESS_TURNS {
+            agent.begin_goal_turn(Some(MessageKind::GoalContinuation));
+            agent.finish_goal_run(RunEnd::Completed);
+        }
+        let blocked = agent.goal_snapshot().unwrap();
+        assert_eq!(blocked.status, GoalStatus::Blocked);
+        assert!(
+            blocked
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no progress")),
+            "{:?}",
+            blocked.stop_reason
+        );
+        // Resuming resets the guard counters.
+        assert_eq!(agent.goal_resume().unwrap().status, GoalStatus::Active);
+        agent.begin_goal_turn(Some(MessageKind::GoalContinuation));
+        agent.finish_goal_run(RunEnd::Completed);
+        assert_eq!(agent.goal_snapshot().unwrap().status, GoalStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn goal_run_end_statuses_map_to_paused_or_blocked() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent.goal_set("ship it", None).unwrap();
+        agent.finish_goal_run(RunEnd::MaxTurns);
+        let paused = agent.goal_snapshot().unwrap();
+        assert_eq!(paused.status, GoalStatus::Paused);
+        assert_eq!(paused.stop_reason.as_deref(), Some("turn limit reached"));
+
+        agent.goal_resume().unwrap();
+        agent.finish_goal_run(RunEnd::Error);
+        let blocked = agent.goal_snapshot().unwrap();
+        assert_eq!(blocked.status, GoalStatus::Blocked);
+        assert_eq!(blocked.stop_reason.as_deref(), Some("run error"));
+
+        agent.goal_resume().unwrap();
+        agent.finish_goal_run(RunEnd::Budget);
+        let paused = agent.goal_snapshot().unwrap();
+        assert_eq!(paused.status, GoalStatus::Paused);
+        assert_eq!(paused.stop_reason.as_deref(), Some("run budget exceeded"));
+
+        agent.goal_resume().unwrap();
+        agent.finish_goal_run(RunEnd::Aborted);
+        let paused = agent.goal_snapshot().unwrap();
+        assert_eq!(paused.status, GoalStatus::Paused);
+        assert_eq!(paused.stop_reason.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn budget_limited_wrap_up_still_accounts_tokens() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Arc::new(ImmediateProvider),
+            AgentConfig::default(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ApprovalPolicy::AllowAll),
+            ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+            tx,
+        );
+        agent.goal_set("stay in budget", Some(10)).unwrap();
+        agent.total_usage.input = 15;
+        assert!(agent.account_goal_progress());
+        assert_eq!(
+            agent.goal_snapshot().unwrap().status,
+            GoalStatus::BudgetLimited
+        );
+        assert_eq!(agent.goal_snapshot().unwrap().tokens_used, 15);
+
+        agent.total_usage.input = 20;
+        assert!(!agent.account_goal_progress());
+        let goal = agent.goal_snapshot().unwrap();
+        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        assert_eq!(goal.tokens_used, 20);
+        let mut saw_twenty = false;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::GoalUpdated {
+                goal: Some(snapshot),
+            } = event
+            {
+                if snapshot.tokens_used == 20 {
+                    saw_twenty = true;
+                }
+            }
+        }
+        assert!(saw_twenty);
     }
 
     #[tokio::test]

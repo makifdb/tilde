@@ -7,6 +7,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod event;
 pub mod extensions;
+pub mod goal;
 pub mod history;
 pub mod hooks;
 pub mod logging;
@@ -51,6 +52,11 @@ pub use event::{AgentEvent, RunEnd, UserPromptKind};
 pub use extensions::{
     discover_agents, discover_commands, discover_skills, expand_command, find_agent, find_command,
     find_skill, skill_prompt, skills_index, AgentProfile, CustomCommand, Skill,
+};
+pub use goal::{
+    validate_goal_budget, validate_goal_objective, validate_goal_reason, Goal, GoalCommand,
+    GoalStatus, GOAL_EXECUTION_FAILURE_TURNS, GOAL_NO_PROGRESS_TURNS, MAX_GOAL_OBJECTIVE_BYTES,
+    MAX_GOAL_REASON_BYTES,
 };
 pub use hooks::{run_hooks, HookEvent, HookOutcome, HooksConfig};
 pub use logging::{LogLevel, LogStatus};

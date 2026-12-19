@@ -13,9 +13,10 @@ use tcode_core::{
 };
 use tcode_core::{
     cleanup_sessions, ActionReviewer, AgentConfig, AgentEvent, ApprovalOutcome, ApprovalPolicy,
-    ApprovalRequest, Approver, AttachmentBlock, Message, ModelReviewer, Provider, ProviderSlot,
-    ReviewVerdict, RuleEffect, RuleStore, RunEnd, Session, SessionCleanupOptions, ToolContext,
-    ToolRegistry, ToolTier, UserPrompt, AUTO_MODE_INSTRUCTION, DEFAULT_TOOL_OUTPUT_TOKENS,
+    ApprovalRequest, Approver, AttachmentBlock, Goal, GoalCommand, GoalStatus, Message,
+    ModelReviewer, Provider, ProviderSlot, ReviewVerdict, RuleEffect, RuleStore, RunEnd, Session,
+    SessionCleanupOptions, ToolContext, ToolRegistry, ToolTier, UserPrompt, AUTO_MODE_INSTRUCTION,
+    DEFAULT_TOOL_OUTPUT_TOKENS,
 };
 use tcode_host::LocalHost;
 use tcode_providers::{
@@ -51,6 +52,21 @@ struct Args {
         help_heading = "Prompt & session"
     )]
     print: Option<String>,
+
+    /// Work toward a session goal. In the TUI --goal alone starts the goal;
+    /// with --print the goal runs until complete, blocked, budget-limited, or
+    /// paused.
+    #[arg(long, value_name = "OBJECTIVE", help_heading = "Prompt & session")]
+    goal: Option<String>,
+
+    /// Optional positive token budget for --goal.
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        requires = "goal",
+        help_heading = "Prompt & session"
+    )]
+    goal_budget: Option<u64>,
 
     /// Attach a file to the prompt (repeatable; PNG/JPEG/WebP/GIF or PDF).
     #[arg(
@@ -1019,9 +1035,19 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<ExitCode, String> {
+async fn run(mut args: Args) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let loaded_config = LoadedConfig::load_with(&cwd, args.trust_project_hooks)?;
+    if args.goal.is_some()
+        && args.print.is_none()
+        && !args.tui
+        && !args.gc
+        && !args.tree
+        && !args.list_models
+        && args.command.is_none()
+    {
+        args.tui = true;
+    }
     for warning in &loaded_config.warnings {
         eprintln!("tcode: config: {warning}");
         tcode_core::logging::warn(
@@ -1043,6 +1069,27 @@ async fn run(args: Args) -> Result<ExitCode, String> {
     }
     if args.tui && args.print.is_some() {
         return Err("--tui and --print cannot be used together".to_string());
+    }
+    if args.goal.is_some() && args.print.is_none() && !args.tui {
+        return Err("--goal requires --tui or -p/--print".to_string());
+    }
+    if args.goal.is_some() && args.plan {
+        return Err("--goal cannot be used with --plan".to_string());
+    }
+    if let Some(objective) = args.goal.as_deref() {
+        if objective.trim().is_empty() {
+            return Err("--goal objective must not be empty".to_string());
+        }
+    }
+    if args.goal_budget == Some(0) {
+        return Err("--goal-budget must be greater than 0".to_string());
+    }
+    if let (Some(budget), Some(max)) = (args.goal_budget, loaded_config.max_goal_token_budget()) {
+        if budget > max {
+            return Err(format!(
+                "--goal-budget {budget} exceeds max_goal_token_budget {max} in config"
+            ));
+        }
     }
     if args.tui && args.json {
         return Err("--json is not available with --tui".to_string());
@@ -1344,6 +1391,12 @@ async fn run(args: Args) -> Result<ExitCode, String> {
                 hook_manager.clear_session();
             }
         }));
+        if let Some(objective) = args.goal.clone() {
+            handle.goal(GoalCommand::Set {
+                objective,
+                token_budget: args.goal_budget,
+            });
+        }
         tcode_tui::run_tui(
             handle,
             events,
@@ -1385,7 +1438,11 @@ async fn run(args: Args) -> Result<ExitCode, String> {
     }
 
     let prompt = args.print.expect("validated above");
-    print_mode(setup, prompt, args.json, attachments).await
+    let goal = args
+        .goal
+        .clone()
+        .map(|objective| (objective, args.goal_budget));
+    print_mode(setup, prompt, args.json, attachments, goal).await
 }
 
 fn load_attachments(paths: &[PathBuf]) -> Result<Vec<AttachmentBlock>, String> {
@@ -1574,6 +1631,7 @@ async fn build_setup(
         auto_title: args.tui,
         max_cost_usd: args.max_cost_usd,
         max_wall_seconds: args.max_wall_seconds,
+        max_goal_token_budget: loaded_config.max_goal_token_budget(),
         hooks: loaded_config.hooks(),
         interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
     };
@@ -1927,6 +1985,7 @@ async fn print_mode(
     prompt: String,
     json: bool,
     attachments: Vec<AttachmentBlock>,
+    goal: Option<(String, Option<u64>)>,
 ) -> Result<ExitCode, String> {
     let delivery_manager = setup.subagent_manager.clone();
     let (handle, mut events) = LocalHost::spawn_with(
@@ -1951,10 +2010,17 @@ async fn print_mode(
             hook_manager.clear_session();
         }
     }));
+    if let Some((objective, token_budget)) = goal {
+        handle.goal(GoalCommand::Set {
+            objective,
+            token_budget,
+        });
+    }
     handle.prompt(UserPrompt::with_attachments(prompt, attachments));
 
     let mut wrote_text = false;
     let mut last_exit: Option<ExitCode> = None;
+    let mut goal: Option<Goal> = None;
     let mut saw_idle = false;
     let mut sanitizer = TerminalSanitizer::default();
     while let Some(event) = events.recv().await {
@@ -1974,6 +2040,9 @@ async fn print_mode(
                 return Ok(code);
             }
             continue;
+        }
+        if let AgentEvent::GoalUpdated { goal: next } = &event {
+            goal = next.clone();
         }
         if json {
             println!(
@@ -2025,12 +2094,25 @@ async fn print_mode(
                     println!();
                     wrote_text = false;
                 }
+                let goal_active = goal.as_ref().is_some_and(|goal| {
+                    goal.status == GoalStatus::Active && !goal.budget_exhausted()
+                });
+                if *reason == RunEnd::Completed && goal_active {
+                    // The host will automatically start the next goal turn;
+                    // wait for its events instead of requesting idle now.
+                    continue;
+                }
                 last_exit = Some(match reason {
                     RunEnd::Error => ExitCode::FAILURE,
                     RunEnd::Budget => ExitCode::FAILURE,
                     RunEnd::MaxTurns => ExitCode::FAILURE,
                     RunEnd::Aborted => ExitCode::from(130),
-                    RunEnd::Completed => ExitCode::SUCCESS,
+                    RunEnd::Completed => match goal.as_ref().map(|goal| goal.status) {
+                        Some(
+                            GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::BudgetLimited,
+                        ) => ExitCode::FAILURE,
+                        _ => ExitCode::SUCCESS,
+                    },
                 });
                 if delivery_manager.running_count() == 0 {
                     handle.request_idle();
@@ -2064,7 +2146,9 @@ async fn print_mode(
 mod tests {
     use super::*;
     use serde_json::json;
-    use tcode_core::{ApprovalDecision, ReviewContext, ReviewOutcome, Usage};
+    use tcode_core::{
+        ApprovalDecision, ProviderEvent, ReviewContext, ReviewOutcome, StopReason, Usage,
+    };
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -2490,6 +2574,127 @@ mod tests {
         assert_eq!(sanitize_terminal_text("keep\nold\rnew"), "keep\nnew");
         assert_eq!(sanitize_terminal_text("a\tb"), "a       b");
         assert_eq!(sanitize_terminal_text("\u{9b}31mred"), "31mred");
+    }
+
+    fn goal_test_setup(provider: Arc<dyn Provider>, dir: &Path) -> RunSetup {
+        RunSetup {
+            provider,
+            provider_kind: "mock".to_string(),
+            config: AgentConfig::default(),
+            tools: Arc::new(default_registry_with_sandbox_search_jobs(None, false, None)),
+            approver: Arc::new(ApprovalPolicy::AllowAll),
+            tool_context: ToolContext::new(dir, &[]).unwrap(),
+            session: None,
+            messages: Vec::new(),
+            sandbox_label: "none".to_string(),
+            job_manager: Arc::new(JobManager::new(None)),
+            subagent_manager: Arc::new(SubagentManager::new()),
+            sessionless_root: None,
+            last_thinking_variant: None,
+        }
+    }
+
+    fn cli_text_script(text: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::Text(text.into()),
+            ProviderEvent::Done {
+                stop: StopReason::Stop,
+            },
+        ]
+    }
+
+    #[test]
+    fn goal_cli_flags_parse_and_validate_requires() {
+        let args = Args::parse_from(["tcode", "--goal", "ship it", "--goal-budget", "100"]);
+        assert_eq!(args.goal.as_deref(), Some("ship it"));
+        assert_eq!(args.goal_budget, Some(100));
+        assert!(Args::try_parse_from(["tcode", "--goal-budget", "10"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn print_mode_waits_for_goal_completion_and_returns_success() {
+        let provider = Arc::new(tcode_providers::ScriptedProvider::new(vec![
+            cli_text_script("starting"),
+            vec![
+                ProviderEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some(Arc::from("goal-1")),
+                    name: Some(Arc::from("goal")),
+                    arguments: Arc::from(r#"{"op":"complete"}"#),
+                },
+                ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                },
+            ],
+            cli_text_script("verified done"),
+        ]));
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-cli-goal-success-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = goal_test_setup(provider.clone(), &dir);
+        let code = print_mode(
+            setup,
+            "go".to_string(),
+            false,
+            Vec::new(),
+            Some(("ship it".to_string(), Some(1_000))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(provider.requests().len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn print_mode_returns_failure_for_budget_limited_goal() {
+        let provider = Arc::new(tcode_providers::ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::Usage(Usage {
+                    input: 50,
+                    output: 1,
+                    ..Usage::default()
+                }),
+                ProviderEvent::Text("working".into()),
+                ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                },
+            ],
+            cli_text_script("wrapped up"),
+            cli_text_script("user prompt done"),
+        ]));
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-cli-goal-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = goal_test_setup(provider.clone(), &dir);
+        let code = print_mode(
+            setup,
+            "go".to_string(),
+            false,
+            Vec::new(),
+            Some(("stay within budget".to_string(), Some(20))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(provider.requests().len(), 3);
+        assert!(provider.requests()[1]
+            .messages
+            .iter()
+            .any(|message| { message.kind == Some(tcode_core::MessageKind::GoalBudgetLimit) }));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

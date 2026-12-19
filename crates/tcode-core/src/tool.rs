@@ -1,4 +1,5 @@
 use crate::diagnostics::LspServerConfig;
+use crate::goal::Goal;
 use crate::message::{AttachmentBlock, ToolCall, Usage};
 use crate::output::OutputBudget;
 use crate::storage::{self, private_dir, write_private_new_file};
@@ -263,6 +264,8 @@ pub struct TodoItem {
 pub struct ToolState {
     pub todos: Vec<TodoItem>,
     pub next_todo_id: u32,
+    /// Session goal controlled by the root agent's `goal` tool.
+    pub goal: Option<Goal>,
 }
 
 const SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;

@@ -33,11 +33,11 @@ use ratatui::{Frame, Terminal};
 use tcode_core::auth::{mask_key, AuthStoreMode, CredentialStore};
 use tcode_core::{
     ActionReviewer, AgentEvent, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Approver,
-    AttachmentBlock, CatalogOptions, CatalogSnapshot, EditDiffStyle, Message, MessageKind,
-    Modality, ProviderSlot, ReviewVerdict, RiskLevel, Role, RuleEffect, RuleStore, RunEnd,
-    StopReason, ToolCall, ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage, UserPrompt,
-    UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES, HISTORY_SNAPSHOT_REQUEST_ID,
-    INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
+    AttachmentBlock, CatalogOptions, CatalogSnapshot, EditDiffStyle, Goal, GoalCommand, GoalStatus,
+    Message, MessageKind, Modality, ProviderSlot, ReviewVerdict, RiskLevel, Role, RuleEffect,
+    RuleStore, RunEnd, StopReason, ToolCall, ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage,
+    UserPrompt, UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES,
+    HISTORY_SNAPSHOT_REQUEST_ID, INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
 };
 use tcode_host::AgentHandle;
 use tcode_providers::auth::{
@@ -99,6 +99,41 @@ const INPUT_HISTORY_SEARCH_MAX: usize = tcode_core::history::HISTORY_LOAD_MAX;
 /// retained separately and are not evicted by paging).
 const MAX_LOADED_HISTORY_CHUNKS: usize = 8;
 const MAX_LOADED_HISTORY_CELLS: usize = 1600;
+#[derive(Debug, PartialEq, Eq)]
+enum GoalInputAction {
+    Show,
+    Pause,
+    Resume,
+    Drop,
+    SetBudget(Option<u64>),
+    SetObjective(String),
+    InvalidBudget,
+}
+
+fn parse_goal_input(rest: &str) -> GoalInputAction {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return GoalInputAction::Show;
+    }
+    let (command, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    match (command, args) {
+        ("pause", "") => GoalInputAction::Pause,
+        ("resume", "") => GoalInputAction::Resume,
+        ("drop", "") => GoalInputAction::Drop,
+        ("budget", args) => match args {
+            "off" => GoalInputAction::SetBudget(None),
+            other => match other.parse::<u64>() {
+                Ok(value) if value > 0 => GoalInputAction::SetBudget(Some(value)),
+                _ => GoalInputAction::InvalidBudget,
+            },
+        },
+        _ => GoalInputAction::SetObjective(rest.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandCategory {
     Session,
@@ -221,6 +256,34 @@ const COMMANDS: &[CommandSpec] = &[
         category: CommandCategory::Session,
         summary: "Create or update the project AGENTS.md",
         subcommands: &[],
+        hidden: false,
+    },
+    CommandSpec {
+        name: "/goal",
+        category: CommandCategory::Session,
+        summary: "Goal mode: /goal <objective> | pause | resume | drop | budget",
+        subcommands: &[
+            SubcommandSpec {
+                name: "pause",
+                summary: "Pause the active goal",
+                needs_arg: false,
+            },
+            SubcommandSpec {
+                name: "resume",
+                summary: "Resume a paused or blocked goal",
+                needs_arg: false,
+            },
+            SubcommandSpec {
+                name: "drop",
+                summary: "Clear the session goal",
+                needs_arg: false,
+            },
+            SubcommandSpec {
+                name: "budget",
+                summary: "Set or remove the goal token budget: /goal budget <N|off>",
+                needs_arg: true,
+            },
+        ],
         hidden: false,
     },
     CommandSpec {
@@ -2690,6 +2753,7 @@ struct App {
     auto_review: bool,
     session_path: Option<String>,
     session_title: Option<String>,
+    goal: Option<Goal>,
     config_path: Option<PathBuf>,
     selection: Option<TextSelection>,
     screen_rows: Vec<String>,
@@ -3310,9 +3374,17 @@ fn history_cells_from_messages(
     for message in messages {
         match message.role {
             Role::User => {
-                // Prompt section updates are internal cache-preserving context,
-                // not user prompts; keep them out of the transcript.
-                if message.kind == Some(MessageKind::PromptUpdate) {
+                // Prompt section updates and goal prompts are internal
+                // harness context, not user bubbles.
+                if matches!(
+                    message.kind,
+                    Some(
+                        MessageKind::PromptUpdate
+                            | MessageKind::GoalContext
+                            | MessageKind::GoalContinuation
+                            | MessageKind::GoalBudgetLimit
+                    )
+                ) {
                     continue;
                 }
                 let text = message.text();
@@ -4210,6 +4282,7 @@ impl App {
             auto_review: config.auto_review,
             session_path: config.session,
             session_title: None,
+            goal: None,
             config_path: config.config_path,
             selection: None,
             screen_rows: Vec::new(),
@@ -5152,6 +5225,7 @@ impl App {
             }
             AgentEvent::RequestPrefix { .. }
             | AgentEvent::SessionWindow { .. }
+            | AgentEvent::GoalUpdated { .. }
             | AgentEvent::Btw { .. }
             | AgentEvent::BtwSaved { .. }
             | AgentEvent::SessionTitle { .. }
@@ -5199,6 +5273,19 @@ impl App {
             ),
             (format!(" · {}", self.mode), 1),
         ];
+        if let Some(goal) = &self.goal {
+            let mut label = format!(" · goal: {}", goal.status.as_str());
+            if let Some(budget) = goal.token_budget {
+                label.push_str(&format!(
+                    " {}/{}",
+                    tcode_core::token_label(goal.tokens_used),
+                    tcode_core::token_label(budget)
+                ));
+            } else if goal.tokens_used > 0 {
+                label.push_str(&format!(" {}", tcode_core::token_label(goal.tokens_used)));
+            }
+            segments.push((label, 2));
+        }
         if let Some(git) = self.git_status_segment() {
             segments.push((format!(" · {git}"), 4));
         }
@@ -6024,6 +6111,15 @@ impl App {
 
     fn set_mode(&mut self, mode: ApprovalMode) {
         let current = self.mode_state.get();
+        if mode == ApprovalMode::Plan
+            && current != ApprovalMode::Plan
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.status == GoalStatus::Active)
+        {
+            self.handle.goal(GoalCommand::Pause);
+        }
         if mode == ApprovalMode::Plan && current != ApprovalMode::Plan {
             self.previous_mode = Some(current);
         }
@@ -6602,6 +6698,32 @@ impl App {
                 self.dirty = true;
             }
             AgentEvent::Notice { message } => self.push_notice(&message),
+            AgentEvent::GoalUpdated { goal } => {
+                let previous_status = self.goal.as_ref().map(|goal| goal.status);
+                let previous_id = self.goal.as_ref().map(|goal| goal.id.clone());
+                let next_status = goal.as_ref().map(|goal| goal.status);
+                self.goal = goal;
+                if let Some(goal) = self.goal.as_ref() {
+                    if previous_status != next_status
+                        && matches!(
+                            goal.status,
+                            GoalStatus::Paused
+                                | GoalStatus::Blocked
+                                | GoalStatus::Complete
+                                | GoalStatus::BudgetLimited
+                        )
+                    {
+                        self.push_notice(&format!(
+                            "goal {}: {}",
+                            goal.status.as_str(),
+                            goal.objective.lines().next().unwrap_or("")
+                        ));
+                    }
+                } else if previous_id.is_some() {
+                    self.push_notice("goal cleared");
+                }
+                self.dirty = true;
+            }
             AgentEvent::BudgetExceeded { message } => {
                 self.push_notice(&message);
                 self.state = "stopped";
@@ -9336,6 +9458,12 @@ impl App {
             self.push_local(&self.doctor_text());
             return;
         }
+        if let Some(rest) = text.strip_prefix("/goal") {
+            if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+                self.handle_goal_command(text);
+                return;
+            }
+        }
         if text.starts_with("/plan") {
             self.handle_plan_command(text);
             return;
@@ -9439,6 +9567,55 @@ impl App {
         }
         if text.starts_with('/') {
             self.push_local(&format!("unknown command: {text}\nuse /help"));
+        }
+    }
+
+    fn handle_goal_command(&mut self, text: &str) {
+        let rest = text.strip_prefix("/goal").unwrap_or("").trim();
+        match parse_goal_input(rest) {
+            GoalInputAction::Show => {
+                let summary = match &self.goal {
+                    None => "no goal set\nusage: /goal <objective> | /goal pause | /goal resume | /goal drop | /goal budget <N|off>".to_string(),
+                    Some(goal) => {
+                        let mut lines = vec![
+                            format!("goal: {}", goal.id),
+                            format!("objective: {}", goal.objective),
+                            format!("status: {}", goal.status.as_str()),
+                            format!(
+                                "tokens: {}{}",
+                                goal.tokens_used,
+                                goal.budget_detail()
+                            ),
+                            format!("time: {}s", goal.time_used_seconds),
+                        ];
+                        if let Some(reason) = goal.stop_reason.as_deref() {
+                            lines.push(format!("reason: {reason}"));
+                        }
+                        lines.push("hints: /goal <objective> replaces the goal · /goal pause · /goal resume · /goal budget <N|off> · /goal drop".to_string());
+                        lines.join("\n")
+                    }
+                };
+                self.push_local(&summary);
+            }
+            GoalInputAction::Pause => self.handle.goal(GoalCommand::Pause),
+            GoalInputAction::Resume => self.handle.goal(GoalCommand::Resume),
+            GoalInputAction::Drop => self.handle.goal(GoalCommand::Drop),
+            GoalInputAction::SetBudget(budget) => {
+                self.handle.goal(GoalCommand::SetBudget(budget));
+            }
+            GoalInputAction::InvalidBudget => {
+                self.push_local("usage: /goal budget <positive-tokens|off>");
+            }
+            GoalInputAction::SetObjective(objective) => {
+                if self.mode_state.get() == ApprovalMode::Plan {
+                    self.push_local("goal mode is unavailable in plan mode; leave plan mode first");
+                    return;
+                }
+                self.handle.goal(GoalCommand::Set {
+                    objective,
+                    token_budget: None,
+                });
+            }
         }
     }
 

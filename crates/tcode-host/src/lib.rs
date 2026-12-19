@@ -7,7 +7,8 @@ use tcode_core::agent::{normalized_messages, Agent};
 use tcode_core::approval::Approver;
 use tcode_core::config::AgentConfig;
 use tcode_core::event::{AgentEvent, RunEnd, UserPromptKind};
-use tcode_core::message::{conversation_usage, Message, Role, Usage, UserPrompt};
+use tcode_core::goal::{Goal, GoalCommand};
+use tcode_core::message::{conversation_usage, Message, MessageKind, Role, Usage, UserPrompt};
 use tcode_core::output::tool_output_usage;
 use tcode_core::provider::Provider;
 use tcode_core::session::{
@@ -34,6 +35,8 @@ enum AgentCommand {
         notice: String,
         usage: Option<Usage>,
     },
+    /// User-level goal lifecycle command (`/goal ...`).
+    Goal(GoalCommand),
     /// Asks the host to emit `AgentEvent::Idle` once the queue is drained.
     RequestIdle,
     /// Installs a callback used after any session switch.
@@ -106,6 +109,7 @@ struct PromptOutcome {
     completed: bool,
     promote_btw: Option<u64>,
     save_btw: Option<u64>,
+    goal_commands: Vec<GoalCommand>,
 }
 
 enum BtwCtrl {
@@ -231,8 +235,12 @@ fn take_synthetic_batch(
     commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
     inbox: &mut VecDeque<AgentCommand>,
 ) -> QueuedPrompt {
+    if first.prompt.kind.is_some() {
+        return first;
+    }
     let mut batch = vec![first];
-    while matches!(queue.front(), Some(queued) if queued.synthetic) {
+    while matches!(queue.front(), Some(queued) if queued.synthetic && queued.prompt.kind.is_none())
+    {
         if let Some(queued) = queue.pop_front() {
             batch.push(queued);
         }
@@ -244,12 +252,23 @@ fn take_synthetic_batch(
                     prompt,
                     notice,
                     usage,
-                } => batch.push(QueuedPrompt {
-                    prompt,
-                    synthetic: true,
-                    notice: Some(notice),
-                    usage,
-                }),
+                } => {
+                    if prompt.kind.is_some() {
+                        queue.push_back(QueuedPrompt {
+                            prompt,
+                            synthetic: true,
+                            notice: Some(notice),
+                            usage,
+                        });
+                        break;
+                    }
+                    batch.push(QueuedPrompt {
+                        prompt,
+                        synthetic: true,
+                        notice: Some(notice),
+                        usage,
+                    });
+                }
                 other => {
                     inbox.push_back(other);
                     break;
@@ -313,6 +332,11 @@ impl AgentHandle {
             notice: notice.into(),
             usage,
         });
+    }
+
+    /// Applies a user-level goal lifecycle command.
+    pub fn goal(&self, command: GoalCommand) {
+        let _ = self.tx.send(AgentCommand::Goal(command));
     }
 
     /// Requests an `AgentEvent::Idle` once queued work has drained.
@@ -551,6 +575,107 @@ impl LocalHost {
     }
 }
 
+fn goal_brief(goal: &Goal) -> String {
+    let first_line = goal.objective.lines().next().unwrap_or("").trim();
+    let mut brief: String = first_line.chars().take(80).collect();
+    if first_line.chars().count() > 80 {
+        brief.push_str("...");
+    }
+    brief
+}
+
+fn emit_goal_snapshot(agent: &Agent, events: &mpsc::UnboundedSender<AgentEvent>) {
+    let _ = events.send(AgentEvent::GoalUpdated {
+        goal: agent.goal_snapshot(),
+    });
+}
+
+fn enqueue_goal_context(agent: &Agent, queue: &mut VecDeque<QueuedPrompt>, goal: &Goal) {
+    if queue
+        .iter()
+        .any(|queued| queued.prompt.kind == Some(MessageKind::GoalContext))
+    {
+        return;
+    }
+    let Some(prompt) = agent.goal_context_prompt() else {
+        return;
+    };
+    queue.push_back(QueuedPrompt {
+        prompt: UserPrompt::text(prompt).with_kind(MessageKind::GoalContext),
+        synthetic: true,
+        notice: Some(format!(
+            "goal: {} — {}",
+            goal.status.as_str(),
+            goal_brief(goal)
+        )),
+        usage: None,
+    });
+}
+
+fn enqueue_goal_continuation(agent: &Agent, queue: &mut VecDeque<QueuedPrompt>) {
+    if queue
+        .iter()
+        .any(|queued| queued.prompt.kind == Some(MessageKind::GoalContinuation))
+    {
+        return;
+    }
+    let Some(goal) = agent.goal_snapshot() else {
+        return;
+    };
+    let Some(prompt) = agent.goal_continuation_prompt() else {
+        return;
+    };
+    queue.push_back(QueuedPrompt {
+        prompt: UserPrompt::text(prompt).with_kind(MessageKind::GoalContinuation),
+        synthetic: true,
+        notice: Some(format!("continuing goal: {}", goal_brief(&goal))),
+        usage: None,
+    });
+}
+
+fn handle_goal_command(
+    agent: &mut Agent,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    queue: &mut VecDeque<QueuedPrompt>,
+    command: GoalCommand,
+) {
+    let is_set = matches!(command, GoalCommand::Set { .. });
+    let reactivating = matches!(command, GoalCommand::Resume | GoalCommand::SetBudget(_));
+    let was_active = agent.goal_snapshot().is_some_and(|goal| goal.is_active());
+    match agent.apply_goal_command(command) {
+        Ok(goal) => {
+            let now_active = goal.as_ref().is_some_and(Goal::is_active);
+            let should_start = now_active && (is_set || (reactivating && !was_active));
+            if should_start {
+                if let Some(goal) = goal.as_ref() {
+                    enqueue_goal_context(agent, queue, goal);
+                }
+            }
+        }
+        Err(error) => emit_notice(events, format!("goal: {error}")),
+    }
+}
+
+fn drain_pending_commands(
+    commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+    queue: &mut VecDeque<QueuedPrompt>,
+    inbox: &mut VecDeque<AgentCommand>,
+) {
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            AgentCommand::Prompt(prompt) | AgentCommand::Steer(prompt) => {
+                queue.push_back(QueuedPrompt {
+                    prompt,
+                    synthetic: false,
+                    notice: None,
+                    usage: None,
+                });
+            }
+            other => inbox.push_back(other),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     provider: Arc<dyn Provider>,
@@ -582,8 +707,23 @@ async fn run_loop(
     let mut fork_source = ForkSource::capture(&agent);
     let mut pending_new_session: Option<std::path::PathBuf> = None;
     let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
+    let mut goal_continue_pending = false;
 
     loop {
+        if queue.is_empty() && inbox.is_empty() && goal_continue_pending {
+            drain_pending_commands(&mut commands, &mut queue, &mut inbox);
+            if queue.is_empty() && inbox.is_empty() {
+                goal_continue_pending = false;
+                if agent.goal_should_continue() {
+                    enqueue_goal_continuation(&agent, &mut queue);
+                    if !queue.is_empty() {
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            }
+        }
         if let Some(first) = queue.pop_front() {
             let mut queued = if first.synthetic {
                 take_synthetic_batch(first, &mut queue, &mut commands, &mut inbox)
@@ -598,7 +738,11 @@ async fn run_loop(
             }
             let title_prompt = queued.prompt.title_text();
             let synthetic = queued.synthetic;
-            if lazy_session && !synthetic && agent.session_path().is_none() {
+            let persist_goal_turn = matches!(
+                queued.prompt.kind,
+                Some(MessageKind::GoalContext | MessageKind::GoalContinuation)
+            );
+            if lazy_session && (!synthetic || persist_goal_turn) && agent.session_path().is_none() {
                 ensure_lazy_session(
                     &mut agent,
                     &event_tx,
@@ -607,7 +751,7 @@ async fn run_loop(
                 );
             }
             fork_source = ForkSource::capture(&agent);
-            let outcome = run_prompt(
+            let mut outcome = run_prompt(
                 &mut agent,
                 queued.prompt,
                 &steering,
@@ -662,6 +806,10 @@ async fn run_loop(
                     .await;
                 }
             }
+            for command in std::mem::take(&mut outcome.goal_commands) {
+                handle_goal_command(&mut agent, &event_tx, &mut queue, command);
+            }
+            goal_continue_pending = outcome.completed && agent.goal_should_continue();
             fork_source = ForkSource::capture(&agent);
             if outcome.shutdown {
                 shutdown_ack = outcome.shutdown_ack;
@@ -696,6 +844,12 @@ async fn run_loop(
                 notice: Some(notice),
                 usage,
             }),
+            Some(AgentCommand::Goal(command)) => {
+                handle_goal_command(&mut agent, &event_tx, &mut queue, command);
+                if !agent.goal_should_continue() {
+                    goal_continue_pending = false;
+                }
+            }
             Some(AgentCommand::RequestIdle) => {
                 let _ = event_tx.send(AgentEvent::Idle);
             }
@@ -860,6 +1014,7 @@ async fn run_prompt(
     let mut pending_effort = None;
     let mut pending_promote = None;
     let mut pending_save = None;
+    let mut pending_goals: Vec<GoalCommand> = Vec::new();
 
     loop {
         tokio::select! {
@@ -873,6 +1028,7 @@ async fn run_prompt(
                     completed: matches!(&result, Ok(RunEnd::Completed)),
                     promote_btw: pending_promote,
                     save_btw: pending_save,
+                    goal_commands: pending_goals,
                 };
             }
             command = commands.recv() => match command {
@@ -898,6 +1054,12 @@ async fn run_prompt(
                         notice: Some(notice),
                         usage,
                     });
+                }
+                Some(AgentCommand::Goal(command)) => {
+                    if matches!(command, GoalCommand::Pause | GoalCommand::Drop) {
+                        cancel.cancel();
+                    }
+                    pending_goals.push(command);
                 }
                 Some(AgentCommand::RequestIdle)
                 | Some(AgentCommand::SetSessionSwitchHook(_)) => {}
@@ -1019,6 +1181,7 @@ async fn run_prompt(
                         completed: false,
                         promote_btw: None,
                         save_btw: None,
+                        goal_commands: pending_goals,
                     };
                 }
                 None => {
@@ -1033,6 +1196,7 @@ async fn run_prompt(
                         completed: false,
                         promote_btw: None,
                         save_btw: None,
+                        goal_commands: pending_goals,
                     };
                 }
             }
@@ -1187,6 +1351,7 @@ fn emit_session_changed(agent: &Agent, events: &mpsc::UnboundedSender<AgentEvent
         last_assistant_text,
         subagent_usage: agent.subagent_usage(),
     });
+    emit_goal_snapshot(agent, events);
 }
 
 fn record_session_metadata(agent: &mut Agent, events: &mpsc::UnboundedSender<AgentEvent>) {
@@ -1830,6 +1995,12 @@ fn rotate_session(
     if let Err(error) = agent.copy_prompt_state_to(&mut session) {
         emit_notice(events, format!("cannot persist prompt state: {error}"));
         return false;
+    }
+    if let Some(goal) = agent.goal_snapshot() {
+        if let Err(error) = session.record_goal(Some(&goal)) {
+            emit_notice(events, format!("cannot persist goal: {error}"));
+            return false;
+        }
     }
     let source_undo = agent.tool_context().snapshots().root().to_path_buf();
     let target_undo = agent.tool_context().snapshot_root_for(&session.blob_dir());

@@ -93,6 +93,9 @@ pub struct AgentConfig {
     pub max_cost_usd: Option<f64>,
     /// Wall-clock cap for one run in seconds.
     pub max_wall_seconds: Option<u64>,
+    /// Optional upper bound for goal token budgets. `None` leaves budgets
+    /// unbounded.
+    pub max_goal_token_budget: Option<u64>,
     /// Lifecycle hooks run before/after tools and prompts.
     pub hooks: crate::hooks::HooksConfig,
     /// Interrupt an in-flight model stream when a steering message arrives and
@@ -121,6 +124,7 @@ impl Default for AgentConfig {
             auto_title: false,
             max_cost_usd: None,
             max_wall_seconds: None,
+            max_goal_token_budget: None,
             hooks: crate::hooks::HooksConfig::default(),
             interrupt_on_steer: false,
         }
@@ -198,6 +202,9 @@ pub struct FileConfig {
     /// Interrupt the active model stream when a steer arrives.
     #[serde(default)]
     pub interrupt_on_steer: Option<bool>,
+    /// Maximum token budget a goal may request. User config only.
+    #[serde(default)]
+    pub max_goal_token_budget: Option<u64>,
     /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
@@ -355,6 +362,10 @@ impl LoadedConfig {
     /// Persisted TUI approval mode, validated during config load.
     pub fn mode(&self) -> Option<&str> {
         self.user.mode.as_deref()
+    }
+
+    pub fn max_goal_token_budget(&self) -> Option<u64> {
+        self.user.max_goal_token_budget.filter(|limit| *limit > 0)
     }
 
     pub fn show_reasoning(&self) -> Option<bool> {
@@ -703,6 +714,10 @@ fn sanitize_project(
         disallowed.push("interrupt_on_steer");
         config.interrupt_on_steer = None;
     }
+    if config.max_goal_token_budget.is_some() {
+        disallowed.push("max_goal_token_budget");
+        config.max_goal_token_budget = None;
+    }
     if config.edit_diff_style.is_some() {
         disallowed.push("edit_diff_style");
         config.edit_diff_style = None;
@@ -922,6 +937,28 @@ offline = true
             .warnings
             .iter()
             .any(|warning| warning.contains("turbo") && warning.contains("ignoring")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn max_goal_token_budget_is_user_config_only() {
+        let dir = temp_dir("goal-budget-config");
+        let user = dir.join("user.toml");
+        let project_dir = dir.join("repo");
+        std::fs::create_dir_all(project_dir.join(".tcode")).unwrap();
+        let project = project_dir.join(".tcode/config.toml");
+        std::fs::write(&user, "max_goal_token_budget = 5000\n").unwrap();
+        std::fs::write(&project, "max_goal_token_budget = 1\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.max_goal_token_budget(), Some(5000));
+        assert_eq!(loaded.project.max_goal_token_budget, None);
+        assert!(loaded.warnings.iter().any(|warning| {
+            warning.contains("max_goal_token_budget") && warning.contains("ignored")
+        }));
+
+        std::fs::write(&user, "max_goal_token_budget = 0\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, dir.join("missing.toml")).unwrap();
+        assert_eq!(loaded.max_goal_token_budget(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

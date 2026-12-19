@@ -25,8 +25,8 @@ guidance are still appended after these files.
 
 Project config may only narrow behavior: `model`, `variant`, `thinking` and
 `catalog.offline = true`. Provider, `auth_store`, `api_key_helper`, `mode`,
-`show_reasoning`, `notify`, `edit_diff_style`, `lsp` and catalog URL overrides
-are ignored with a warning.
+`show_reasoning`, `notify`, `max_goal_token_budget`, `edit_diff_style`, `lsp`
+and catalog URL overrides are ignored with a warning.
 Project `[hooks]` require `trust_project_hooks = true` in the user config or
 `--trust-project-hooks`.
 
@@ -40,6 +40,7 @@ thinking = true              # false disables model thinking for every model
 mode = "auto"                # manual | auto | yolo | plan (TUI, saved by /mode)
 show_reasoning = true        # show dim reasoning blocks in the TUI
 notify = true                # terminal notification when a response finishes
+max_goal_token_budget = 200000  # optional cap for /goal budget
 edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline
 auth_store = "auto"          # auto | file | keyring | ephemeral
 api_key_helper = "op read op://dev/deepseek-key"

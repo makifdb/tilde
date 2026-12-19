@@ -2718,6 +2718,7 @@ dependencies = [
  "serde_json",
  "tcode-core",
  "tcode-providers",
+ "tcode-tools",
  "tokio",
  "tokio-util",
 ]

@@ -345,6 +345,7 @@ thinking = true              # false disables model thinking; last variant kept
 mode = "auto"                # manual | auto | yolo | plan (TUI, saved by /mode)
 show_reasoning = true        # show dim reasoning blocks in the TUI
 interrupt_on_steer = false   # cut an in-flight model stream when a steer arrives
+max_goal_token_budget = 200000  # optional cap for /goal budget
 edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline
 auth_store = "auto"          # auto | file | keyring | ephemeral
 api_key_helper = "op read op://dev/deepseek-key"   # stdout is the key; 10s timeout
@@ -796,6 +797,17 @@ Session commands in the TUI:
   status/stat/diff text summary.
 - `/search <query>` (or `Ctrl+F`) searches history, live and pending transcript
   cells, including commands and recent tool output.
+- `/goal <objective>` starts an autonomous session goal persisted in the
+  session log; the objective is free-form (including multiple lines). Running
+  `/goal <objective>` again replaces the goal with a fresh one; session-level
+  usage is preserved while goal-local tokens/time/budget reset. `/goal` shows
+  the current summary; `/goal pause`, `/goal resume`, `/goal drop` and
+  `/goal budget <N|off>` control the lifecycle. While active, tcode keeps
+  starting goal turns until the model marks the goal complete or blocked via
+  the `goal` tool, the token budget is exhausted, the goal is paused/aborted,
+  or the no-progress guard stops the loop. `--goal <objective>` (plus optional
+  `--goal-budget <tokens>`) starts a goal from the CLI; goals are paused on
+  cold resume and incompatible with plan mode.
 - `/plan <task>` enters plan mode, the read-only mode (the `plan` tool writes
   `.tcode/plans/plan.md`); `/plan approve` restores the previous mode and
   implements the saved plan, `/plan discard` removes it, `/plan off` exits.

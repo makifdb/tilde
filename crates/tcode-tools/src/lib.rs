@@ -3,6 +3,7 @@ pub mod bash_review;
 pub mod diagnostics;
 pub mod edit;
 pub mod glob;
+pub mod goal;
 pub mod grep;
 pub mod helpers;
 pub mod index;
@@ -101,6 +102,7 @@ pub fn default_registry_with_sandbox_search_jobs(
         bash::BashTool::new(sandbox)
     });
     registry.register(todo::TodoTool);
+    registry.register(goal::GoalTool);
     registry.register(plan::PlanTool);
     registry.register(skills::SkillTool);
     if search {
@@ -1057,6 +1059,7 @@ mod tests {
                 "bash",
                 "edit",
                 "glob",
+                "goal",
                 "grep",
                 "index",
                 "plan",
@@ -1077,7 +1080,7 @@ mod tests {
         let with_search = default_registry_with_sandbox_and_search(None, true);
         assert!(!default.specs().iter().any(|spec| spec.name == "search"));
         assert!(with_search.specs().iter().any(|spec| spec.name == "search"));
-        assert_eq!(with_search.specs().len(), 13);
+        assert_eq!(with_search.specs().len(), 14);
     }
 
     #[test]
@@ -1101,6 +1104,7 @@ mod tests {
         assert!(!names.iter().any(|name| name == "write"));
         assert!(!names.iter().any(|name| name == "edit"));
         assert!(!names.iter().any(|name| name == "task"));
+        assert!(!names.iter().any(|name| name == "goal"));
     }
 
     #[test]
@@ -1126,5 +1130,6 @@ mod tests {
         assert!(!names.iter().any(|name| name == "task"));
         assert!(!names.iter().any(|name| name == "worker"));
         assert!(!names.iter().any(|name| name == "todo"));
+        assert!(!names.iter().any(|name| name == "goal"));
     }
 }

@@ -1,3 +1,4 @@
+use crate::goal::Goal;
 use crate::message::{Message, MessageKind, Role, Usage};
 use crate::prompt::PromptSections;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,23 @@ enum SessionRecord {
         kept_from: Option<u64>,
         compacted_len: usize,
     },
+    /// Goal snapshot anchored to the active message leaf. `goal: None` clears
+    /// the goal. Records survive branching and are resolved against the active
+    /// leaf's ancestor chain.
+    Goal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<Goal>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GoalMeta {
+    #[serde(default)]
+    anchor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal: Option<Goal>,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +187,12 @@ enum IndexRecord {
         kept_from: Option<u64>,
         compacted_len: usize,
     },
+    Goal {
+        #[serde(default)]
+        anchor: Option<u64>,
+        #[serde(default)]
+        goal: Option<Goal>,
+    },
 }
 
 #[derive(Default)]
@@ -189,6 +213,7 @@ struct SessionScan {
     usage_recorded: bool,
     first_user: Option<String>,
     checkpoints: Vec<CheckpointMeta>,
+    goals: Vec<GoalMeta>,
     /// Set when the log ends in a malformed or unterminated record.
     torn_tail: Option<TornTail>,
     /// True when the sidecar already covered the exact current file state.
@@ -201,7 +226,7 @@ struct TornTail {
     bytes: u64,
 }
 
-const SIDECAR_VERSION: u32 = 6;
+const SIDECAR_VERSION: u32 = 7;
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -235,6 +260,8 @@ struct SidecarIndex {
     usage_recorded: bool,
     #[serde(default)]
     checkpoints: Vec<CheckpointMeta>,
+    #[serde(default)]
+    goals: Vec<GoalMeta>,
     entries: Vec<SidecarEntry>,
 }
 
@@ -791,6 +818,7 @@ fn apply_index_record(
             kept_from,
             compacted_len,
         }),
+        IndexRecord::Goal { anchor, goal } => scan.goals.push(GoalMeta { anchor, goal }),
     }
     Ok(())
 }
@@ -838,6 +866,7 @@ fn scan_from_sidecar(sidecar: SidecarIndex) -> Option<SessionScan> {
         usage_recorded: sidecar.usage_recorded,
         first_user: sidecar.first_user,
         checkpoints: sidecar.checkpoints,
+        goals: sidecar.goals,
         torn_tail: None,
         sidecar_current: true,
     })
@@ -1110,6 +1139,8 @@ pub struct Session {
     subagent_usage: Usage,
     total_usage: Usage,
     usage_recorded: bool,
+    goal: Option<Goal>,
+    goals: Vec<GoalMeta>,
     index: SessionIndex,
     checkpoints: Vec<CheckpointMeta>,
     compaction_boundary: Option<usize>,
@@ -1167,6 +1198,7 @@ impl Session {
             .or_else(|| first_user_text(&messages))
             .or_else(|| first_user_from_log(&path, &scan));
         let message_count = messages.len();
+        let goal = goal_at_leaf(&scan.goals, scan.leaf, &scan.index);
 
         let mut session = Self {
             path,
@@ -1184,6 +1216,8 @@ impl Session {
             subagent_usage: scan.subagent_usage,
             total_usage: scan.total_usage,
             usage_recorded: scan.usage_recorded,
+            goal,
+            goals: scan.goals,
             index: scan.index,
             checkpoints: scan.checkpoints,
             compaction_boundary,
@@ -1253,6 +1287,7 @@ impl Session {
             total_usage: self.total_usage,
             usage_recorded: self.usage_recorded,
             checkpoints: self.checkpoints.clone(),
+            goals: self.goals.clone(),
             entries,
         };
         let encoded = serde_json::to_vec(&sidecar)?;
@@ -1304,6 +1339,30 @@ impl Session {
 
     pub fn recorded_tools(&self) -> &HashSet<String> {
         &self.tools
+    }
+
+    pub fn goal(&self) -> Option<&Goal> {
+        self.goal.as_ref()
+    }
+
+    /// Persists a goal snapshot anchored to the active message leaf, or clears
+    /// it when `goal` is `None`.
+    pub fn record_goal(&mut self, goal: Option<&Goal>) -> std::io::Result<()> {
+        if self.goal.as_ref() == goal {
+            return Ok(());
+        }
+        let snapshot = goal.cloned();
+        self.append_record(&SessionRecord::Goal {
+            anchor: self.leaf,
+            goal: snapshot.clone(),
+        })?;
+        self.goals.push(GoalMeta {
+            anchor: self.leaf,
+            goal: snapshot.clone(),
+        });
+        self.goal = snapshot;
+        self.persist_sidecar()?;
+        Ok(())
     }
 
     pub fn recorded_model(&self) -> Option<&str> {
@@ -1806,6 +1865,7 @@ impl Session {
             .or_else(|| first_user_text(&messages))
             .or_else(|| first_user_from_log(&path, &scan));
         let message_count = messages.len();
+        let goal = goal_at_leaf(&scan.goals, Some(leaf), &scan.index);
         let mut session = Self {
             path,
             file,
@@ -1822,6 +1882,8 @@ impl Session {
             subagent_usage: scan.subagent_usage,
             total_usage: scan.total_usage,
             usage_recorded: scan.usage_recorded,
+            goal,
+            goals: scan.goals,
             index: scan.index,
             checkpoints: scan.checkpoints,
             compaction_boundary,
@@ -1957,6 +2019,7 @@ impl Session {
         self.compaction_boundary = compaction_boundary;
         self.first_user = first_user_text(&messages).or_else(|| self.first_user.clone());
         self.message_count = messages.len();
+        self.goal = goal_at_leaf(&self.goals, Some(leaf), &self.index);
         self.persist_sidecar()?;
         Ok(messages)
     }
@@ -2056,6 +2119,9 @@ impl Session {
         }
         if scan.prompt_sent.is_some() {
             self.record_prompt_sent(scan.prompt_sent.clone())?;
+        }
+        if let Some(goal) = goal_at_leaf(&scan.goals, scan.leaf, &scan.index) {
+            self.record_goal(Some(&goal))?;
         }
         Ok(())
     }
@@ -2234,6 +2300,27 @@ fn resolve_branch(
 ) -> Option<(Vec<u64>, Option<usize>)> {
     let physical = index.path_ids(leaf)?;
     Some(apply_checkpoints(&physical, checkpoints))
+}
+
+/// Resolves the latest goal record that applies to the active branch. Records
+/// anchored before any message apply everywhere; later records must sit on the
+/// leaf's ancestor chain.
+fn goal_at_leaf(goals: &[GoalMeta], leaf: Option<u64>, index: &SessionIndex) -> Option<Goal> {
+    let ancestors: HashSet<u64> = match leaf {
+        Some(leaf) => index
+            .path_ids(leaf)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    goals
+        .iter()
+        .rev()
+        .find(|record| match record.anchor {
+            None => true,
+            Some(id) => ancestors.contains(&id),
+        })
+        .and_then(|record| record.goal.clone())
 }
 
 fn active_path_state(scan: &SessionScan) -> std::io::Result<(Vec<u64>, Option<usize>)> {
@@ -4244,6 +4331,68 @@ mod tests {
             assert_eq!(mode(&target_blob_dir.join(&hash)), 0o600);
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn goal_records_roundtrip_clear_and_branch() {
+        let path = std::env::temp_dir().join(format!(
+            "tcode-session-goal-{}-{}.jsonl",
+            std::process::id(),
+            crate::storage::random_token()
+        ));
+        let goal_a = Goal::new("branch a", Some(100)).unwrap();
+        let goal_b = Goal::new("branch b", None).unwrap();
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            session.append(&Message::user("first")).unwrap();
+            session.record_goal(Some(&goal_a)).unwrap();
+            session.append(&Message::user("second")).unwrap();
+            session.record_goal(Some(&goal_b)).unwrap();
+        }
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            assert_eq!(session.goal(), Some(&goal_b));
+            // Switching to the first message's leaf restores the earlier goal.
+            let leaf = session
+                .index
+                .by_id
+                .iter()
+                .min_by_key(|(id, _)| **id)
+                .map(|(id, _)| *id)
+                .unwrap();
+            session.switch_leaf(leaf).unwrap();
+            assert_eq!(session.goal(), Some(&goal_a));
+            session.record_goal(None).unwrap();
+        }
+        {
+            let (session, _) = Session::open(&path).unwrap();
+            assert!(session.goal().is_none());
+        }
+        let _ = crate::session::remove_session_files(&path);
+    }
+
+    #[test]
+    fn goal_survives_session_fork() {
+        let source = std::env::temp_dir().join(format!(
+            "tcode-session-goal-fork-{}-{}.jsonl",
+            std::process::id(),
+            crate::storage::random_token()
+        ));
+        let target = std::env::temp_dir().join(format!(
+            "tcode-session-goal-fork-target-{}-{}.jsonl",
+            std::process::id(),
+            crate::storage::random_token()
+        ));
+        let goal = Goal::new("fork me", Some(50)).unwrap();
+        {
+            let (mut session, _) = Session::open(&source).unwrap();
+            session.append(&Message::user("work")).unwrap();
+            session.record_goal(Some(&goal)).unwrap();
+        }
+        let (forked, _) = Session::fork(&source, &target, None).unwrap();
+        assert_eq!(forked.goal(), Some(&goal));
+        let _ = crate::session::remove_session_files(&source);
+        let _ = crate::session::remove_session_files(&target);
     }
 
     #[test]

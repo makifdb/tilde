@@ -18,6 +18,12 @@ pub enum MessageKind {
     PromptUpdate,
     /// Synthetic continuation reminding the model that todo items remain.
     TodoContinuation,
+    /// Active goal context injected when a goal is created, updated, or resumed.
+    GoalContext,
+    /// Automatic continuation for an active session goal.
+    GoalContinuation,
+    /// Wrap-up instruction injected once when a goal token budget is exhausted.
+    GoalBudgetLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +220,15 @@ impl Usage {
         };
     }
 
+    /// Tokens counted against a goal token budget. Providers normalize
+    /// `input` to include cached tokens; cache reads are reused prefix and do
+    /// not count as new work, while cache writes remain part of input.
+    pub fn goal_tokens(&self) -> u64 {
+        self.input
+            .saturating_sub(self.cache_read)
+            .saturating_add(self.output)
+    }
+
     /// Sum of recorded costs, if any record carries one.
     pub fn reported_cost(records: impl IntoIterator<Item = Usage>) -> Option<f64> {
         let mut total = 0.0;
@@ -374,6 +389,8 @@ pub struct UserPrompt {
     pub attachments: Vec<AttachmentBlock>,
     /// Correlates a queued UI submission with its delivery/dequeue events.
     pub submission_id: Option<u64>,
+    /// Harness-authored prompt kind; `None` for user input.
+    pub kind: Option<MessageKind>,
 }
 
 impl UserPrompt {
@@ -382,6 +399,7 @@ impl UserPrompt {
             text: text.into(),
             attachments: Vec::new(),
             submission_id: None,
+            kind: None,
         }
     }
 
@@ -390,7 +408,13 @@ impl UserPrompt {
             text: text.into(),
             attachments,
             submission_id: None,
+            kind: None,
         }
+    }
+
+    pub fn with_kind(mut self, kind: MessageKind) -> Self {
+        self.kind = Some(kind);
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -408,10 +432,17 @@ impl UserPrompt {
     }
 
     pub fn into_message(self) -> Message {
-        if self.attachments.is_empty() {
+        let message = if self.attachments.is_empty() {
             Message::user(self.text)
         } else {
             Message::user_with_attachments(self.text, self.attachments)
+        };
+        match self.kind {
+            Some(kind) => Message {
+                kind: Some(kind),
+                ..message
+            },
+            None => message,
         }
     }
 }

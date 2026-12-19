@@ -1,3 +1,4 @@
+use crate::goal::Goal;
 use crate::message::{AttachmentBlock, Message, Modality, StopReason, Usage};
 use crate::output::ToolUsageStat;
 use crate::tool::ToolUi;
@@ -161,6 +162,12 @@ pub enum AgentEvent {
     },
     Notice {
         message: String,
+    },
+    /// Current session goal snapshot after any create/update/clear/accounting
+    /// transition. `None` means no goal is attached to the session.
+    GoalUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<Goal>,
     },
     SessionTitle {
         title: String,

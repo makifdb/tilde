@@ -757,6 +757,108 @@ fn user_message_is_padded_and_indented() {
     }
 }
 
+#[tokio::test]
+async fn goal_status_segments_and_show_command() {
+    let mut app = auth_test_app(None);
+    let goal = Goal::new("ship feature", Some(1_000)).unwrap();
+    app.on_event(AgentEvent::GoalUpdated {
+        goal: Some(goal.clone()),
+    });
+    assert!(app.status_parts().1.contains("goal: active 0/1K"));
+    app.run_command("/goal");
+    let text = cell_plain_text(app.pending.last().expect("goal summary"));
+    assert!(text.contains("ship feature"), "{text}");
+    assert!(text.contains("status: active"), "{text}");
+
+    let mut paused = goal;
+    paused.set_status(GoalStatus::Paused, Some("paused by user".to_string()));
+    app.on_event(AgentEvent::GoalUpdated { goal: Some(paused) });
+    assert!(app.status_parts().1.contains("goal: paused"));
+    assert!(app
+        .pending
+        .iter()
+        .filter_map(|cell| match cell {
+            TranscriptCell::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .any(|text| text.contains("goal paused")));
+
+    app.on_event(AgentEvent::GoalUpdated { goal: None });
+    assert!(app.goal.is_none());
+    assert!(!app.status_parts().1.contains("goal:"));
+    assert!(app
+        .pending
+        .iter()
+        .filter_map(|cell| match cell {
+            TranscriptCell::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .any(|text| text == "goal cleared"));
+    app.handle.shutdown();
+}
+
+#[test]
+fn goal_input_parser_accepts_direct_objectives_and_commands() {
+    assert_eq!(parse_goal_input(""), GoalInputAction::Show);
+    assert_eq!(parse_goal_input("pause"), GoalInputAction::Pause);
+    assert_eq!(parse_goal_input("resume"), GoalInputAction::Resume);
+    assert_eq!(parse_goal_input("drop"), GoalInputAction::Drop);
+    assert_eq!(
+        parse_goal_input("budget 2500"),
+        GoalInputAction::SetBudget(Some(2500))
+    );
+    assert_eq!(
+        parse_goal_input("budget off"),
+        GoalInputAction::SetBudget(None)
+    );
+    assert_eq!(parse_goal_input("budget 0"), GoalInputAction::InvalidBudget);
+    assert_eq!(
+        parse_goal_input("budget nope"),
+        GoalInputAction::InvalidBudget
+    );
+
+    // Every other input is a free-form objective, including words that used to
+    // be subcommands or command-like prefixes.
+    for objective in [
+        "ship it",
+        "set up the test suite",
+        "edit the config",
+        "pause the deployment while I inspect logs",
+        "show the final report",
+        "show",
+        "multi-line goal\nwith details",
+    ] {
+        assert_eq!(
+            parse_goal_input(objective),
+            GoalInputAction::SetObjective(objective.to_string()),
+            "{objective}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn goal_is_rejected_in_plan_mode() {
+    let mut app = auth_test_app(None);
+    app.mode_editable = true;
+    app.set_mode(ApprovalMode::Plan);
+    app.run_command("/goal ship it");
+    let text = cell_plain_text(app.pending.last().expect("goal rejection"));
+    assert!(text.contains("plan mode"), "{text}");
+    app.handle.shutdown();
+}
+
+#[tokio::test]
+async fn entering_plan_mode_pauses_an_active_goal() {
+    let mut app = auth_test_app(None);
+    app.mode_editable = true;
+    let goal = Goal::new("ship feature", None).unwrap();
+    app.on_event(AgentEvent::GoalUpdated { goal: Some(goal) });
+    app.set_mode(ApprovalMode::Plan);
+    assert_eq!(app.mode_state.get(), ApprovalMode::Plan);
+    // The pause command is sent to the host; no local mutation is assumed.
+    app.handle.shutdown();
+}
+
 #[test]
 fn command_palette_filters_and_keeps_models_single() {
     let all = App::command_items("/");
@@ -789,6 +891,7 @@ fn command_palette_filters_and_keeps_models_single() {
             "/export",
             "/copy",
             "/init",
+            "/goal",
             "/models",
             "/variant",
             "/thinking",
