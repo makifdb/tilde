@@ -497,6 +497,9 @@ pub enum ShellStreamKind {
 pub struct ShellChunk {
     pub stream: ShellStreamKind,
     pub text: String,
+    /// When true, `text` replaces the shell modal's live preview region rather
+    /// than appending to scrollback.
+    pub preview: bool,
 }
 
 /// Lines kept per stream in a `!` command result before an omission marker.
@@ -757,6 +760,7 @@ struct PtyOutputProcessor {
     chunks: tokio::sync::mpsc::UnboundedSender<ShellChunk>,
     replies: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     size: Arc<AtomicU32>,
+    last_preview: String,
 }
 
 impl PtyOutputProcessor {
@@ -772,6 +776,7 @@ impl PtyOutputProcessor {
             chunks,
             replies,
             size,
+            last_preview: String::new(),
         }
     }
 
@@ -792,6 +797,16 @@ impl PtyOutputProcessor {
             let _ = self.chunks.send(ShellChunk {
                 stream: ShellStreamKind::Stdout,
                 text,
+                preview: false,
+            });
+        }
+        let preview = self.normalizer.preview();
+        if preview != self.last_preview {
+            self.last_preview = preview.clone();
+            let _ = self.chunks.send(ShellChunk {
+                stream: ShellStreamKind::Stdout,
+                text: preview,
+                preview: true,
             });
         }
         if !replies.is_empty() {
@@ -1113,6 +1128,7 @@ async fn read_pipe(
                         let _ = tx.send(ShellChunk {
                             stream: *kind,
                             text,
+                            preview: false,
                         });
                     }
                 }
@@ -1127,6 +1143,7 @@ async fn read_pipe(
             let _ = tx.send(ShellChunk {
                 stream: *kind,
                 text,
+                preview: false,
             });
         }
     }
@@ -1144,6 +1161,244 @@ enum AnsiState {
     StringEsc,
 }
 
+/// Small line-oriented screen model for the subset of terminal output the
+/// shell modal needs to render cleanly. It tracks cursor movement and erase
+/// sequences so synchronized redraws (for example Homebrew's multi-line
+/// download progress) overwrite pending rows instead of accumulating as
+/// repeated lines and blank lines.
+struct LineScreen {
+    lines: Vec<Vec<char>>,
+    cursor_row: usize,
+    cursor_col: usize,
+    sync_update: bool,
+}
+
+impl LineScreen {
+    fn new() -> Self {
+        Self {
+            lines: vec![Vec::new()],
+            cursor_row: 0,
+            cursor_col: 0,
+            sync_update: false,
+        }
+    }
+
+    fn ensure_row(&mut self, row: usize) {
+        if self.lines.len() <= row {
+            self.lines.resize_with(row + 1, Vec::new);
+        }
+    }
+
+    fn write_char(&mut self, ch: char) {
+        self.ensure_row(self.cursor_row);
+        let line = &mut self.lines[self.cursor_row];
+        if self.cursor_col > line.len() {
+            line.resize(self.cursor_col, ' ');
+        }
+        if self.cursor_col == line.len() {
+            line.push(ch);
+        } else {
+            line[self.cursor_col] = ch;
+        }
+        self.cursor_col += 1;
+    }
+
+    fn newline(&mut self, out: &mut String) {
+        self.cursor_row += 1;
+        self.cursor_col = 0;
+        self.ensure_row(self.cursor_row);
+        if !self.sync_update {
+            self.commit_above_cursor(out);
+        }
+    }
+
+    fn carriage_return(&mut self) {
+        self.cursor_col = 0;
+    }
+
+    fn backspace(&mut self) {
+        self.cursor_col = self.cursor_col.saturating_sub(1);
+    }
+
+    fn commit_above_cursor(&mut self, out: &mut String) {
+        let count = self.cursor_row.min(self.lines.len());
+        if count == 0 {
+            return;
+        }
+        for line in self.lines.drain(..count) {
+            out.extend(line);
+            out.push('\n');
+        }
+        self.cursor_row -= count;
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        self.commit_above_cursor(out);
+        while self.lines.last().is_some_and(Vec::is_empty) {
+            self.lines.pop();
+        }
+        for line in self.lines.drain(..) {
+            out.extend(line);
+            out.push('\n');
+        }
+        self.lines.push(Vec::new());
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.sync_update = false;
+    }
+
+    fn preview(&self) -> String {
+        let end = self
+            .lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let mut out = String::new();
+        for (index, line) in self.lines[..end].iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.extend(line.iter());
+        }
+        out
+    }
+
+    fn erase_in_line(&mut self, mode: usize) {
+        self.ensure_row(self.cursor_row);
+        let line = &mut self.lines[self.cursor_row];
+        match mode {
+            0 => {
+                if self.cursor_col < line.len() {
+                    line.truncate(self.cursor_col);
+                }
+            }
+            1 => {
+                let end = (self.cursor_col + 1).min(line.len());
+                for cell in &mut line[..end] {
+                    *cell = ' ';
+                }
+            }
+            2 => line.clear(),
+            _ => {}
+        }
+    }
+
+    fn erase_in_display(&mut self, mode: usize) {
+        match mode {
+            0 => {
+                self.ensure_row(self.cursor_row);
+                if self.cursor_col < self.lines[self.cursor_row].len() {
+                    self.lines[self.cursor_row].truncate(self.cursor_col);
+                }
+                self.lines.truncate(self.cursor_row + 1);
+            }
+            1 => {
+                self.ensure_row(self.cursor_row);
+                for line in &mut self.lines[..self.cursor_row] {
+                    line.clear();
+                }
+                let end = (self.cursor_col + 1).min(self.lines[self.cursor_row].len());
+                for cell in &mut self.lines[self.cursor_row][..end] {
+                    *cell = ' ';
+                }
+            }
+            2 => {
+                self.lines.clear();
+                self.lines.push(Vec::new());
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn csi(&mut self, body: &str, final_byte: char, out: &mut String) {
+        if body.starts_with('?') {
+            if body == "?2026" {
+                match final_byte {
+                    'h' => self.sync_update = true,
+                    'l' => {
+                        self.sync_update = false;
+                        self.commit_above_cursor(out);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let mut parts = body.split(';');
+        let raw_first = parts.next().unwrap_or("");
+        let first = parse_csi_num(raw_first, 1);
+        match final_byte {
+            'A' => {
+                let count = first.max(1);
+                self.cursor_row = self.cursor_row.saturating_sub(count);
+            }
+            'B' => {
+                let count = first.max(1);
+                self.cursor_row += count;
+                self.ensure_row(self.cursor_row);
+            }
+            'C' => {
+                let count = first.max(1);
+                self.cursor_col += count;
+            }
+            'D' => {
+                let count = first.max(1);
+                self.cursor_col = self.cursor_col.saturating_sub(count);
+            }
+            'E' => {
+                let count = first.max(1);
+                self.cursor_row += count;
+                self.cursor_col = 0;
+                self.ensure_row(self.cursor_row);
+            }
+            'F' => {
+                let count = first.max(1);
+                self.cursor_row = self.cursor_row.saturating_sub(count);
+                self.cursor_col = 0;
+            }
+            'G' => {
+                self.cursor_col = first.saturating_sub(1);
+            }
+            'H' | 'f' => {
+                let row = first.saturating_sub(1);
+                let col = parse_csi_num(parts.next().unwrap_or(""), 1).saturating_sub(1);
+                self.cursor_row = row;
+                self.cursor_col = col;
+                self.ensure_row(row);
+            }
+            'K' => self.erase_in_line(parse_csi_num(raw_first, 0)),
+            'J' => self.erase_in_display(parse_csi_num(raw_first, 0)),
+            'P' => {
+                let count = first.max(1);
+                self.ensure_row(self.cursor_row);
+                let line = &mut self.lines[self.cursor_row];
+                if self.cursor_col < line.len() {
+                    let end = (self.cursor_col + count).min(line.len());
+                    line.drain(self.cursor_col..end);
+                }
+            }
+            'd' => {
+                let row = first.saturating_sub(1);
+                self.cursor_row = row;
+                self.ensure_row(row);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_csi_num(value: &str, default: usize) -> usize {
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        default
+    } else {
+        digits.parse().unwrap_or(default)
+    }
+}
+
 /// Incrementally strips ANSI CSI/OSC/DCS/SOS/PM/APC sequences from a byte
 /// stream without splitting UTF-8 sequences or escape codes across read
 /// chunks. Also answers the small set of terminal queries line-based TUIs
@@ -1153,6 +1408,7 @@ struct StreamNormalizer {
     ansi: AnsiState,
     csi: String,
     pending_cr: bool,
+    screen: LineScreen,
 }
 
 impl StreamNormalizer {
@@ -1162,12 +1418,17 @@ impl StreamNormalizer {
             ansi: AnsiState::Normal,
             csi: String::new(),
             pending_cr: false,
+            screen: LineScreen::new(),
         }
     }
 
     fn push(&mut self, data: &[u8], flush: bool, out: &mut String) {
         let mut replies = Vec::new();
         self.push_with_replies(data, flush, out, &mut replies, 80, 24);
+    }
+
+    fn preview(&self) -> String {
+        self.screen.preview()
     }
 
     fn push_with_replies(
@@ -1216,9 +1477,10 @@ impl StreamNormalizer {
         }
         if flush {
             if self.pending_cr {
-                out.push('\r');
+                self.screen.carriage_return();
                 self.pending_cr = false;
             }
+            self.screen.finish(out);
             self.ansi = AnsiState::Normal;
             self.csi.clear();
         }
@@ -1236,19 +1498,17 @@ impl StreamNormalizer {
             if self.pending_cr {
                 self.pending_cr = false;
                 if ch != '\n' {
-                    out.push('\r');
+                    self.screen.carriage_return();
                 }
             }
             match self.ansi {
-                AnsiState::Normal => {
-                    if ch == '\x1b' {
-                        self.ansi = AnsiState::Esc;
-                    } else if ch == '\r' {
-                        self.pending_cr = true;
-                    } else {
-                        out.push(ch);
-                    }
-                }
+                AnsiState::Normal => match ch {
+                    '\x1b' => self.ansi = AnsiState::Esc,
+                    '\r' => self.pending_cr = true,
+                    '\n' => self.screen.newline(out),
+                    '\x08' => self.screen.backspace(),
+                    _ => self.screen.write_char(ch),
+                },
                 AnsiState::Esc => match ch {
                     '[' => {
                         self.csi.clear();
@@ -1276,11 +1536,15 @@ impl StreamNormalizer {
                     } else if ch == '\n' || ch == '\r' {
                         self.csi.clear();
                         self.ansi = AnsiState::Normal;
-                        out.push(ch);
+                        if ch == '\n' {
+                            self.screen.newline(out);
+                        } else {
+                            self.pending_cr = true;
+                        }
                     } else if ('@'..='~').contains(&ch) {
                         let body = std::mem::take(&mut self.csi);
                         self.ansi = AnsiState::Normal;
-                        handle_csi(&body, ch, out, replies, cols, rows);
+                        handle_csi(&body, ch, out, replies, cols, rows, &mut self.screen);
                     } else if (' '..='?').contains(&ch) {
                         if self.csi.len() < 64 {
                             self.csi.push(ch);
@@ -1326,6 +1590,7 @@ fn handle_csi(
     replies: &mut Vec<u8>,
     cols: u16,
     rows: u16,
+    screen: &mut LineScreen,
 ) {
     match final_byte {
         'n' => match body {
@@ -1348,8 +1613,7 @@ fn handle_csi(
                 }
             }
         }
-        'K' if matches!(body, "" | "0" | "2") => out.push('\r'),
-        _ => {}
+        _ => screen.csi(body, final_byte, out),
     }
 }
 
@@ -1781,11 +2045,73 @@ mod tests {
             );
         }
         normalizer.push_with_replies(&[], true, &mut out, &mut replies, 100, 30);
-        assert_eq!(out, "ok10%\r\r20%\r");
+        assert_eq!(out, "20%\n");
         assert_eq!(
             String::from_utf8(replies).unwrap(),
             "\x1b[0n\x1b[8;30;100t\x1b[1;1R\x1b[?2026;0$y"
         );
+    }
+
+    #[test]
+    fn stream_normalizer_rewrites_synchronized_progress_frames() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut out = String::new();
+        let mut replies = Vec::new();
+        let frame = |a: &str, b: &str, c: &str| {
+            format!("\x1b[?2026h\rA {a}%\x1b[K\n\rB {b}%\x1b[K\n\rC {c}%\x1b[K\x1b[2F\x1b[?2026l")
+        };
+        normalizer.push_with_replies(
+            frame("50", "10", "20").as_bytes(),
+            false,
+            &mut out,
+            &mut replies,
+            80,
+            24,
+        );
+        assert!(out.is_empty(), "pending rows must not append: {out:?}");
+        assert_eq!(normalizer.preview(), "A 50%\nB 10%\nC 20%");
+
+        normalizer.push_with_replies(
+            frame("100", "20", "30").as_bytes(),
+            false,
+            &mut out,
+            &mut replies,
+            80,
+            24,
+        );
+        assert!(out.is_empty(), "redraw must replace pending rows: {out:?}");
+        assert_eq!(normalizer.preview(), "A 100%\nB 20%\nC 30%");
+
+        let finish_a = "\x1b[?2026h\rA 100%\x1b[K\n\rB 20%\x1b[K\n\rC 30%\x1b[K\x1b[1F\x1b[?2026l";
+        normalizer.push_with_replies(finish_a.as_bytes(), false, &mut out, &mut replies, 80, 24);
+        assert_eq!(out, "A 100%\n");
+        assert_eq!(normalizer.preview(), "B 20%\nC 30%");
+
+        let finish_b = "\x1b[?2026h\rB 100%\x1b[K\n\rC 40%\x1b[K\x1b[0G\x1b[?2026l";
+        normalizer.push_with_replies(finish_b.as_bytes(), false, &mut out, &mut replies, 80, 24);
+        assert_eq!(out, "A 100%\nB 100%\n");
+        assert_eq!(normalizer.preview(), "C 40%");
+
+        normalizer.push_with_replies(
+            "\x1b[?2026h\rC 100%\x1b[K\n\x1b[?2026l".as_bytes(),
+            true,
+            &mut out,
+            &mut replies,
+            80,
+            24,
+        );
+        assert_eq!(out, "A 100%\nB 100%\nC 100%\n");
+        assert_eq!(normalizer.preview(), "");
+        assert!(!out.contains("\n\n"), "blank lines leaked: {out:?}");
+    }
+
+    #[test]
+    fn stream_normalizer_erase_line_does_not_add_blank_lines() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut out = String::new();
+        let mut replies = Vec::new();
+        normalizer.push_with_replies(b"\rhello\x1b[K\n", true, &mut out, &mut replies, 80, 24);
+        assert_eq!(out, "hello\n");
     }
 
     #[cfg(unix)]
@@ -1872,6 +2198,35 @@ mod tests {
         let result = handle.await.unwrap().unwrap();
         assert_eq!(result.exit_code, Some(0));
         assert!(result.stdout.contains("40 120"), "{:?}", result.stdout);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_shell_rewrites_brew_style_progress_frames() {
+        let command = r#"printf '\033[?2026h\rA 50%%\033[K\n\rB 10%%\033[K\033[1F\033[?2026l'; sleep 0.02; printf '\033[?2026h\rA 100%%\033[K\n\rB 20%%\033[K\033[0G\033[?2026l'; sleep 0.02; printf '\033[?2026h\rB 100%%\033[K\n\033[?2026l'"#;
+        let (_control, mut chunks, handle) = pty_run(command, 80, 24).await;
+        let result = handle.await.unwrap().unwrap();
+        let mut output = String::new();
+        let mut previews = Vec::new();
+        while let Ok(chunk) = chunks.try_recv() {
+            if chunk.preview {
+                previews.push(chunk.text);
+            } else {
+                output.push_str(&chunk.text);
+            }
+        }
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "A 100%\nB 100%\n");
+        assert!(output.contains("A 100%\nB 100%\n"), "{output:?}");
+        assert!(
+            previews.iter().any(|preview| preview == "A 50%\nB 10%"),
+            "{previews:?}"
+        );
+        assert!(
+            previews.iter().any(|preview| preview == "B 20%"),
+            "{previews:?}"
+        );
+        assert_eq!(previews.last().map(String::as_str), Some(""));
     }
 
     #[cfg(unix)]

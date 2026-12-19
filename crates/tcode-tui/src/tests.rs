@@ -5343,7 +5343,8 @@ async fn shell_modal_real_pty_accepts_typed_confirmation() {
             let finished = matches!(event, ShellEvent::Finished { .. });
             let prompt = matches!(
                 &event,
-                ShellEvent::Output { text, .. } if text.contains("Continue?")
+                ShellEvent::Output { text, .. } | ShellEvent::Preview { text, .. }
+                    if text.contains("Continue?")
             );
             app.on_shell_event(event);
             if prompt && !saw_prompt {
@@ -5378,6 +5379,65 @@ async fn shell_modal_real_pty_accepts_typed_confirmation() {
     assert!(
         !output.contains('\r'),
         "CRLF must be normalized: {output:?}"
+    );
+}
+
+#[tokio::test]
+async fn shell_modal_preview_replaces_live_progress_rows() {
+    let mut app = offline_test_app().await;
+    app.run_shell("brew upgrade");
+    let request = app.take_shell_request().expect("shell request");
+    app.on_shell_event(ShellEvent::Preview {
+        modal_id: request.modal_id,
+        entry: request.entry,
+        text: "A 50%\nB 10%".to_string(),
+    });
+    let screen = render_screen(&mut app, 100, 30);
+    let joined = screen.join("\n");
+    assert!(joined.contains("A 50%"), "{joined}");
+    assert!(joined.contains("B 10%"), "{joined}");
+
+    app.on_shell_event(ShellEvent::Preview {
+        modal_id: request.modal_id,
+        entry: request.entry,
+        text: "A 100%\nB 20%".to_string(),
+    });
+    let screen = render_screen(&mut app, 100, 30);
+    let joined = screen.join("\n");
+    assert!(!joined.contains("A 50%"), "{joined}");
+    assert!(joined.contains("A 100%"), "{joined}");
+    assert!(joined.contains("B 20%"), "{joined}");
+
+    app.on_shell_event(ShellEvent::Output {
+        modal_id: request.modal_id,
+        entry: request.entry,
+        stderr: false,
+        text: "A 100%\n".to_string(),
+    });
+    app.on_shell_event(ShellEvent::Preview {
+        modal_id: request.modal_id,
+        entry: request.entry,
+        text: "B 20%".to_string(),
+    });
+    let screen = render_screen(&mut app, 100, 30);
+    let joined = screen.join("\n");
+    assert_eq!(joined.matches("A 100%").count(), 1, "{joined}");
+    assert!(joined.contains("B 20%"), "{joined}");
+
+    app.on_shell_event(ShellEvent::Finished {
+        modal_id: request.modal_id,
+        entry: request.entry,
+        result: Ok(ShellResult {
+            exit_code: Some(0),
+            ..ShellResult::default()
+        }),
+    });
+    let screen = render_screen(&mut app, 100, 30);
+    let joined = screen.join("\n");
+    assert!(joined.contains("A 100%"), "{joined}");
+    assert!(
+        !joined.contains("B 20%"),
+        "preview must clear on finish: {joined}"
     );
 }
 

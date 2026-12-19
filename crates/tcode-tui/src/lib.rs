@@ -2674,6 +2674,11 @@ enum ShellEvent {
         stderr: bool,
         text: String,
     },
+    Preview {
+        modal_id: u64,
+        entry: usize,
+        text: String,
+    },
     Finished {
         modal_id: u64,
         entry: usize,
@@ -2712,6 +2717,7 @@ struct ShellEntryRows {
 struct ShellEntry {
     command: String,
     chunks: Vec<ShellChunk>,
+    preview: String,
     partial_index: [Option<usize>; 2],
     partial_overwrite: [bool; 2],
     output_bytes: usize,
@@ -2729,6 +2735,7 @@ impl ShellEntry {
         Self {
             command,
             chunks: Vec::new(),
+            preview: String::new(),
             partial_index: [None, None],
             partial_overwrite: [false, false],
             output_bytes: 0,
@@ -2744,7 +2751,17 @@ impl ShellEntry {
 
     fn finish(&mut self, status: ShellEntryStatus) {
         self.status = status;
+        self.preview.clear();
         self.duration_ms = Some(self.started_at.elapsed().as_millis() as u64);
+        self.revision = self.revision.wrapping_add(1);
+        self.rows_cache = None;
+    }
+
+    fn set_preview(&mut self, text: String) {
+        if self.preview == text {
+            return;
+        }
+        self.preview = text;
         self.revision = self.revision.wrapping_add(1);
         self.rows_cache = None;
     }
@@ -4547,6 +4564,9 @@ fn shell_entry_lines(entry: &ShellEntry, width: usize) -> Vec<StoredLine> {
     for chunk in &entry.chunks {
         lines.extend(shell_output_lines(&chunk.text, width));
     }
+    if !entry.preview.is_empty() {
+        lines.extend(shell_output_lines(&entry.preview, width));
+    }
     lines.extend(shell_status_lines(&entry.status, width));
     if entry.shared {
         lines.push(StoredLine::plain(
@@ -5226,16 +5246,21 @@ fn spawn_shell(request: ShellRequest, tx: mpsc::UnboundedSender<ShellEvent>) {
         let forward_tx = tx.clone();
         let forward = tokio::spawn(async move {
             while let Some(chunk) = chunk_rx.recv().await {
-                let stderr = chunk.stream == ShellStreamKind::Stderr;
-                if forward_tx
-                    .send(ShellEvent::Output {
+                let event = if chunk.preview {
+                    ShellEvent::Preview {
                         modal_id,
                         entry,
-                        stderr,
                         text: chunk.text,
-                    })
-                    .is_err()
-                {
+                    }
+                } else {
+                    ShellEvent::Output {
+                        modal_id,
+                        entry,
+                        stderr: chunk.stream == ShellStreamKind::Stderr,
+                        text: chunk.text,
+                    }
+                };
+                if forward_tx.send(event).is_err() {
                     break;
                 }
             }
@@ -9253,6 +9278,24 @@ impl App {
                     return;
                 };
                 entry.append_output(stderr, &text);
+                self.dirty = true;
+            }
+            ShellEvent::Preview {
+                modal_id,
+                entry,
+                text,
+            } => {
+                let Some(modal) = self
+                    .shell_modal
+                    .as_mut()
+                    .filter(|modal| modal.id == modal_id)
+                else {
+                    return;
+                };
+                let Some(entry) = modal.entries.get_mut(entry) else {
+                    return;
+                };
+                entry.set_preview(text);
                 self.dirty = true;
             }
             ShellEvent::Finished {
