@@ -23,7 +23,7 @@ pub mod tool_search;
 pub mod web;
 pub mod write;
 
-use jobs::{JobKillTool, JobManager, JobTool};
+use jobs::{JobManager, JobTool};
 use sandbox::Sandbox;
 use std::sync::Arc;
 use tcode_core::ToolRegistry;
@@ -50,6 +50,7 @@ pub fn read_only_registry(search: bool) -> ToolRegistry {
     }
     registry.register(web::WebSearchTool::new());
     registry.register(web::WebFetchTool::new());
+    tool_search::register_tool_search_if_needed(&mut registry);
     registry
 }
 
@@ -69,11 +70,12 @@ pub fn worker_registry_with_shell(
     let mut registry = read_only_registry(search);
     registry.register(write::WriteTool);
     registry.register(edit::EditTool);
-    registry.register(if let Some(jobs) = jobs {
-        bash::BashTool::with_jobs(sandbox, jobs)
+    if let Some(jobs) = jobs {
+        registry.register(bash::BashTool::with_jobs(sandbox, jobs.clone()));
+        registry.register(JobTool::new(jobs));
     } else {
-        bash::BashTool::new(sandbox)
-    });
+        registry.register(bash::BashTool::new(sandbox));
+    }
     registry
 }
 
@@ -111,8 +113,7 @@ pub fn default_registry_with_sandbox_search_jobs(
     registry.register(web::WebSearchTool::new());
     registry.register(web::WebFetchTool::new());
     if let Some(jobs) = jobs {
-        registry.register(JobTool::new(jobs.clone()));
-        registry.register(JobKillTool::new(jobs));
+        registry.register(JobTool::new(jobs));
     }
     registry
 }
@@ -122,7 +123,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::Path;
-    use tcode_core::{Tool, ToolContext, WriteScope};
+    use tcode_core::{TodoStatus, Tool, ToolContext, WriteScope};
     use tokio_util::sync::CancellationToken;
 
     async fn run(
@@ -919,27 +920,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn todo_tracks_single_in_progress_item() {
+    async fn todo_supports_incremental_ops_and_single_in_progress() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
         let out = run(
             &todo::TodoTool,
             &ctx,
-            json!({"items": [
-                {"text": "first", "status": "done"},
-                {"text": "second", "status": "in_progress"}
+            json!({"ops": [
+                {"op": "add", "text": "first", "status": "in_progress"},
+                {"op": "add", "text": "second"}
             ]}),
         )
         .await
         .unwrap();
-        assert!(out.content.contains("[x] 1. first"));
-        assert!(out.content.contains("[~] 2. second"));
+        assert!(out.content.contains("[~] 1. first"), "{}", out.content);
+        assert!(out.content.contains("[ ] 2. second"), "{}", out.content);
         let error = run(
             &todo::TodoTool,
             &ctx,
-            json!({"items": [
-                {"text": "a", "status": "in_progress"},
-                {"text": "b", "status": "in_progress"}
+            json!({"ops": [
+                {"op": "update", "id": 1, "status": "in_progress"},
+                {"op": "update", "id": 2, "status": "in-progress"}
             ]}),
         )
         .await
@@ -949,15 +950,39 @@ mod tests {
         let out = run(
             &todo::TodoTool,
             &ctx,
-            json!({"items": [
-                {"text": "finished", "status": "completed"},
-                {"text": "working", "status": "in-progress"}
+            json!({"ops": [
+                {"op": "update", "id": 1, "status": "completed", "evidence": "cargo test passed"},
+                {"op": "update", "id": 2, "status": "in-progress"}
             ]}),
         )
         .await
         .unwrap();
-        assert!(out.content.contains("[x] 1. finished"), "{}", out.content);
-        assert!(out.content.contains("[~] 2. working"), "{}", out.content);
+        assert!(out.content.contains("[x] 1. first"), "{}", out.content);
+        assert!(out.content.contains("[~] 2. second"), "{}", out.content);
+        assert_eq!(out.summary, "todo: 1/2 complete");
+
+        let out = run(
+            &todo::TodoTool,
+            &ctx,
+            json!({"ops": [{"op": "update", "id": 2, "status": "canceled"}]}),
+        )
+        .await
+        .unwrap();
+        assert!(out.content.contains("[-] 2. second"), "{}", out.content);
+        assert!(!ctx.with_state(|state| state
+            .todos
+            .iter()
+            .any(|item| item.status == TodoStatus::InProgress)));
+
+        let out = run(
+            &todo::TodoTool,
+            &ctx,
+            json!({"ops": [{"op": "remove", "id": 1}, {"op": "add", "text": "third"}]}),
+        )
+        .await
+        .unwrap();
+        assert!(out.content.contains("[ ] 3. third"), "{}", out.content);
+        assert!(!out.content.contains("first"), "{}", out.content);
     }
 
     const TINY_PNG: &[u8] = &[
@@ -1084,6 +1109,34 @@ mod tests {
     }
 
     #[test]
+    fn active_schema_stays_within_budget() {
+        let registry = default_registry_with_sandbox_search_jobs(
+            None,
+            true,
+            Some(Arc::new(jobs::JobManager::new(None))),
+        );
+        let lazy: std::collections::HashSet<String> =
+            registry.lazy_tool_names().into_iter().collect();
+        let mut chars = 0usize;
+        let mut active: Vec<String> = Vec::new();
+        for spec in registry.specs() {
+            if lazy.contains(&spec.name) {
+                continue;
+            }
+            chars += spec.name.len() + spec.description.len() + spec.parameters.to_string().len();
+            active.push(spec.name);
+        }
+        assert!(
+            chars < 12_000,
+            "active tool schemas use {chars} chars across {} tools: {active:?}",
+            active.len()
+        );
+        for deferred in ["skill", "index", "search", "web_search", "webfetch", "goal"] {
+            assert!(lazy.contains(deferred), "{deferred} should be deferred");
+        }
+    }
+
+    #[test]
     fn read_only_registry_excludes_mutation_and_shell() {
         let registry = read_only_registry(true);
         let names: Vec<String> = registry.specs().into_iter().map(|spec| spec.name).collect();
@@ -1096,6 +1149,7 @@ mod tests {
                 "read",
                 "search",
                 "skill",
+                "tool_search",
                 "web_search",
                 "webfetch"
             ]
@@ -1122,6 +1176,7 @@ mod tests {
                 "read",
                 "search",
                 "skill",
+                "tool_search",
                 "web_search",
                 "webfetch",
                 "write"

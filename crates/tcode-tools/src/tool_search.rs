@@ -131,6 +131,13 @@ pub fn register_tool_search(registry: &mut ToolRegistry) {
     registry.register(ToolSearchTool::new(specs));
 }
 
+/// Registers `tool_search` only when the registry has at least one lazy tool.
+pub fn register_tool_search_if_needed(registry: &mut ToolRegistry) {
+    if !registry.lazy_tool_names().is_empty() && registry.get("tool_search").is_none() {
+        register_tool_search(registry);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

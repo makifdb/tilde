@@ -55,7 +55,7 @@ fn incomplete_todos(tool_context: &ToolContext) -> Vec<TodoItem> {
         state
             .todos
             .iter()
-            .filter(|item| item.status != TodoStatus::Done)
+            .filter(|item| !matches!(item.status, TodoStatus::Done | TodoStatus::Cancelled))
             .cloned()
             .collect()
     })
@@ -82,6 +82,7 @@ fn todo_continuation_prompt(items: &[TodoItem]) -> Arc<str> {
             TodoStatus::Pending => "pending",
             TodoStatus::InProgress => "in_progress",
             TodoStatus::Done => "done",
+            TodoStatus::Cancelled => "cancelled",
         };
         text.push_str(&format!("- [{status}] {}. {}\n", item.id, item.text));
     }
@@ -143,6 +144,7 @@ pub struct Agent {
     /// `MessageKind::PromptUpdate` messages after the existing history.
     prompt_sent: Option<crate::prompt::PromptSections>,
     goal_runtime: GoalRuntime,
+    todo_snapshot: Vec<TodoItem>,
 }
 
 struct StreamedTurn {
@@ -249,6 +251,7 @@ impl Agent {
             prompt_baseline: None,
             prompt_sent: None,
             goal_runtime: GoalRuntime::default(),
+            todo_snapshot: Vec::new(),
         }
     }
 
@@ -306,6 +309,7 @@ impl Agent {
                 TodoStatus::Pending => "pending",
                 TodoStatus::InProgress => "in_progress",
                 TodoStatus::Done => "done",
+                TodoStatus::Cancelled => "cancelled",
             };
             text.push_str(&format!("- [{status}] {}. {}\n", item.id, item.text));
         }
@@ -817,6 +821,7 @@ impl Agent {
 
     pub fn with_session(mut self, session: Session) -> Self {
         let loaded_goal = session.goal().cloned();
+        let loaded_todos = session.todos().to_vec();
         self.subagent_usage = session.subagent_usage();
         self.total_usage = restored_usage(Some(&session), &self.messages);
         self.last_compaction_at = session.compaction_boundary();
@@ -826,7 +831,76 @@ impl Agent {
         self.prompt_sent = session.prompt_sent().cloned();
         self.session = Some(session);
         self.restore_goal_state(loaded_goal);
+        self.restore_todo_state(loaded_todos);
         self
+    }
+
+    fn restore_todo_state(&mut self, loaded: Vec<TodoItem>) {
+        let next_id = loaded
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let changed = !loaded.is_empty() || !self.todo_snapshot.is_empty();
+        self.tool_context.with_state(|state| {
+            state.todos = loaded.clone();
+            state.next_todo_id = next_id;
+        });
+        self.todo_snapshot = loaded.clone();
+        if changed {
+            self.emit(AgentEvent::TodoUpdated { todos: loaded });
+        }
+    }
+
+    fn sync_todos(&mut self) {
+        let todos = self.tool_context.with_state(|state| state.todos.clone());
+        if todos == self.todo_snapshot {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            if let Err(error) = session.record_todos(&todos) {
+                let message = format!(
+                    "session todo append failed ({}): {error}",
+                    session.path().display()
+                );
+                self.emit(AgentEvent::Notice { message });
+            }
+        }
+        self.todo_snapshot = todos.clone();
+        self.emit(AgentEvent::TodoUpdated { todos });
+    }
+
+    /// Replaces the session todo list with pending items, used when an approved
+    /// plan becomes the execution checklist.
+    pub fn seed_todos(&mut self, steps: Vec<String>) {
+        let mut items = Vec::new();
+        for text in steps {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let text: String = text.chars().take(400).collect();
+            items.push(TodoItem {
+                id: items.len() as u32 + 1,
+                text,
+                status: TodoStatus::Pending,
+                evidence: None,
+                waiting_on: None,
+            });
+            if items.len() >= 50 {
+                break;
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let next_id = items.len() as u32 + 1;
+        self.tool_context.with_state(|state| {
+            state.todos = items;
+            state.next_todo_id = next_id;
+        });
+        self.sync_todos();
     }
 
     /// Restores a persisted goal into the live tool state. Cold resume and
@@ -1044,8 +1118,13 @@ impl Agent {
             .as_ref()
             .and_then(|session| session.prompt_sent().cloned());
         let loaded_goal = session.as_ref().and_then(|session| session.goal().cloned());
+        let loaded_todos = session
+            .as_ref()
+            .map(|session| session.todos().to_vec())
+            .unwrap_or_default();
         self.session = session;
         self.restore_goal_state(loaded_goal);
+        self.restore_todo_state(loaded_todos);
         self.tool_context.snapshots().clear();
         self.publish_messages();
     }
@@ -1063,6 +1142,7 @@ impl Agent {
         let compaction_boundary = session.compaction_boundary();
         let total_usage = restored_usage(Some(session), &messages);
         let loaded_goal = session.goal().cloned();
+        let loaded_todos = session.todos().to_vec();
         self.messages = messages.clone();
         self.total_usage = total_usage;
         self.review_context = None;
@@ -1070,6 +1150,7 @@ impl Agent {
         self.prompt_baseline = None;
         self.prompt_sent = None;
         self.restore_goal_state(loaded_goal);
+        self.restore_todo_state(loaded_todos);
         self.publish_messages();
         Ok(messages)
     }
@@ -1090,8 +1171,13 @@ impl Agent {
             .as_ref()
             .and_then(|session| session.prompt_sent().cloned());
         let loaded_goal = session.as_ref().and_then(|session| session.goal().cloned());
+        let loaded_todos = session
+            .as_ref()
+            .map(|session| session.todos().to_vec())
+            .unwrap_or_default();
         self.session = session;
         self.restore_goal_state(loaded_goal);
+        self.restore_todo_state(loaded_todos);
         self.review_context = None;
         self.publish_messages();
     }
@@ -1115,7 +1201,10 @@ impl Agent {
             self.prompt_sent = session.prompt_sent().cloned();
         }
         let session_goal = session.goal().cloned();
+        let session_todos = session.todos().to_vec();
         let preserve_live_goal = session_goal.is_none() && existing_goal.is_some();
+        let live_todos = self.tool_context.with_state(|state| state.todos.clone());
+        let preserve_live_todos = session_todos.is_empty() && !live_todos.is_empty();
         if preserve_live_goal {
             if let Some(goal) = existing_goal.as_ref() {
                 session.record_goal(Some(goal))?;
@@ -1124,6 +1213,9 @@ impl Agent {
                 session.record_tool_change(&["goal".to_string()], &[])?;
             }
         }
+        if preserve_live_todos {
+            session.record_todos(&live_todos)?;
+        }
         let loaded_goal = session_goal.or(existing_goal);
         self.session = Some(session);
         if preserve_live_goal {
@@ -1131,6 +1223,9 @@ impl Agent {
                 .with_state(|state| state.goal = loaded_goal);
         } else {
             self.restore_goal_state(loaded_goal);
+        }
+        if !preserve_live_todos {
+            self.restore_todo_state(session_todos);
         }
         self.publish_messages();
         Ok(())
@@ -1983,7 +2078,7 @@ impl Agent {
         };
         let messages = provider_messages(&self.messages);
         let tools = if allow_tools {
-            self.tool_specs.clone()
+            self.request_tool_specs()
         } else {
             Vec::new()
         };
@@ -2135,7 +2230,8 @@ impl Agent {
 
     /// Builds the ordered, named prompt sections for the current turn.
     pub fn prompt_sections(&self) -> crate::prompt::PromptSections {
-        let rules = self.tools.prompt_guidelines(&self.active_tools);
+        let active = self.prompt_active_tools();
+        let rules = self.tools.prompt_guidelines(&active);
         let project_context = self
             .config
             .project_context
@@ -2162,6 +2258,43 @@ impl Agent {
 
     pub fn effective_system(&self) -> Option<String> {
         Some(self.prompt_sections().render())
+    }
+
+    /// Tool names visible to the model this turn. Plan mode narrows the schema
+    /// to read-only tools plus the plan writer instead of relying on runtime
+    /// denials for write/edit/bash calls.
+    fn prompt_active_tools(&self) -> HashSet<String> {
+        if !self.approver.is_plan_mode() {
+            return self.active_tools.clone();
+        }
+        self.tool_specs
+            .iter()
+            .filter(|spec| {
+                spec.name == "plan"
+                    || self
+                        .tools
+                        .get(&spec.name)
+                        .is_some_and(|tool| tool.tier() == crate::tool::ToolTier::Read)
+            })
+            .map(|spec| spec.name.clone())
+            .collect()
+    }
+
+    fn request_tool_specs(&self) -> Vec<crate::tool::ToolSpec> {
+        if !self.approver.is_plan_mode() {
+            return self.tool_specs.clone();
+        }
+        self.tool_specs
+            .iter()
+            .filter(|spec| {
+                spec.name == "plan"
+                    || self
+                        .tools
+                        .get(&spec.name)
+                        .is_some_and(|tool| tool.tier() == crate::tool::ToolTier::Read)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Keeps the system prompt pinned to the session baseline and delivers
@@ -2257,7 +2390,7 @@ impl Agent {
     fn fixed_prefix_tokens(&self) -> usize {
         let system = self.effective_system();
         let mut chars = system.as_deref().unwrap_or("").len();
-        for spec in &self.tool_specs {
+        for spec in self.request_tool_specs() {
             chars += spec.name.len() + spec.description.len() + spec.parameters.to_string().len();
         }
         chars / 4 + 32
@@ -3154,6 +3287,7 @@ impl Agent {
             });
         }
         self.sync_goal_after_tools();
+        self.sync_todos();
     }
 
     fn activate_tool(&mut self, name: &str) {
@@ -7639,11 +7773,15 @@ mod tests {
                     id: 1,
                     text: "finish implementation".to_string(),
                     status: TodoStatus::InProgress,
+                    evidence: None,
+                    waiting_on: None,
                 },
                 TodoItem {
                     id: 2,
                     text: "run checks".to_string(),
                     status: TodoStatus::Pending,
+                    evidence: None,
+                    waiting_on: None,
                 },
             ];
         });
@@ -7962,6 +8100,8 @@ mod tests {
                 id: 1,
                 text: "done already".to_string(),
                 status: TodoStatus::Done,
+                evidence: None,
+                waiting_on: None,
             }];
         });
         let mut agent = Agent::new(

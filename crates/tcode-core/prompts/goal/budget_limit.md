@@ -11,7 +11,7 @@ Time used: {{time_used_seconds}} seconds
 Rules:
 - Do not start new substantive work or new investigations.
 - Wrap up now: summarize useful progress, what remains, the current verification state, and a clear next step for the user.
-- Budget exhaustion is not completion. Do not call `goal` with status `complete` unless the objective was already fully verified.
-- Do not call `goal` with status `blocked` merely because the budget ran out.
+- Budget exhaustion is not completion. Do not call `goal` with op `complete` unless the objective was already fully verified.
+- Do not call `goal` with op `blocked` merely because the budget ran out.
 - Do not narrate that this is an automated budget message.
 </goal-budget-limit>

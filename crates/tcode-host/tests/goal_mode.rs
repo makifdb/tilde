@@ -110,7 +110,11 @@ async fn goal_auto_continues_until_the_model_completes_it() {
     let dir = temp_dir("goal-complete");
     let provider = Arc::new(ScriptedProvider::new(vec![
         text_script("starting"),
-        tool_script("goal-1", "goal", r#"{"op":"complete"}"#),
+        tool_script(
+            "goal-1",
+            "goal",
+            r#"{"op":"complete","evidence":"tests passed"}"#,
+        ),
         text_script("verified and complete"),
     ]));
     let (handle, mut events) = LocalHost::spawn_with(
@@ -335,7 +339,11 @@ async fn raising_budget_reactivates_a_budget_limited_goal() {
         ],
         text_script("wrapped up"),
         text_script("continued after raise"),
-        tool_script("goal-complete", "goal", r#"{"op":"complete"}"#),
+        tool_script(
+            "goal-complete",
+            "goal",
+            r#"{"op":"complete","evidence":"tests passed"}"#,
+        ),
         text_script("done"),
     ]));
     let (handle, mut events) = LocalHost::spawn_with(
@@ -373,7 +381,11 @@ async fn resuming_a_paused_goal_starts_a_goal_context_turn() {
             .unwrap();
     }
     let provider = Arc::new(ScriptedProvider::new(vec![
-        tool_script("goal-done", "goal", r#"{"op":"complete"}"#),
+        tool_script(
+            "goal-done",
+            "goal",
+            r#"{"op":"complete","evidence":"tests passed"}"#,
+        ),
         text_script("resumed and completed"),
     ]));
     let session = Session::open(&session_path).unwrap().0;

@@ -49,8 +49,8 @@ impl SubagentRole {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Explorer => "Spawn a read-only explorer subagent (read/glob/grep/index/search) in the shared workspace. Runs in the background by default: continue other work and you receive its report automatically when it finishes, or pass background:false to wait inline. Safe to run in parallel with other subagents. No default turn cap; partial runs can be continued with resume:<task_id>.",
-            Self::Worker => "Spawn a write-capable worker subagent (read/glob/grep/index/search/write/edit/bash) in the shared workspace. Runs in the background by default: continue other work and you receive its report automatically when it finishes, or pass background:false to wait inline. Parallel workers share optimistic file guards and undo snapshots; bash allows safe build/test/lint commands only. No default turn cap; partial runs can be continued with resume:<task_id>.",
+            Self::Explorer => "Spawn a read-only explorer subagent (read/glob/grep/index/search) in the shared workspace. Runs in the background by default: the report arrives automatically, or pass background:false to wait. Safe in parallel; no default turn cap; resume with resume:<id>.",
+            Self::Worker => "Spawn a write-capable worker subagent (read/glob/grep/index/search/write/edit/bash) in the shared workspace. Runs in the background by default: the report arrives automatically, or pass background:false to wait. Parallel workers share file guards and undo snapshots; bash allows safe build/test/lint commands only; resume with resume:<id>.",
         }
     }
 
@@ -165,6 +165,27 @@ enum ChildWorkspace {
         context: ToolContext,
         info: ResumeWorktree,
     },
+}
+
+#[derive(Debug)]
+struct RunFailure {
+    error: ToolError,
+    usage: Usage,
+}
+
+impl RunFailure {
+    fn new(error: ToolError, usage: Usage) -> Self {
+        Self { error, usage }
+    }
+
+    fn into_error(self) -> ToolError {
+        self.error
+    }
+
+    fn output(self) -> ToolOutput {
+        let content = self.error.to_string();
+        ToolOutput::error(content, "task failed").with_usage(self.usage)
+    }
 }
 
 struct ResumePlan {
@@ -323,8 +344,12 @@ impl TaskTool {
     }
 
     fn install_launcher(&self) {
+        let tool = self
+            .custom_name
+            .clone()
+            .unwrap_or_else(|| self.role.tool_name().to_string());
         self.manager.set_launcher(
-            self.role,
+            tool,
             Arc::new(TaskLauncher {
                 role: self.role,
                 provider: Arc::clone(&self.provider),
@@ -387,50 +412,51 @@ impl Tool for TaskTool {
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Specific exploration or review question for the subagent"
+                    "description": "Subagent instructions"
                 },
                 "description": {
                     "type": "string",
-                    "description": "Short label shown in the tool card"
+                    "description": "Short label for the task card"
                 },
                 "max_turns": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional maximum child provider turns; omitted means no turn cap. On the final allowed turn tools are disabled and the child is asked to summarize; the run is marked partial and can be resumed."
+                    "description": "Optional turn cap; the final turn summarizes and marks the run partial"
                 },
                 "scope": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional workspace-relative glob patterns this worker may write/edit; reads stay unrestricted"
+                    "description": "Workspace-relative write/edit globs (worker only); reads stay unrestricted"
                 },
-            "background": {
-                "type": "boolean",
-                "description": "Run in the background (default: true) and return a task id immediately; keep working and the report is delivered automatically when finished. Set false to wait inline."
-            },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run in background (default true); the report arrives automatically. Set false to wait inline."
+                },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override for this subagent; defaults to the session model"
+                    "description": "Optional model override"
                 },
                 "variant": {
                     "type": "string",
-                    "description": "Optional thinking variant override (off, low, high, max); defaults to the session variant"
+                    "description": "Optional thinking variant override (off, low, high, max)"
                 },
                 "thinking": {
                     "type": "boolean",
-                    "description": "Optional thinking toggle: false disables model thinking, true re-enables it; defaults to the session thinking setting"
+                    "description": "Optional thinking toggle"
                 },
                 "isolation": {
                     "type": "string",
                     "enum": ["shared", "worktree"],
-                    "description": "Worker workspace isolation: shared (default) or a temporary detached git worktree whose path is reported for integration"
+                    "description": "Worker workspace isolation: shared (default) or a detached temp worktree"
                 },
                 "resume": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Resume a finished or partial subagent by task id; prompt becomes the next follow-up and the full previous transcript is kept"
+                    "description": "Resume a finished or partial task by id; prompt becomes the follow-up"
                 }
             },
-            "required": ["prompt"]
+            "required": ["prompt"],
+            "additionalProperties": false
         })
     }
 
@@ -542,8 +568,14 @@ impl Tool for TaskTool {
                         format!("{prefix}: background #{resume_id} · Ctrl+B tasks"),
                 ));
             }
-            let result = execute_resume_plan(plan).await?;
-            return Ok(task_result_output(result));
+            let result = execute_resume_plan(plan).await;
+            return match result {
+                Ok(result) => Ok(task_result_output(result)),
+                Err(failure) if matches!(failure.error, ToolError::Cancelled) => {
+                    Err(failure.into_error())
+                }
+                Err(failure) => Ok(failure.output()),
+            };
         }
 
         let isolation = match args.isolation.as_deref().map(str::trim) {
@@ -731,8 +763,14 @@ impl Tool for TaskTool {
             self.profile.clone(),
             self.shell.clone(),
         )
-        .await?;
-        Ok(task_result_output(result))
+        .await;
+        match result {
+            Ok(result) => Ok(task_result_output(result)),
+            Err(failure) if matches!(failure.error, ToolError::Cancelled) => {
+                Err(failure.into_error())
+            }
+            Err(failure) => Ok(failure.output()),
+        }
     }
 }
 
@@ -867,6 +905,21 @@ fn prepare_resume(
             snapshot.role.tool_name()
         )));
     }
+    let snapshot_profile = snapshot
+        .profile
+        .as_ref()
+        .map(|profile| profile.name.as_str());
+    let launcher_profile_name = launcher_profile
+        .as_ref()
+        .map(|profile| profile.name.as_str());
+    if snapshot_profile != launcher_profile_name {
+        let expected = snapshot_profile
+            .map(|name| format!("agent_{name}"))
+            .unwrap_or_else(|| snapshot.role.tool_name().to_string());
+        return Err(ToolError::Message(format!(
+            "task #{id} belongs to `{expected}`; use `{expected}` with resume={id}"
+        )));
+    }
     let profile = snapshot.profile.clone().or(launcher_profile);
     if let Some(model) = model_override {
         apply_model_override(&mut config, &*provider, model);
@@ -975,7 +1028,7 @@ fn prepare_resume(
     })
 }
 
-async fn execute_resume_plan(plan: ResumePlan) -> Result<SubagentResult, ToolError> {
+async fn execute_resume_plan(plan: ResumePlan) -> Result<SubagentResult, RunFailure> {
     let ResumePlan {
         role,
         provider,
@@ -1042,7 +1095,7 @@ async fn run_child(
     run_token: u64,
     profile: Option<AgentProfile>,
     shell: Option<ShellConfig>,
-) -> Result<SubagentResult, ToolError> {
+) -> Result<SubagentResult, RunFailure> {
     let prefix = role.label_prefix();
     let permit = tokio::select! {
         _ = cancel.cancelled() => {
@@ -1056,7 +1109,7 @@ async fn run_child(
                 format!("background {prefix} #{id} ({label}) was cancelled"),
             );
             manager.mark_cancelled_for(id, run_token);
-            return Err(ToolError::Cancelled);
+            return Err(RunFailure::new(ToolError::Cancelled, Usage::default()));
         }
         permit = permits.acquire() => match permit {
             Ok(permit) => permit,
@@ -1081,7 +1134,10 @@ async fn run_child(
                     ),
                 );
                 manager.fail_for(id, run_token, message.clone());
-                return Err(ToolError::Message(message));
+                return Err(RunFailure::new(
+                    ToolError::Message(message),
+                    Usage::default(),
+                ));
             }
         },
     };
@@ -1112,7 +1168,7 @@ async fn run_child(
                     ),
                 );
                 manager.fail_for(id, run_token, message);
-                return Err(error);
+                return Err(RunFailure::new(error, Usage::default()));
             }
         },
         ChildWorkspace::WorktreeResume { context, info } => {
@@ -1273,7 +1329,10 @@ async fn run_child(
             );
             manager.fail_for(id, run_token, message.clone());
             drop(cleanup);
-            return Err(ToolError::Message(message));
+            return Err(RunFailure::new(
+                ToolError::Message(message),
+                Usage::default(),
+            ));
         }
     };
     let activity_changed = child_activity.changed_files_by(&label);
@@ -1325,7 +1384,7 @@ async fn run_child(
             );
             manager.mark_cancelled_for(id, run_token);
             drop(cleanup);
-            return Err(ToolError::Cancelled);
+            return Err(RunFailure::new(ToolError::Cancelled, child.usage));
         }
         Ok(RunEnd::Budget) => {
             if let Some(state) = resume_state.take() {
@@ -1352,7 +1411,7 @@ async fn run_child(
             );
             manager.fail_for(id, run_token, message.clone());
             drop(cleanup);
-            return Err(ToolError::Message(message));
+            return Err(RunFailure::new(ToolError::Message(message), child.usage));
         }
         Ok(RunEnd::Error) => {
             if let Some(state) = resume_state.take() {
@@ -1382,7 +1441,7 @@ async fn run_child(
             );
             manager.fail_for(id, run_token, message.clone());
             drop(cleanup);
-            return Err(ToolError::Message(message));
+            return Err(RunFailure::new(ToolError::Message(message), child.usage));
         }
         Err(error) => {
             if let Some(state) = resume_state.take() {
@@ -1409,7 +1468,7 @@ async fn run_child(
             );
             manager.fail_for(id, run_token, message.clone());
             drop(cleanup);
-            return Err(ToolError::Message(message));
+            return Err(RunFailure::new(ToolError::Message(message), child.usage));
         }
     };
 
@@ -1873,10 +1932,15 @@ fn profile_registry(
     }
     if profile.allows_tool("bash") {
         let sandbox = shell.and_then(|shell| shell.sandbox.clone());
-        registry.register(match shell.and_then(|shell| shell.jobs.clone()) {
-            Some(jobs) => crate::bash::BashTool::with_jobs(sandbox, jobs),
-            None => crate::bash::BashTool::new(sandbox),
-        });
+        match shell.and_then(|shell| shell.jobs.clone()) {
+            Some(jobs) => {
+                registry.register(crate::bash::BashTool::with_jobs(sandbox, jobs.clone()));
+                if !profile.read_only() {
+                    registry.register(crate::jobs::JobTool::new(jobs));
+                }
+            }
+            None => registry.register(crate::bash::BashTool::new(sandbox)),
+        }
     }
     if profile.allows_tool("skill") {
         registry.register(crate::skills::SkillTool);
@@ -1887,6 +1951,7 @@ fn profile_registry(
     if profile.allows_tool("plan") {
         registry.register(crate::plan::PlanTool);
     }
+    crate::tool_search::register_tool_search_if_needed(&mut registry);
     registry
 }
 
@@ -2341,11 +2406,11 @@ mod tests {
             "{notices:?}"
         );
         let result_tool = crate::tasks::TaskResultTool::new(Arc::clone(&manager));
-        let error = result_tool
+        let failed = result_tool
             .execute(&ctx, json!({"id": 1}), CancellationToken::new())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("failed"), "{error}");
+            .unwrap();
+        assert!(failed.content.contains("failed"), "{}", failed.content);
     }
 
     #[tokio::test]

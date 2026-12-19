@@ -63,6 +63,10 @@ impl Tool for DiagnosticsTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Read
     }

@@ -201,6 +201,13 @@ pub(crate) fn scrub_child_credentials(command: &mut tokio::process::Command) {
     }
 }
 
+/// Same environment scrub for portable-pty command builders.
+pub(crate) fn scrub_child_credentials_builder(command: &mut portable_pty::CommandBuilder) {
+    for name in tcode_core::auth::CHILD_SCRUBBED_ENV_VARS {
+        command.env_remove(*name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -35,11 +35,11 @@ use tcode_core::{
     ActionReviewer, AgentEvent, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Approver,
     AttachmentBlock, CatalogOptions, CatalogSnapshot, EditDiffStyle, Goal, GoalCommand, GoalStatus,
     Message, MessageKind, Modality, ProviderSlot, ReviewVerdict, RiskLevel, Role, RuleEffect,
-    RuleStore, RunEnd, StopReason, ToolCall, ToolResult, ToolTier, ToolUi, ToolUsageStat, Usage,
-    UserPrompt, UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES,
+    RuleStore, RunEnd, StopReason, TodoItem, TodoStatus, ToolCall, ToolResult, ToolTier, ToolUi,
+    ToolUsageStat, Usage, UserPrompt, UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES,
     HISTORY_SNAPSHOT_REQUEST_ID, INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
 };
-use tcode_host::AgentHandle;
+use tcode_host::{AgentHandle, LoopCondition, LoopSpec};
 use tcode_providers::auth::{
     auth_spec, build_api_key_provider, open_browser, provider_statuses_configured,
     unconfigured_provider, verify_api_key, ProviderAuthSpec, ProviderStatus, VerifyOutcome,
@@ -377,8 +377,13 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/plan",
         category: CommandCategory::Model,
-        summary: "Plan mode: /plan <task>",
+        summary: "Plan mode: /plan <task>|review|approve|discard",
         subcommands: &[
+            SubcommandSpec {
+                name: "review",
+                summary: "Open the plan review modal",
+                needs_arg: false,
+            },
             SubcommandSpec {
                 name: "approve",
                 summary: "Implement the saved plan",
@@ -496,6 +501,20 @@ const COMMANDS: &[CommandSpec] = &[
                 needs_arg: true,
             },
         ],
+        hidden: false,
+    },
+    CommandSpec {
+        name: "/loop",
+        category: CommandCategory::Tools,
+        summary: "Repeat a prompt: /loop [count|duration|--until '<cmd>'|--while '<cmd>'] <prompt> | /loop off",
+        subcommands: &[],
+        hidden: false,
+    },
+    CommandSpec {
+        name: "/todos",
+        category: CommandCategory::Tools,
+        summary: "Toggle the session todo panel",
+        subcommands: &[],
         hidden: false,
     },
     CommandSpec {
@@ -2077,6 +2096,16 @@ struct TasksModal {
 }
 
 #[derive(Debug, Clone)]
+struct PlanModal {
+    path: PathBuf,
+    content: String,
+    scroll_back: usize,
+    comments: Vec<String>,
+    typing_comment: bool,
+    comment_input: String,
+}
+
+#[derive(Debug, Clone)]
 struct UsageModal {
     scroll: usize,
 }
@@ -3413,6 +3442,9 @@ struct App {
     session_path: Option<String>,
     session_title: Option<String>,
     goal: Option<Goal>,
+    todos: Vec<TodoItem>,
+    todo_panel: bool,
+    loop_label: Option<String>,
     config_path: Option<PathBuf>,
     selection: Option<TextSelection>,
     screen_rows: Vec<String>,
@@ -3444,6 +3476,7 @@ struct App {
     live_reasoning: String,
     palette: Option<Palette>,
     tasks_modal: Option<TasksModal>,
+    plan_modal: Option<PlanModal>,
     usage_modal: Option<UsageModal>,
     btw_modal: Option<BtwModal>,
     btw_seq: u64,
@@ -3895,6 +3928,272 @@ fn task_detail_lines(
     lines
 }
 
+fn plan_modal_footer(modal: &PlanModal) -> String {
+    if modal.typing_comment {
+        format!(
+            " annotation: {}█ · Enter save · Esc cancel ",
+            modal.comment_input
+        )
+    } else {
+        format!(
+            " plan review · ↑/↓ scroll · Enter approve · a annotate ({}) · r refine · d discard · Esc close ",
+            modal.comments.len()
+        )
+    }
+}
+
+fn render_plan_modal(frame: &mut Frame, area: Rect, modal: &PlanModal) {
+    if area.height < 4 || area.width < 12 {
+        return;
+    }
+    frame.render_widget(Clear, area);
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let title = format!(" Plan Review · {} ", modal.path.display());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::accent())
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut in_fence = false;
+    for raw in modal.content.lines() {
+        let trimmed = raw.trim_start();
+        let style = if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            theme::muted()
+        } else if in_fence {
+            theme::muted()
+        } else if trimmed.starts_with('#') {
+            Style::default().fg(theme::ACCENT)
+        } else {
+            theme::text()
+        };
+        let wrapped = wrap_spans(&[Span::styled(raw.to_string(), style)], inner_width);
+        for spans in wrapped {
+            lines.push(Line::from(spans));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("(empty plan)", theme::muted())));
+    }
+    if !modal.comments.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Annotations:",
+            Style::default().fg(theme::ACCENT),
+        )));
+        for (index, comment) in modal.comments.iter().enumerate() {
+            let wrapped = wrap_spans(
+                &[Span::raw(format!("{}. {}", index + 1, comment))],
+                inner_width,
+            );
+            for spans in wrapped {
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    let visible = inner.height as usize;
+    let max_start = lines.len().saturating_sub(visible);
+    let start = max_start.saturating_sub(modal.scroll_back);
+    let view: Vec<Line<'static>> = lines.into_iter().skip(start).take(visible).collect();
+    frame.render_widget(Paragraph::new(Text::from(view)), inner);
+}
+
+fn parse_loop_spec(input: &str) -> Result<Option<LoopSpec>, String> {
+    let rest = input.trim();
+    if rest.is_empty() {
+        return Err(
+            "usage: /loop [count|duration|--until '<cmd>'|--while '<cmd>'] <prompt> | /loop off"
+                .to_string(),
+        );
+    }
+    if rest == "off" {
+        return Ok(None);
+    }
+    if let Some(body) = rest.strip_prefix("--until ") {
+        let (command, prompt) = split_loop_condition(body)?;
+        return Ok(Some(LoopSpec {
+            prompt,
+            remaining: None,
+            deadline: None,
+            condition: Some(LoopCondition::Until(command)),
+        }));
+    }
+    if let Some(body) = rest.strip_prefix("--while ") {
+        let (command, prompt) = split_loop_condition(body)?;
+        return Ok(Some(LoopSpec {
+            prompt,
+            remaining: None,
+            deadline: None,
+            condition: Some(LoopCondition::While(command)),
+        }));
+    }
+    if let Some((token, remainder)) = rest.split_once(|ch: char| ch.is_whitespace()) {
+        let prompt = remainder.trim();
+        if token.chars().all(|ch| ch.is_ascii_digit()) && !token.is_empty() {
+            let count: u32 = token
+                .parse()
+                .map_err(|_| format!("invalid loop count `{token}`"))?;
+            if count == 0 {
+                return Err("loop count must be at least 1".to_string());
+            }
+            if prompt.is_empty() {
+                return Err("loop needs a prompt after the count".to_string());
+            }
+            return Ok(Some(LoopSpec {
+                prompt: prompt.to_string(),
+                remaining: Some(count),
+                deadline: None,
+                condition: None,
+            }));
+        }
+        if let Some(duration) = parse_loop_duration(token) {
+            if prompt.is_empty() {
+                return Err("loop needs a prompt after the duration".to_string());
+            }
+            return Ok(Some(LoopSpec {
+                prompt: prompt.to_string(),
+                remaining: None,
+                deadline: Some(std::time::Instant::now() + duration),
+                condition: None,
+            }));
+        }
+    }
+    Ok(Some(LoopSpec {
+        prompt: rest.to_string(),
+        remaining: None,
+        deadline: None,
+        condition: None,
+    }))
+}
+
+fn split_loop_condition(body: &str) -> Result<(String, String), String> {
+    let text = body.trim();
+    let (command, prompt) =
+        if let Some(rest) = text.strip_prefix('\'').or_else(|| text.strip_prefix('"')) {
+            let quote = text.chars().next().unwrap_or('\'');
+            let end = rest
+                .find(quote)
+                .ok_or_else(|| "unterminated quoted loop condition".to_string())?;
+            (rest[..end].trim().to_string(), rest[end + 1..].trim())
+        } else {
+            let (command, rest) = text
+                .split_once(|ch: char| ch.is_whitespace())
+                .ok_or_else(|| "loop condition needs a prompt after the command".to_string())?;
+            (command.to_string(), rest.trim())
+        };
+    if command.is_empty() {
+        return Err("loop condition command must not be empty".to_string());
+    }
+    if prompt.is_empty() {
+        return Err("loop condition needs a prompt after the command".to_string());
+    }
+    Ok((command, prompt.to_string()))
+}
+
+fn parse_loop_duration(token: &str) -> Option<std::time::Duration> {
+    let mut seconds = 0u64;
+    let mut digits = String::new();
+    for ch in token.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            continue;
+        }
+        if digits.is_empty() {
+            return None;
+        }
+        let value: u64 = digits.parse().ok()?;
+        digits.clear();
+        let multiplier = match ch {
+            's' => 1,
+            'm' => 60,
+            'h' => 3_600,
+            'd' => 86_400,
+            _ => return None,
+        };
+        seconds = seconds.checked_add(value.checked_mul(multiplier)?)?;
+    }
+    if !digits.is_empty() || seconds == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(seconds))
+}
+
+fn extract_plan_steps(content: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let mut bullets = Vec::new();
+    let mut in_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let item = if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            Some(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("* [ ] ") {
+            Some(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            bullets.push(rest);
+            None
+        } else if let Some(rest) = trimmed.strip_prefix("* ") {
+            bullets.push(rest);
+            None
+        } else {
+            numbered_list_item(trimmed)
+        };
+        if let Some(text) = item {
+            let text = clean_plan_step(text);
+            if !text.is_empty() {
+                steps.push(text);
+            }
+        }
+        if steps.len() >= 20 {
+            break;
+        }
+    }
+    if steps.is_empty() {
+        steps = bullets
+            .into_iter()
+            .map(clean_plan_step)
+            .filter(|step| !step.is_empty())
+            .take(12)
+            .collect();
+    }
+    steps
+}
+
+fn numbered_list_item(line: &str) -> Option<&str> {
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let rest = line.get(digits..)?;
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn clean_plan_step(text: &str) -> String {
+    let cleaned = text.replace("**", "").replace("__", "");
+    let text = cleaned.trim().trim_matches('`').trim();
+    text.chars()
+        .take(400)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn task_modal_footer(modal: &TasksModal) -> String {
     match modal.detail {
         Some(id) => {
@@ -4043,6 +4342,7 @@ fn history_cells_from_messages(
                             | MessageKind::GoalContext
                             | MessageKind::GoalContinuation
                             | MessageKind::GoalBudgetLimit
+                            | MessageKind::TodoContinuation
                             | MessageKind::UserShellResult
                     )
                 ) {
@@ -4050,7 +4350,9 @@ fn history_cells_from_messages(
                 }
                 let text = message.text();
                 let attachments: Vec<AttachmentBlock> = message.attachments().cloned().collect();
-                if text.starts_with("[background-task-result]") {
+                if text.starts_with("[background-task-result]")
+                    || text.starts_with("[background-job-result]")
+                {
                     if !cells.last().map(cell_ends_blank).unwrap_or(true) {
                         cells.push(TranscriptCell::Blank);
                     }
@@ -4901,6 +5203,95 @@ fn task_strip_row_budget(height: u16) -> usize {
     (usize::from(height) / 4).clamp(1, 3)
 }
 
+fn todo_progress(todos: &[TodoItem]) -> (usize, usize) {
+    let done = todos
+        .iter()
+        .filter(|item| matches!(item.status, TodoStatus::Done | TodoStatus::Cancelled))
+        .count();
+    (done, todos.len())
+}
+
+fn todo_mark(status: TodoStatus) -> &'static str {
+    match status {
+        TodoStatus::Pending => "[ ]",
+        TodoStatus::InProgress => "[~]",
+        TodoStatus::Done => "[x]",
+        TodoStatus::Cancelled => "[-]",
+    }
+}
+
+fn todo_text(todos: &[TodoItem]) -> String {
+    if todos.is_empty() {
+        return "no todos".to_string();
+    }
+    let (done, total) = todo_progress(todos);
+    let mut out = format!("todos: {done}/{total} complete");
+    for item in todos {
+        out.push_str(&format!(
+            "\n{} {}. {}",
+            todo_mark(item.status),
+            item.id,
+            item.text
+        ));
+        if let Some(evidence) = item.evidence.as_deref() {
+            out.push_str(&format!(" — {evidence}"));
+        }
+    }
+    out
+}
+
+/// Compact todo strip shown above the task strip. Collapsed it shows the
+/// header plus the active item; `/todos` expands the full checklist.
+fn todo_strip_lines(todos: &[TodoItem], width: usize, expanded: bool) -> Vec<Line<'static>> {
+    if todos.is_empty() {
+        return Vec::new();
+    }
+    let inner = width.saturating_sub(2).max(1);
+    let (done, total) = todo_progress(todos);
+    let current = todos
+        .iter()
+        .find(|item| item.status == TodoStatus::InProgress)
+        .or_else(|| todos.iter().find(|item| item.status == TodoStatus::Pending));
+    let header = match current {
+        Some(item) if !expanded => format!(
+            "Todos {done}/{total} · {} {}. {}",
+            todo_mark(item.status),
+            item.id,
+            item.text
+        ),
+        _ => format!("Todos {done}/{total} complete"),
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        clip_line(&format!(" {header}"), inner),
+        theme::accent(),
+    ))];
+    if expanded {
+        let max_items = 10;
+        for item in todos.iter().take(max_items) {
+            let style = match item.status {
+                TodoStatus::Done | TodoStatus::Cancelled => theme::muted(),
+                TodoStatus::InProgress => Style::default().fg(theme::ACCENT),
+                TodoStatus::Pending => Style::default(),
+            };
+            let text = format!(" {} {}. {}", todo_mark(item.status), item.id, item.text);
+            lines.push(Line::from(Span::styled(clip_line(&text, inner), style)));
+        }
+        if todos.len() > max_items {
+            lines.push(Line::from(Span::styled(
+                clip_line(
+                    &format!(
+                        " … +{} more · /todos closes the panel",
+                        todos.len() - max_items
+                    ),
+                    inner,
+                ),
+                theme::muted(),
+            )));
+        }
+    }
+    lines
+}
+
 /// Compact live strip shown above the status bar while subagents are active
 /// or restored as interrupted. The full interactive view lives in Ctrl+B.
 fn task_strip_lines(
@@ -5428,6 +5819,9 @@ impl App {
             session_path: config.session,
             session_title: None,
             goal: None,
+            todos: Vec::new(),
+            todo_panel: false,
+            loop_label: None,
             config_path: config.config_path,
             selection: None,
             screen_rows: Vec::new(),
@@ -5454,6 +5848,7 @@ impl App {
             live_reasoning: String::new(),
             palette: None,
             tasks_modal: None,
+            plan_modal: None,
             usage_modal: None,
             btw_modal: None,
             btw_seq: 0,
@@ -5553,6 +5948,196 @@ impl App {
             self.git = Some(info);
             self.dirty = true;
         }
+    }
+
+    fn open_plan_modal(&mut self) {
+        let path = plan_file_path();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) if !content.trim().is_empty() => content,
+            _ => {
+                self.push_local(&format!(
+                    "no plan file at {}; run /plan <task> first",
+                    path.display()
+                ));
+                return;
+            }
+        };
+        self.plan_modal = Some(PlanModal {
+            path,
+            content,
+            scroll_back: 0,
+            comments: Vec::new(),
+            typing_comment: false,
+            comment_input: String::new(),
+        });
+        self.dirty = true;
+    }
+
+    fn approve_plan_content(&mut self, path: PathBuf, content: String) {
+        if self.active {
+            self.push_local("abort the active run first (Esc)");
+            return;
+        }
+        let previous = self.previous_mode.unwrap_or(ApprovalMode::Auto);
+        self.set_mode(previous);
+        self.plan_modal = None;
+        let steps = extract_plan_steps(&content);
+        let seeded = steps.len();
+        if seeded > 0 {
+            self.handle.seed_todos(steps);
+        }
+        self.push_local(&format!(
+            "plan approved ({}); implementing with mode {}{}",
+            path.display(),
+            previous.label(),
+            if seeded > 0 {
+                format!(" and {seeded} todo step(s)")
+            } else {
+                String::new()
+            }
+        ));
+        self.startcode_prompt(format!(
+            "The user approved the plan at {}. Implement it now and verify the result:\n\n{}",
+            path.display(),
+            content
+        ));
+    }
+
+    fn refine_plan_modal(&mut self) {
+        if self.active {
+            self.push_local("abort the active run first (Esc)");
+            return;
+        }
+        let Some(modal) = self.plan_modal.take() else {
+            return;
+        };
+        if modal.comments.is_empty() {
+            self.push_local("add at least one annotation with a before refining");
+            self.plan_modal = Some(modal);
+            return;
+        }
+        let comments = modal
+            .comments
+            .iter()
+            .enumerate()
+            .map(|(index, comment)| format!("{}. {}", index + 1, comment))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.push_local("refining plan with review annotations");
+        self.startcode_prompt(format!(
+            "Revise the implementation plan at {}. Address these review annotations and update the plan with the `plan` tool:\n{}\n\nCurrent plan:\n\n{}",
+            modal.path.display(),
+            comments,
+            modal.content
+        ));
+    }
+
+    fn discard_plan_file(&mut self) {
+        let path = plan_file_path();
+        if path.exists() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.push_local(&format!("discarded plan {}", path.display())),
+                Err(error) => {
+                    self.push_local(&format!("cannot discard {}: {error}", path.display()))
+                }
+            }
+        } else {
+            self.push_local("no plan file to discard");
+        }
+        self.plan_modal = None;
+        if self.mode_state.get() == ApprovalMode::Plan {
+            let previous = self.previous_mode.unwrap_or(ApprovalMode::Manual);
+            self.set_mode(previous);
+        }
+        self.dirty = true;
+    }
+
+    fn handle_plan_modal_event(&mut self, event: Event) -> bool {
+        if self.plan_modal.is_none() {
+            return false;
+        }
+        let Event::Key(key) = event else {
+            return true;
+        };
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        let Some(mut modal) = self.plan_modal.clone() else {
+            return true;
+        };
+        if modal.typing_comment {
+            match key.code {
+                KeyCode::Enter => {
+                    let text = modal.comment_input.trim().to_string();
+                    if !text.is_empty() {
+                        modal.comments.push(text);
+                    }
+                    modal.comment_input.clear();
+                    modal.typing_comment = false;
+                }
+                KeyCode::Esc => {
+                    modal.typing_comment = false;
+                    modal.comment_input.clear();
+                }
+                KeyCode::Backspace => {
+                    modal.comment_input.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    modal.comment_input.push(ch);
+                }
+                _ => {}
+            }
+            self.plan_modal = Some(modal);
+            self.dirty = true;
+            return true;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if matches!(key.code, KeyCode::Char('c')) {
+                self.plan_modal = None;
+                self.dirty = true;
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.plan_modal = None;
+                self.dirty = true;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.scroll_back = modal.scroll_back.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.scroll_back = modal.scroll_back.saturating_sub(1);
+            }
+            KeyCode::PageUp => modal.scroll_back = modal.scroll_back.saturating_add(10),
+            KeyCode::PageDown => modal.scroll_back = modal.scroll_back.saturating_sub(10),
+            KeyCode::Home => modal.scroll_back = usize::MAX / 2,
+            KeyCode::End => modal.scroll_back = 0,
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                modal.typing_comment = true;
+                modal.comment_input.clear();
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => modal.comments.clear(),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.plan_modal = Some(modal);
+                self.refine_plan_modal();
+                return true;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.plan_modal = None;
+                self.approve_plan_content(modal.path, modal.content);
+                return true;
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.discard_plan_file();
+                return true;
+            }
+            _ => {}
+        }
+        self.plan_modal = Some(modal);
+        self.dirty = true;
+        true
     }
 
     fn open_tasks_modal(&mut self, show_all: bool) {
@@ -6690,6 +7275,8 @@ impl App {
             AgentEvent::RequestPrefix { .. }
             | AgentEvent::SessionWindow { .. }
             | AgentEvent::GoalUpdated { .. }
+            | AgentEvent::TodoUpdated { .. }
+            | AgentEvent::LoopUpdated { .. }
             | AgentEvent::Btw { .. }
             | AgentEvent::BtwSaved { .. }
             | AgentEvent::SessionTitle { .. }
@@ -6775,6 +7362,13 @@ impl App {
         }
         if self.tasks_running > 0 {
             segments.push((format!(" · tasks: {} · Ctrl+B", self.tasks_running), 1));
+        }
+        if !self.todos.is_empty() {
+            let (done, total) = todo_progress(&self.todos);
+            segments.push((format!(" · todos: {done}/{total}"), 2));
+        }
+        if let Some(label) = &self.loop_label {
+            segments.push((format!(" · {label}"), 2));
         }
         if !self.pending_inputs.is_empty() {
             segments.push((format!(" · queued: {}", self.pending_inputs.len()), 2));
@@ -8148,10 +8742,10 @@ impl App {
                 if self.mode_state.get() == ApprovalMode::Plan {
                     let path = plan_file_path();
                     if path.is_file() {
-                        self.push_notice(&format!(
-                            "plan saved to {} — run /plan approve to implement it or /plan discard to remove it",
-                            path.display()
-                        ));
+                        self.open_plan_modal();
+                        self.push_notice(
+                            "plan ready for review — Enter approve · a annotate · r refine · d discard",
+                        );
                     }
                 }
                 if reason == RunEnd::Completed && self.notify {
@@ -8165,6 +8759,14 @@ impl App {
                 self.dirty = true;
             }
             AgentEvent::Notice { message } => self.push_notice(&message),
+            AgentEvent::TodoUpdated { todos } => {
+                self.todos = todos;
+                self.dirty = true;
+            }
+            AgentEvent::LoopUpdated { label } => {
+                self.loop_label = label;
+                self.dirty = true;
+            }
             AgentEvent::GoalUpdated { goal } => {
                 let previous_status = self.goal.as_ref().map(|goal| goal.status);
                 let previous_id = self.goal.as_ref().map(|goal| goal.id.clone());
@@ -8300,6 +8902,7 @@ impl App {
         self.composer_scroll = 0;
         self.drop_approvals(|_| false);
         self.btw_modal = None;
+        self.plan_modal = None;
         self.close_shell_modal();
         self.pending_inputs.clear();
         self.active = false;
@@ -8921,7 +9524,9 @@ impl App {
         }) {
             self.pending_inputs.remove(index);
         }
-        if text.starts_with("[background-task-result]") {
+        if text.starts_with("[background-task-result]")
+            || text.starts_with("[background-job-result]")
+        {
             self.ensure_blank();
             self.pending.push(TranscriptCell::Notice {
                 text,
@@ -11026,6 +11631,42 @@ impl App {
             }
             return;
         }
+        if text == "/loop" {
+            self.push_local("usage: /loop [count|duration|--until '<cmd>'|--while '<cmd>'] <prompt> | /loop off");
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("/loop ") {
+            match parse_loop_spec(rest.trim()) {
+                Ok(None) => {
+                    self.handle.set_loop(None);
+                    self.loop_label = None;
+                    self.push_local("loop off");
+                    self.dirty = true;
+                }
+                Ok(Some(spec)) => {
+                    if self.active {
+                        self.push_local("abort the active run first (Esc)");
+                        return;
+                    }
+                    let prompt = spec.prompt.clone();
+                    self.handle.set_loop(Some(spec));
+                    self.push_local("loop started — /loop off stops it");
+                    self.startcode_prompt(prompt);
+                }
+                Err(error) => self.push_local(&error),
+            }
+            return;
+        }
+        if text == "/todos" {
+            self.todo_panel = !self.todo_panel;
+            if self.todos.is_empty() {
+                self.push_local("no todos");
+            } else {
+                self.push_local(&todo_text(&self.todos));
+            }
+            self.dirty = true;
+            return;
+        }
         if text == "/tasks" {
             self.open_tasks_modal(false);
             return;
@@ -11335,7 +11976,7 @@ impl App {
             "" => {
                 let mode = self.mode_state.get();
                 self.push_local(&format!(
-                    "plan mode: {}\nusage: /plan <task> · /plan approve · /plan discard · /plan off",
+                    "plan mode: {}\nusage: /plan <task> · /plan review · /plan approve · /plan discard · /plan off",
                     if mode == ApprovalMode::Plan {
                         "active (read-only; plan writes to .tcode/plans/plan.md)"
                     } else {
@@ -11352,22 +11993,11 @@ impl App {
                     self.push_local("plan mode is not active");
                 }
             }
+            "review" | "plan-review" => {
+                self.open_plan_modal();
+            }
             "discard" => {
-                let path = plan_file_path();
-                if path.exists() {
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => self.push_local(&format!("discarded plan {}", path.display())),
-                        Err(error) => {
-                            self.push_local(&format!("cannot discard {}: {error}", path.display()))
-                        }
-                    }
-                } else {
-                    self.push_local("no plan file to discard");
-                }
-                if self.mode_state.get() == ApprovalMode::Plan {
-                    let previous = self.previous_mode.unwrap_or(ApprovalMode::Manual);
-                    self.set_mode(previous);
-                }
+                self.discard_plan_file();
             }
             "approve" => {
                 if self.active {
@@ -11385,18 +12015,7 @@ impl App {
                         return;
                     }
                 };
-                let previous = self.previous_mode.unwrap_or(ApprovalMode::Auto);
-                self.set_mode(previous);
-                self.push_local(&format!(
-                    "plan approved ({}); implementing with mode {}",
-                    path.display(),
-                    previous.label()
-                ));
-                self.startcode_prompt(format!(
-                    "The user approved the plan at {}. Implement it now and verify the result:\n\n{}",
-                    path.display(),
-                    plan
-                ));
+                self.approve_plan_content(path, plan);
             }
             task => {
                 if self.active {
@@ -12266,6 +12885,10 @@ impl App {
             self.handle_tasks_modal_event(event);
             return;
         }
+        if self.plan_modal.is_some() {
+            self.handle_plan_modal_event(event);
+            return;
+        }
         if self.usage_modal.is_some() {
             self.handle_usage_modal_event(event);
             return;
@@ -12790,7 +13413,13 @@ impl App {
         {
             let area = frame.area();
             self.width = area.width;
-            let strip_lines = if self.tasks_modal.is_none() {
+            let todo_lines = if self.tasks_modal.is_none() && self.plan_modal.is_none() {
+                todo_strip_lines(&self.todos, area.width as usize, self.todo_panel)
+            } else {
+                Vec::new()
+            };
+            let todo_height = todo_lines.len() as u16;
+            let strip_lines = if self.tasks_modal.is_none() && self.plan_modal.is_none() {
                 task_strip_lines(
                     &self.tasks.list(),
                     self.spinner_icon(),
@@ -12805,6 +13434,7 @@ impl App {
                 || self.auth_modal.is_some()
                 || !self.pending_approvals.is_empty()
                 || self.tasks_modal.is_some()
+                || self.plan_modal.is_some()
                 || self.usage_modal.is_some()
                 || self.btw_modal.is_some()
                 || self.shell_modal.is_some()
@@ -12816,6 +13446,9 @@ impl App {
             };
             let pending_height = pending_rows.len() as u16;
             let mut constraints = vec![Constraint::Min(3), Constraint::Length(1)];
+            if todo_height > 0 {
+                constraints.push(Constraint::Length(todo_height));
+            }
             if strip_height > 0 {
                 constraints.push(Constraint::Length(strip_height));
             }
@@ -12829,6 +13462,13 @@ impl App {
             let transcript_area = chunks[chunk];
             chunk += 1;
             chunk += 1;
+            let todo_area = if todo_height > 0 {
+                let area = Some(chunks[chunk]);
+                chunk += 1;
+                area
+            } else {
+                None
+            };
             let strip_area = if strip_height > 0 {
                 let area = Some(chunks[chunk]);
                 chunk += 1;
@@ -12914,6 +13554,9 @@ impl App {
             }
             self.maybe_request_history(near_top);
             self.maybe_request_newer_history(placeholder_visible);
+            if let (Some(todo_area), false) = (todo_area, todo_lines.is_empty()) {
+                frame.render_widget(Paragraph::new(Text::from(todo_lines)), todo_area);
+            }
             if let (Some(strip_area), false) = (strip_area, strip_lines.is_empty()) {
                 frame.render_widget(Paragraph::new(Text::from(strip_lines)), strip_area);
             }
@@ -12950,6 +13593,8 @@ impl App {
                     &pending.prompt.request,
                     pending.selected,
                 );
+            } else if let Some(modal) = self.plan_modal.clone() {
+                render_plan_modal(frame, transcript_area, &modal);
             } else if let Some(modal) = self.tasks_modal.clone() {
                 let entries = self.tasks.list();
                 let steps = modal.detail.and_then(|id| self.tasks.steps(id));
@@ -13112,6 +13757,9 @@ impl App {
                     composer_area,
                     " permission modal — Esc denies and cancels the run",
                 );
+            } else if let Some(modal) = &self.plan_modal {
+                let footer = plan_modal_footer(modal);
+                render_modal_footer(frame, composer_area, &footer);
             } else if let Some(modal) = &self.tasks_modal {
                 let footer = task_modal_footer(modal);
                 render_modal_footer(frame, composer_area, &footer);
@@ -13128,6 +13776,7 @@ impl App {
                 self.place_composer_cursor(frame, composer_area, area);
             }
             if self.tasks_modal.is_none()
+                && self.plan_modal.is_none()
                 && self.usage_modal.is_none()
                 && self.btw_modal.is_none()
                 && self.shell_modal.is_none()

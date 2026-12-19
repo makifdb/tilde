@@ -285,6 +285,10 @@ impl Tool for WebSearchTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Read
     }
@@ -491,6 +495,10 @@ impl Tool for WebFetchTool {
             "required": ["url"],
             "additionalProperties": false
         })
+    }
+
+    fn lazy(&self) -> bool {
+        true
     }
 
     fn tier(&self) -> ToolTier {

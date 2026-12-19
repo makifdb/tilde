@@ -129,6 +129,10 @@ impl Tool for IndexTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Read
     }

@@ -51,6 +51,10 @@ impl Tool for SkillTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Read
     }

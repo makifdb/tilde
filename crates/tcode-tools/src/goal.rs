@@ -14,6 +14,8 @@ struct GoalArgs {
     op: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
 }
 
 pub struct GoalTool;
@@ -25,7 +27,7 @@ impl Tool for GoalTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect or finish the active session goal. Ops: get returns the goal objective, status, token budget, usage and time; complete marks the goal complete after verification; blocked reports an impasse with a reason. Only the user can create, pause, resume, drop or re-budget a goal via /goal."
+        "Inspect or finish the active session goal. Ops: get returns the goal objective, status, token budget, usage and time; complete marks the goal complete after verification and requires evidence; blocked reports an impasse with a reason. Only the user can create, pause, resume, drop or re-budget a goal via /goal."
     }
 
     fn schema(&self) -> Value {
@@ -40,6 +42,10 @@ impl Tool for GoalTool {
                 "reason": {
                     "type": "string",
                     "description": "Concise blocker reason (required for blocked)"
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "Verification evidence (required for complete); list tests, builds, or commands run and observed results"
                 }
             },
             "required": ["op"],
@@ -92,6 +98,27 @@ impl Tool for GoalTool {
                 } else {
                     None
                 };
+                let evidence = if new_status == GoalStatus::Complete {
+                    let evidence = args
+                        .evidence
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|evidence| !evidence.is_empty())
+                        .ok_or_else(|| {
+                            ToolError::Message(
+                                "goal complete requires evidence: include the verification commands and observed results"
+                                    .to_string(),
+                            )
+                        })?;
+                    if evidence.chars().count() > 2_000 {
+                        return Err(ToolError::Message(
+                            "goal evidence must be at most 2000 characters".to_string(),
+                        ));
+                    }
+                    Some(evidence.to_string())
+                } else {
+                    None
+                };
                 let goal = ctx.with_state(|state| {
                     let goal = state.goal.as_mut().ok_or_else(|| {
                         ToolError::Message(
@@ -103,6 +130,30 @@ impl Tool for GoalTool {
                             "goal is already complete; set a new goal with /goal <objective>"
                                 .to_string(),
                         ));
+                    }
+                    if new_status == GoalStatus::Complete {
+                        let open: Vec<String> = state
+                            .todos
+                            .iter()
+                            .filter(|item| {
+                                !matches!(
+                                    item.status,
+                                    tcode_core::TodoStatus::Done
+                                        | tcode_core::TodoStatus::Cancelled
+                                )
+                            })
+                            .take(5)
+                            .map(|item| format!("#{} {}", item.id, item.text))
+                            .collect();
+                        if !open.is_empty() {
+                            return Err(ToolError::Message(format!(
+                                "cannot complete goal with open todos: {} — finish or cancel them first",
+                                open.join("; ")
+                            )));
+                        }
+                    }
+                    if let Some(evidence) = evidence {
+                        goal.evidence = Some(evidence);
                     }
                     goal.set_status(new_status, reason.clone());
                     Ok(goal.clone())
@@ -139,6 +190,9 @@ fn render_goal(goal: &Goal) -> String {
     if let Some(reason) = goal.stop_reason.as_deref() {
         text.push_str(&format!("\nReason: {reason}"));
     }
+    if let Some(evidence) = goal.evidence.as_deref() {
+        text.push_str(&format!("\nEvidence: {evidence}"));
+    }
     text
 }
 
@@ -173,10 +227,45 @@ mod tests {
             .unwrap();
         assert!(blocked.content.contains("blocked"));
         assert!(blocked.content.contains("waiting for API key"));
-        let completed = run(&ctx, json!({"op":"complete"})).await.unwrap();
+        assert!(run(&ctx, json!({"op":"complete"})).await.is_err());
+        let completed = run(
+            &ctx,
+            json!({"op":"complete","evidence":"cargo test passed"}),
+        )
+        .await
+        .unwrap();
         assert!(completed.content.contains("Goal complete"));
         assert!(completed.content.contains("Tokens used: 0 / 100 budget"));
-        assert!(run(&ctx, json!({"op":"complete"})).await.is_err());
+        assert!(completed.content.contains("Evidence: cargo test passed"));
+        assert!(run(
+            &ctx,
+            json!({"op":"complete","evidence":"cargo test passed"})
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_requires_evidence_and_closed_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        ctx.with_state(|state| {
+            state.goal = Some(Goal::new("ship it", None).unwrap());
+            state.todos = vec![tcode_core::TodoItem {
+                id: 1,
+                text: "unfinished".to_string(),
+                status: tcode_core::TodoStatus::InProgress,
+                evidence: None,
+                waiting_on: None,
+            }];
+        });
+        let error = run(&ctx, json!({"op":"complete","evidence":"done"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("open todos"), "{error}");
+        ctx.with_state(|state| state.todos.clear());
+        let error = run(&ctx, json!({"op":"complete"})).await.unwrap_err();
+        assert!(error.to_string().contains("requires evidence"), "{error}");
     }
 
     #[tokio::test]

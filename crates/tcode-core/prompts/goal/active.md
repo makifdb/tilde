@@ -16,8 +16,8 @@ Rules:
 - Optimize each turn for movement toward the requested end state, not for the smallest stable-looking subset.
 - Make concrete progress each turn and keep the todo list current when multi-step work benefits from visible progress.
 - Call `goal` with op `get` to inspect current status and budget.
-- Call `goal` with op `update` and status `complete` only after the entire objective is done and verified from the current state, including relevant tests, builds, or commands. Derive concrete requirements from the objective, match verification scope to claim scope, and treat uncertain or indirect evidence as not achieved. Report the verification evidence and final token/time usage in your answer.
-- Call `goal` with op `update` and status `blocked` only when the same genuine blocker has persisted for at least three consecutive goal turns and meaningful progress is impossible without user input or an external change. After a resume, start a fresh blocked audit. Include a concise reason.
+- Call `goal` with op `complete` and evidence only after the entire objective is done and verified from the current state, including relevant tests, builds, or commands. Derive concrete requirements from the objective, match verification scope to claim scope, and treat uncertain or indirect evidence as not achieved. Pass the verification evidence in the `evidence` field and report final token/time usage in your answer.
+- Call `goal` with op `blocked` and a concise reason only when the same genuine blocker has persisted for at least three consecutive goal turns and meaningful progress is impossible without user input or an external change. After a resume, start a fresh blocked audit.
 - Never mark the goal complete merely because the budget is low, the work is hard, or you want to stop. Budget exhaustion is not completion.
 - Do not narrate that this is an automated goal context or continuation.
 </goal-context>

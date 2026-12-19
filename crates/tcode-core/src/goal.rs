@@ -64,6 +64,8 @@ pub struct Goal {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
 }
 
 impl Goal {
@@ -82,6 +84,7 @@ impl Goal {
             created_at_ms: now,
             updated_at_ms: now,
             stop_reason: None,
+            evidence: None,
         })
     }
 
@@ -147,6 +150,9 @@ impl Goal {
         );
         if let Some(budget) = self.token_budget {
             report.push_str(&format!("\nToken budget: {budget}"));
+        }
+        if let Some(evidence) = self.evidence.as_deref() {
+            report.push_str(&format!("\nEvidence: {evidence}"));
         }
         report
     }

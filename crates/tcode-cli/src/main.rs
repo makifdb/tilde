@@ -1383,6 +1383,12 @@ async fn run(mut args: Args) -> Result<ExitCode, String> {
             let (prompt, notice) = delivery.prompt_parts();
             delivery_handle.synthetic(UserPrompt::text(prompt), notice, Some(delivery.usage));
         }));
+        let job_handle = handle.clone();
+        setup.job_manager.set_listener(Arc::new(move |notice| {
+            let prompt = notice.prompt_text();
+            let text = notice.notice();
+            job_handle.synthetic(UserPrompt::text(prompt), text, None);
+        }));
         let hook_manager = delivery_manager.clone();
         handle.set_session_switch_hook(Arc::new(move |path, context| {
             if path.is_some() {
@@ -2002,6 +2008,12 @@ async fn print_mode(
         let (prompt, notice) = delivery.prompt_parts();
         delivery_handle.synthetic(UserPrompt::text(prompt), notice, Some(delivery.usage));
     }));
+    let job_handle = handle.clone();
+    setup.job_manager.set_listener(Arc::new(move |notice| {
+        let prompt = notice.prompt_text();
+        let text = notice.notice();
+        job_handle.synthetic(UserPrompt::text(prompt), text, None);
+    }));
     let hook_manager = delivery_manager.clone();
     handle.set_session_switch_hook(Arc::new(move |path, context| {
         if path.is_some() {
@@ -2620,7 +2632,7 @@ mod tests {
                     index: 0,
                     id: Some(Arc::from("goal-1")),
                     name: Some(Arc::from("goal")),
-                    arguments: Arc::from(r#"{"op":"complete"}"#),
+                    arguments: Arc::from(r#"{"op":"complete","evidence":"tests passed"}"#),
                 },
                 ProviderEvent::Done {
                     stop: StopReason::Stop,

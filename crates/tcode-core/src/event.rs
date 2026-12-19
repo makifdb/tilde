@@ -1,7 +1,7 @@
 use crate::goal::Goal;
 use crate::message::{AttachmentBlock, Message, Modality, StopReason, Usage};
 use crate::output::ToolUsageStat;
-use crate::tool::ToolUi;
+use crate::tool::{TodoItem, ToolUi};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,6 +168,16 @@ pub enum AgentEvent {
     GoalUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal: Option<Goal>,
+    },
+    /// Current session todo list snapshot after any mutation or restore.
+    TodoUpdated {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        todos: Vec<TodoItem>,
+    },
+    /// Active loop mode label, or `None` when no loop is running.
+    LoopUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     SessionTitle {
         title: String,

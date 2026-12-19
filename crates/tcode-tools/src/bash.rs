@@ -85,7 +85,7 @@ impl Tool for BashTool {
                 "Use bash for builds, tests, git, package commands, and other terminal work. Prefer read/grep/glob/index for code inspection; large shell output burns context.",
                 "Prefer edit/write for source changes so diffs are reviewable and tracked.",
                 "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
-                "Prefer foreground commands. A foreground command that exceeds timeout_ms continues as a background job; use job action output or wait to read its progress, and job_kill to stop it. Do not rerun a promoted command; use job wait instead of sleep loops.",
+                "Prefer foreground commands. A foreground command that exceeds timeout_ms continues as a background job; use job action tail or wait to read its progress, and job action cancel to stop it. Do not rerun a promoted command; use job wait instead of sleep loops.",
             ]
         } else {
             &[
@@ -163,7 +163,7 @@ impl Tool for BashTool {
                 ));
             };
             let id = jobs
-                .start(ctx.cwd(), &args.command)
+                .start_with_owner(ctx.cwd(), &args.command, Some(ctx.agent_name().to_string()))
                 .map_err(ToolError::Message)?;
             return Ok(ToolOutput::new(
                 format!("started background job {id}\ncommand: {}", args.command),
@@ -223,15 +223,22 @@ impl Tool for BashTool {
             .ok_or_else(|| ToolError::Message("stderr pipe missing".to_string()))?;
         let stdout_capture = Arc::new(Mutex::new(BoundedCapture::new()));
         let stderr_capture = Arc::new(Mutex::new(BoundedCapture::new()));
+        let combined_capture = Arc::new(Mutex::new(BoundedCapture::new()));
         let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel(1);
         let mut stdout_task = tokio::spawn(read_pipe(
             stdout,
             stdout_capture.clone(),
             activity_tx.clone(),
             None,
+            Some(combined_capture.clone()),
         ));
-        let mut stderr_task =
-            tokio::spawn(read_pipe(stderr, stderr_capture.clone(), activity_tx, None));
+        let mut stderr_task = tokio::spawn(read_pipe(
+            stderr,
+            stderr_capture.clone(),
+            activity_tx,
+            None,
+            Some(combined_capture.clone()),
+        ));
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut child_done = false;
@@ -297,6 +304,7 @@ impl Tool for BashTool {
                         child,
                         Arc::clone(&stdout_capture),
                         Arc::clone(&stderr_capture),
+                        Some(Arc::clone(&combined_capture)),
                         started,
                     ) {
                         Ok(id) => {
@@ -305,7 +313,7 @@ impl Tool for BashTool {
                             drop(stdout_task);
                             drop(stderr_task);
                             let content = format!(
-                                "command exceeded foreground timeout after {} ms and is continuing in background (not killed).\njob: #{id}\ncommand: {}\nUse job action output or wait with id {id} to read progress; job_kill stops it.\nThe timeout_ms parameter is in milliseconds; pass a larger value or omit it for commands expected to take longer.",
+                                "command exceeded foreground timeout after {} ms and is continuing in background (not killed).\njob: #{id}\ncommand: {}\nUse job action tail or wait with id {id} to read progress; job action cancel stops it.\nThe timeout_ms parameter is in milliseconds; pass a larger value or omit it for commands expected to take longer.",
                                 timeout.as_millis(),
                                 args.command
                             );
@@ -576,6 +584,7 @@ pub async fn run_shell_pty_stream(
         })
         .map_err(|error| format!("cannot open pty: {error}"))?;
     let mut cmd = CommandBuilder::new(&program);
+    crate::helpers::scrub_child_credentials_builder(&mut cmd);
     cmd.args(&shell_args);
     cmd.cwd(cwd);
     let pwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
@@ -941,6 +950,7 @@ async fn run_shell_foreground_inner(
         (shell, shell_args)
     };
     let mut process = Command::new(program);
+    crate::helpers::scrub_child_credentials(&mut process);
     let pwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     process
         .args(shell_args)
@@ -979,12 +989,14 @@ async fn run_shell_foreground_inner(
         stdout_capture.clone(),
         activity_tx.clone(),
         stdout_stream,
+        None,
     ));
     let mut stderr_task = tokio::spawn(read_pipe(
         stderr_pipe,
         stderr_capture.clone(),
         activity_tx,
         stderr_stream,
+        None,
     ));
 
     let status = tokio::select! {
@@ -1111,6 +1123,7 @@ async fn read_pipe(
         ShellStreamKind,
         tokio::sync::mpsc::UnboundedSender<ShellChunk>,
     )>,
+    combined: Option<Arc<Mutex<BoundedCapture>>>,
 ) {
     let mut buffer = [0u8; 8192];
     let mut normalizer = StreamNormalizer::new();
@@ -1120,6 +1133,11 @@ async fn read_pipe(
             Ok(read) => {
                 if let Ok(mut capture) = capture.lock() {
                     capture.push(&buffer[..read]);
+                }
+                if let Some(combined) = &combined {
+                    if let Ok(mut capture) = combined.lock() {
+                        capture.push(&buffer[..read]);
+                    }
                 }
                 if let Some((kind, tx)) = &stream {
                     let mut text = String::new();

@@ -251,13 +251,18 @@ pub enum TodoStatus {
     Pending,
     InProgress,
     Done,
+    Cancelled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: u32,
     pub text: String,
     pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default)]

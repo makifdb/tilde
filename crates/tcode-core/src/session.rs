@@ -1,6 +1,7 @@
 use crate::goal::Goal;
 use crate::message::{Message, MessageKind, Role, Usage};
 use crate::prompt::PromptSections;
+use crate::tool::TodoItem;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -99,6 +100,12 @@ enum SessionRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal: Option<Goal>,
     },
+    Todo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<u64>,
+        #[serde(default)]
+        todos: Vec<TodoItem>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +114,14 @@ struct GoalMeta {
     anchor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     goal: Option<Goal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TodoMeta {
+    #[serde(default)]
+    anchor: Option<u64>,
+    #[serde(default)]
+    todos: Vec<TodoItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +208,12 @@ enum IndexRecord {
         #[serde(default)]
         goal: Option<Goal>,
     },
+    Todo {
+        #[serde(default)]
+        anchor: Option<u64>,
+        #[serde(default)]
+        todos: Vec<TodoItem>,
+    },
 }
 
 #[derive(Default)]
@@ -214,6 +235,7 @@ struct SessionScan {
     first_user: Option<String>,
     checkpoints: Vec<CheckpointMeta>,
     goals: Vec<GoalMeta>,
+    todos: Vec<TodoMeta>,
     /// Set when the log ends in a malformed or unterminated record.
     torn_tail: Option<TornTail>,
     /// True when the sidecar already covered the exact current file state.
@@ -226,7 +248,7 @@ struct TornTail {
     bytes: u64,
 }
 
-const SIDECAR_VERSION: u32 = 7;
+const SIDECAR_VERSION: u32 = 8;
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,6 +284,8 @@ struct SidecarIndex {
     checkpoints: Vec<CheckpointMeta>,
     #[serde(default)]
     goals: Vec<GoalMeta>,
+    #[serde(default)]
+    todos: Vec<TodoMeta>,
     entries: Vec<SidecarEntry>,
 }
 
@@ -819,6 +843,7 @@ fn apply_index_record(
             compacted_len,
         }),
         IndexRecord::Goal { anchor, goal } => scan.goals.push(GoalMeta { anchor, goal }),
+        IndexRecord::Todo { anchor, todos } => scan.todos.push(TodoMeta { anchor, todos }),
     }
     Ok(())
 }
@@ -867,6 +892,7 @@ fn scan_from_sidecar(sidecar: SidecarIndex) -> Option<SessionScan> {
         first_user: sidecar.first_user,
         checkpoints: sidecar.checkpoints,
         goals: sidecar.goals,
+        todos: sidecar.todos,
         torn_tail: None,
         sidecar_current: true,
     })
@@ -1141,6 +1167,8 @@ pub struct Session {
     usage_recorded: bool,
     goal: Option<Goal>,
     goals: Vec<GoalMeta>,
+    todos: Vec<TodoItem>,
+    todo_records: Vec<TodoMeta>,
     index: SessionIndex,
     checkpoints: Vec<CheckpointMeta>,
     compaction_boundary: Option<usize>,
@@ -1199,6 +1227,7 @@ impl Session {
             .or_else(|| first_user_from_log(&path, &scan));
         let message_count = messages.len();
         let goal = goal_at_leaf(&scan.goals, scan.leaf, &scan.index);
+        let todos = todos_at_leaf(&scan.todos, scan.leaf, &scan.index);
 
         let mut session = Self {
             path,
@@ -1218,6 +1247,8 @@ impl Session {
             usage_recorded: scan.usage_recorded,
             goal,
             goals: scan.goals,
+            todos,
+            todo_records: scan.todos,
             index: scan.index,
             checkpoints: scan.checkpoints,
             compaction_boundary,
@@ -1288,6 +1319,7 @@ impl Session {
             usage_recorded: self.usage_recorded,
             checkpoints: self.checkpoints.clone(),
             goals: self.goals.clone(),
+            todos: self.todo_records.clone(),
             entries,
         };
         let encoded = serde_json::to_vec(&sidecar)?;
@@ -1343,6 +1375,29 @@ impl Session {
 
     pub fn goal(&self) -> Option<&Goal> {
         self.goal.as_ref()
+    }
+
+    pub fn todos(&self) -> &[TodoItem] {
+        &self.todos
+    }
+
+    /// Persists a todo snapshot anchored to the active message leaf.
+    pub fn record_todos(&mut self, todos: &[TodoItem]) -> std::io::Result<()> {
+        if self.todos == todos {
+            return Ok(());
+        }
+        let snapshot = todos.to_vec();
+        self.append_record(&SessionRecord::Todo {
+            anchor: self.leaf,
+            todos: snapshot.clone(),
+        })?;
+        self.todo_records.push(TodoMeta {
+            anchor: self.leaf,
+            todos: snapshot.clone(),
+        });
+        self.todos = snapshot;
+        self.persist_sidecar()?;
+        Ok(())
     }
 
     /// Persists a goal snapshot anchored to the active message leaf, or clears
@@ -1866,6 +1921,7 @@ impl Session {
             .or_else(|| first_user_from_log(&path, &scan));
         let message_count = messages.len();
         let goal = goal_at_leaf(&scan.goals, Some(leaf), &scan.index);
+        let todos = todos_at_leaf(&scan.todos, Some(leaf), &scan.index);
         let mut session = Self {
             path,
             file,
@@ -1884,6 +1940,8 @@ impl Session {
             usage_recorded: scan.usage_recorded,
             goal,
             goals: scan.goals,
+            todos,
+            todo_records: scan.todos,
             index: scan.index,
             checkpoints: scan.checkpoints,
             compaction_boundary,
@@ -2020,6 +2078,7 @@ impl Session {
         self.first_user = first_user_text(&messages).or_else(|| self.first_user.clone());
         self.message_count = messages.len();
         self.goal = goal_at_leaf(&self.goals, Some(leaf), &self.index);
+        self.todos = todos_at_leaf(&self.todo_records, Some(leaf), &self.index);
         self.persist_sidecar()?;
         Ok(messages)
     }
@@ -2122,6 +2181,10 @@ impl Session {
         }
         if let Some(goal) = goal_at_leaf(&scan.goals, scan.leaf, &scan.index) {
             self.record_goal(Some(&goal))?;
+        }
+        let todos = todos_at_leaf(&scan.todos, scan.leaf, &scan.index);
+        if !todos.is_empty() {
+            self.record_todos(&todos)?;
         }
         Ok(())
     }
@@ -2321,6 +2384,25 @@ fn goal_at_leaf(goals: &[GoalMeta], leaf: Option<u64>, index: &SessionIndex) -> 
             Some(id) => ancestors.contains(&id),
         })
         .and_then(|record| record.goal.clone())
+}
+
+fn todos_at_leaf(todos: &[TodoMeta], leaf: Option<u64>, index: &SessionIndex) -> Vec<TodoItem> {
+    let ancestors: HashSet<u64> = match leaf {
+        Some(leaf) => index
+            .path_ids(leaf)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    todos
+        .iter()
+        .rev()
+        .find(|record| match record.anchor {
+            None => true,
+            Some(id) => ancestors.contains(&id),
+        })
+        .map(|record| record.todos.clone())
+        .unwrap_or_default()
 }
 
 fn active_path_state(scan: &SessionScan) -> std::io::Result<(Vec<u64>, Option<usize>)> {
@@ -4367,6 +4449,59 @@ mod tests {
         {
             let (session, _) = Session::open(&path).unwrap();
             assert!(session.goal().is_none());
+        }
+        let _ = crate::session::remove_session_files(&path);
+    }
+
+    #[test]
+    fn todo_records_roundtrip_and_branch() {
+        let path = std::env::temp_dir().join(format!(
+            "tcode-session-todo-{}-{}.jsonl",
+            std::process::id(),
+            crate::storage::random_token()
+        ));
+        let first = vec![crate::tool::TodoItem {
+            id: 1,
+            text: "step one".to_string(),
+            status: crate::tool::TodoStatus::InProgress,
+            evidence: None,
+            waiting_on: None,
+        }];
+        let second = vec![
+            crate::tool::TodoItem {
+                id: 1,
+                text: "step one".to_string(),
+                status: crate::tool::TodoStatus::Done,
+                evidence: Some("tests passed".to_string()),
+                waiting_on: None,
+            },
+            crate::tool::TodoItem {
+                id: 2,
+                text: "step two".to_string(),
+                status: crate::tool::TodoStatus::Pending,
+                evidence: None,
+                waiting_on: Some(vec!["job:7".to_string()]),
+            },
+        ];
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            session.append(&Message::user("first")).unwrap();
+            session.record_todos(&first).unwrap();
+            session.append(&Message::user("second")).unwrap();
+            session.record_todos(&second).unwrap();
+        }
+        {
+            let (mut session, _) = Session::open(&path).unwrap();
+            assert_eq!(session.todos(), second.as_slice());
+            let first_leaf = session
+                .index
+                .by_id
+                .iter()
+                .min_by_key(|(id, _)| **id)
+                .map(|(id, _)| *id)
+                .unwrap();
+            session.switch_leaf(first_leaf).unwrap();
+            assert_eq!(session.todos(), first.as_slice());
         }
         let _ = crate::session::remove_session_files(&path);
     }

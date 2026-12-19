@@ -126,6 +126,7 @@ fn jobs_text_hides_finished_jobs_by_default() {
             status: "exited 0".to_string(),
             running: false,
             elapsed_secs: 0,
+            owner: None,
         },
         JobInfo {
             id: 2,
@@ -133,6 +134,7 @@ fn jobs_text_hides_finished_jobs_by_default() {
             status: "running".to_string(),
             running: true,
             elapsed_secs: 4,
+            owner: None,
         },
     ];
 
@@ -905,6 +907,8 @@ fn command_palette_filters_and_keeps_models_single() {
             "/commands",
             "/bg",
             "/jobs",
+            "/loop",
+            "/todos",
             "/tasks",
             "/settings",
             "/usage",
@@ -1376,7 +1380,7 @@ fn command_items_complete_subcommands_and_skip_hidden() {
             .iter()
             .map(|item| item.label.as_str())
             .collect::<Vec<_>>(),
-        ["approve", "discard", "off"]
+        ["approve", "discard", "off", "review"]
     );
     assert_eq!(items[0].value, "/plan approve");
     let items = App::command_items("/jobs k");
@@ -3229,7 +3233,7 @@ async fn tasks_send_resumes_finished_task_through_launcher() {
     let mut app = auth_test_app(None);
     let launched = Arc::new(std::sync::Mutex::new(Vec::new()));
     app.tasks.set_launcher(
-        tcode_tools::task::SubagentRole::Explorer,
+        "task".to_string(),
         Arc::new(RecordingLauncher {
             launched: Arc::clone(&launched),
         }),
@@ -8363,4 +8367,76 @@ async fn run_finished_queues_notification_only_for_completed_runs() {
         reason: RunEnd::Completed,
     });
     assert!(app.take_notification().is_none());
+}
+
+#[test]
+fn plan_steps_extract_numbered_and_checkbox_items() {
+    let plan = "# Plan\n\n1. **Add parser** module\n2. Wire it up\n3. Run tests\n\n```\n1. ignore fenced\n```\n- [ ] Check docs\n";
+    let steps = extract_plan_steps(plan);
+    assert_eq!(
+        steps,
+        vec![
+            "Add parser module".to_string(),
+            "Wire it up".to_string(),
+            "Run tests".to_string(),
+            "Check docs".to_string()
+        ]
+    );
+}
+
+#[test]
+fn loop_command_parses_count_duration_and_conditions() {
+    let count = parse_loop_spec("5 fix the test").unwrap().unwrap();
+    assert_eq!(count.remaining, Some(5));
+    assert_eq!(count.prompt, "fix the test");
+
+    let duration = parse_loop_spec("30m keep going").unwrap().unwrap();
+    assert!(duration.deadline.is_some());
+    assert_eq!(duration.prompt, "keep going");
+
+    let until = parse_loop_spec("--until 'cargo test' fix it")
+        .unwrap()
+        .unwrap();
+    assert_eq!(until.prompt, "fix it");
+    match until.condition {
+        Some(LoopCondition::Until(command)) => assert_eq!(command, "cargo test"),
+        other => panic!("unexpected condition {other:?}"),
+    }
+
+    assert!(parse_loop_spec("off").unwrap().is_none());
+    assert!(parse_loop_spec("--until 'cargo test'").is_err());
+}
+
+#[test]
+fn todo_strip_shows_progress_and_items() {
+    let todos = vec![
+        TodoItem {
+            id: 1,
+            text: "done step".to_string(),
+            status: TodoStatus::Done,
+            evidence: None,
+            waiting_on: None,
+        },
+        TodoItem {
+            id: 2,
+            text: "active step".to_string(),
+            status: TodoStatus::InProgress,
+            evidence: None,
+            waiting_on: None,
+        },
+    ];
+    let lines = todo_strip_lines(&todos, 80, true);
+    let rendered: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(rendered[0].contains("Todos 1/2 complete"), "{rendered:?}");
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("[~] 2. active step")));
 }

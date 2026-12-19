@@ -87,6 +87,10 @@ impl Tool for SearchTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Read
     }

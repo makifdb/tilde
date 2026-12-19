@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,54 @@ use tokio_util::sync::CancellationToken;
 /// freshly rebased tool context. Subagent state must be retired here so old
 /// children cannot keep mutating the workspace or wake the new session.
 pub type SessionSwitchHook = Arc<dyn Fn(Option<&Path>, &ToolContext) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub enum LoopCondition {
+    Until(String),
+    While(String),
+}
+
+/// Re-submits `prompt` after each completed turn until the count, deadline or
+/// shell condition stops the loop.
+#[derive(Debug, Clone)]
+pub struct LoopSpec {
+    pub prompt: String,
+    /// Additional automatic re-submissions after the first turn.
+    pub remaining: Option<u32>,
+    pub deadline: Option<std::time::Instant>,
+    pub condition: Option<LoopCondition>,
+}
+
+impl LoopSpec {
+    pub fn label(&self) -> String {
+        if let Some(remaining) = self.remaining {
+            return format!("loop: {remaining} left");
+        }
+        if let Some(condition) = &self.condition {
+            let command = match condition {
+                LoopCondition::Until(command) => format!("until `{command}`"),
+                LoopCondition::While(command) => format!("while `{command}`"),
+            };
+            return format!("loop: {}", truncate_chars(&command, 32));
+        }
+        if let Some(deadline) = self.deadline {
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs();
+            return format!("loop: {left}s left");
+        }
+        "loop: on".to_string()
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 enum AgentCommand {
     Prompt(UserPrompt),
@@ -53,6 +102,11 @@ enum AgentCommand {
     },
     SetModel(String),
     SetReasoningEffort(Option<String>),
+    /// Replaces the session todo list with pending items derived from an
+    /// approved plan.
+    SeedTodos(Vec<String>),
+    /// Installs or clears the repeating `/loop` mode.
+    SetLoop(Option<LoopSpec>),
     SetInterruptOnSteer(bool),
     /// Removes all queued user submissions (follow-ups and steers) without
     /// restoring them to the editor.
@@ -378,6 +432,17 @@ impl AgentHandle {
         let _ = self.tx.send(AgentCommand::SetModel(model.into()));
     }
 
+    /// Replaces the session todo list with pending items derived from an
+    /// approved plan.
+    pub fn seed_todos(&self, steps: Vec<String>) {
+        let _ = self.tx.send(AgentCommand::SeedTodos(steps));
+    }
+
+    /// Installs or clears the repeating `/loop` mode.
+    pub fn set_loop(&self, spec: Option<LoopSpec>) {
+        let _ = self.tx.send(AgentCommand::SetLoop(spec));
+    }
+
     pub fn set_reasoning_effort(&self, effort: Option<String>) {
         let _ = self.tx.send(AgentCommand::SetReasoningEffort(effort));
     }
@@ -626,6 +691,70 @@ fn enqueue_goal_context(agent: &Agent, queue: &mut VecDeque<QueuedPrompt>, goal:
     });
 }
 
+enum LoopStep {
+    Run,
+    Done(String),
+}
+
+async fn loop_next(spec: &mut LoopSpec) -> LoopStep {
+    if let Some(deadline) = spec.deadline {
+        if std::time::Instant::now() >= deadline {
+            return LoopStep::Done("duration elapsed".to_string());
+        }
+    }
+    if let Some(remaining) = spec.remaining.as_mut() {
+        if *remaining == 0 {
+            return LoopStep::Done("iteration count reached".to_string());
+        }
+        *remaining -= 1;
+    }
+    if let Some(condition) = &spec.condition {
+        let command = match condition {
+            LoopCondition::Until(command) | LoopCondition::While(command) => command,
+        };
+        match check_loop_condition(command).await {
+            Ok(0) => {
+                if matches!(condition, LoopCondition::Until(_)) {
+                    return LoopStep::Done("condition satisfied".to_string());
+                }
+            }
+            Ok(1) => {
+                if matches!(condition, LoopCondition::While(_)) {
+                    return LoopStep::Done("condition became false".to_string());
+                }
+            }
+            Ok(code) => {
+                return LoopStep::Done(format!(
+                    "condition command failed with exit {code}: {command}"
+                ));
+            }
+            Err(error) => {
+                return LoopStep::Done(format!("condition command failed: {error}"));
+            }
+        }
+    }
+    LoopStep::Run
+}
+
+async fn check_loop_condition(command: &str) -> Result<i32, String> {
+    let mut process = tokio::process::Command::new("/bin/bash");
+    process
+        .arg("-lc")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = process.spawn().map_err(|error| error.to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await {
+        Ok(Ok(status)) => Ok(status.code().unwrap_or(1)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err("condition timed out after 30s".to_string())
+        }
+    }
+}
+
 fn enqueue_goal_continuation(agent: &Agent, queue: &mut VecDeque<QueuedPrompt>) {
     if queue
         .iter()
@@ -723,6 +852,7 @@ async fn run_loop(
     let mut pending_new_session: Option<std::path::PathBuf> = None;
     let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
     let mut goal_continue_pending = false;
+    let mut loop_state: Option<LoopSpec> = None;
 
     loop {
         if queue.is_empty() && inbox.is_empty() && goal_continue_pending {
@@ -828,7 +958,37 @@ async fn run_loop(
             for command in std::mem::take(&mut outcome.goal_commands) {
                 handle_goal_command(&mut agent, &event_tx, &mut queue, command);
             }
-            goal_continue_pending = outcome.completed && agent.goal_should_continue();
+            goal_continue_pending =
+                outcome.completed && agent.goal_should_continue() && loop_state.is_none();
+            if loop_state.is_some() {
+                if outcome.completed {
+                    if let Some(spec) = loop_state.as_mut() {
+                        match loop_next(spec).await {
+                            LoopStep::Run => {
+                                let prompt = spec.prompt.clone();
+                                let label = spec.label();
+                                queue.push_back(QueuedPrompt {
+                                    prompt: UserPrompt::text(prompt),
+                                    synthetic: false,
+                                    notice: None,
+                                    usage: None,
+                                });
+                                let _ =
+                                    event_tx.send(AgentEvent::LoopUpdated { label: Some(label) });
+                            }
+                            LoopStep::Done(reason) => {
+                                loop_state = None;
+                                emit_notice(&event_tx, format!("loop stopped: {reason}"));
+                                let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
+                            }
+                        }
+                    }
+                } else {
+                    loop_state = None;
+                    emit_notice(&event_tx, "loop stopped: run did not complete");
+                    let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
+                }
+            }
             fork_source = ForkSource::capture(&agent);
             if outcome.shutdown {
                 shutdown_ack = outcome.shutdown_ack;
@@ -890,6 +1050,13 @@ async fn run_loop(
                 });
             }
             Some(AgentCommand::SetModel(model)) => agent.set_model(model),
+            Some(AgentCommand::SeedTodos(steps)) => agent.seed_todos(steps),
+            Some(AgentCommand::SetLoop(spec)) => {
+                loop_state = spec;
+                let _ = event_tx.send(AgentEvent::LoopUpdated {
+                    label: loop_state.as_ref().map(LoopSpec::label),
+                });
+            }
             Some(AgentCommand::SetReasoningEffort(effort)) => agent.set_reasoning_effort(effort),
             Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
                 agent.set_interrupt_on_steer(enabled)
@@ -1194,6 +1361,8 @@ async fn run_prompt(
                 | AgentCommand::Retry
                 | AgentCommand::Fork
                 | AgentCommand::Leaf(_)
+                | AgentCommand::SeedTodos(_)
+                | AgentCommand::SetLoop(_)
                 | AgentCommand::ContextReport)) => inbox.push_back(command),
                 Some(AgentCommand::Shutdown { ack }) => {
                     cancel.cancel();

@@ -55,12 +55,10 @@ impl AgentProfile {
     }
 
     pub fn read_only(&self) -> bool {
-        !self.tools.iter().any(|tool| {
-            matches!(
-                tool.as_str(),
-                "*" | "write" | "edit" | "bash" | "job" | "job_kill"
-            )
-        })
+        !self
+            .tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "*" | "write" | "edit" | "bash" | "job"))
     }
 }
 
