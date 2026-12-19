@@ -2267,7 +2267,8 @@ impl Agent {
         if !self.approver.is_plan_mode() {
             return self.active_tools.clone();
         }
-        self.tool_specs
+        let mut active: HashSet<String> = self
+            .tool_specs
             .iter()
             .filter(|spec| {
                 spec.name == "plan"
@@ -2277,14 +2278,17 @@ impl Agent {
                         .is_some_and(|tool| tool.tier() == crate::tool::ToolTier::Read)
             })
             .map(|spec| spec.name.clone())
-            .collect()
+            .collect();
+        active.insert("plan".to_string());
+        active
     }
 
     fn request_tool_specs(&self) -> Vec<crate::tool::ToolSpec> {
         if !self.approver.is_plan_mode() {
             return self.tool_specs.clone();
         }
-        self.tool_specs
+        let mut specs: Vec<crate::tool::ToolSpec> = self
+            .tool_specs
             .iter()
             .filter(|spec| {
                 spec.name == "plan"
@@ -2294,7 +2298,13 @@ impl Agent {
                         .is_some_and(|tool| tool.tier() == crate::tool::ToolTier::Read)
             })
             .cloned()
-            .collect()
+            .collect();
+        if !specs.iter().any(|spec| spec.name == "plan") {
+            if let Some(spec) = self.tools.spec("plan") {
+                specs.push(spec);
+            }
+        }
+        specs
     }
 
     /// Keeps the system prompt pinned to the session baseline and delivers
@@ -2904,7 +2914,7 @@ impl Agent {
             model: self.config.model.clone(),
             system: Some(baseline.render()),
             messages,
-            tools: self.tool_specs.clone(),
+            tools: self.request_tool_specs(),
             max_tokens: Some(max_tokens as u32),
             // Keep cache-relevant request fields identical to ordinary turns;
             // only the output limit changes for the summary budget.
@@ -3003,7 +3013,9 @@ impl Agent {
                     continue;
                 }
             };
-            if !self.active_tools.contains(call.name.as_ref()) {
+            let tool_active = self.active_tools.contains(call.name.as_ref())
+                || (call.name.as_ref() == "plan" && self.approver.is_plan_mode());
+            if !tool_active {
                 outcomes[index] = Some(error_outcome(
                     &call,
                     format!("tool not active: {}; use tool_search first", call.name),

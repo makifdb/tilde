@@ -48,6 +48,10 @@ impl Tool for PlanTool {
         })
     }
 
+    fn lazy(&self) -> bool {
+        true
+    }
+
     fn tier(&self) -> ToolTier {
         ToolTier::Write
     }

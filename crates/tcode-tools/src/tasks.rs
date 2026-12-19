@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::helpers::{parse_args, truncate_chars};
+use crate::jobs::JobManager;
 use crate::task::SubagentRole;
 
 const MAX_FINISHED_TASKS: usize = 16;
@@ -473,6 +474,7 @@ struct Inner {
     meta: HashMap<u64, TaskMeta>,
     activity: HashMap<u64, Vec<SubagentStep>>,
     launchers: HashMap<String, Arc<dyn ResumeLauncher>>,
+    jobs: Option<Arc<JobManager>>,
     delivery: Option<Arc<dyn Fn(BackgroundDelivery) + Send + Sync>>,
     next_id: u64,
     run_tokens: HashMap<u64, u64>,
@@ -547,6 +549,7 @@ impl SubagentManager {
                 meta: HashMap::new(),
                 activity: HashMap::new(),
                 launchers: HashMap::new(),
+                jobs: None,
                 delivery: None,
                 next_id: 1,
                 run_tokens: HashMap::new(),
@@ -1002,6 +1005,7 @@ impl SubagentManager {
                 entry.finished_at = Some(Instant::now());
             }
         }
+        let label = inner.entries.get(&id).map(|entry| entry.label.clone());
         inner.handles.remove(&id);
         inner.run_tokens.remove(&id);
         remove_persisted_locked(&inner, id);
@@ -1009,12 +1013,15 @@ impl SubagentManager {
         inner.meta.remove(&id);
         prune_finished(&mut inner);
         drop(inner);
+        if let Some(label) = label {
+            self.kill_owned_jobs(&label);
+        }
         self.notify.notify_waiters();
     }
 
     /// Cancels one running or queued task; leaves sibling tasks untouched.
     pub fn cancel(&self, id: u64) -> bool {
-        let handle = {
+        let (handle, label) = {
             let mut inner = self.lock();
             let Some(entry) = inner.entries.get_mut(&id) else {
                 return false;
@@ -1025,16 +1032,18 @@ impl SubagentManager {
             entry.status = SubagentStatus::Cancelled;
             entry.current_tool = None;
             entry.finished_at = Some(Instant::now());
+            let label = entry.label.clone();
             let handle = inner.handles.remove(&id);
             remove_persisted_locked(&inner, id);
             inner.resumes.remove(&id);
             inner.meta.remove(&id);
             prune_finished(&mut inner);
-            handle
+            (handle, label)
         };
         if let Some(handle) = handle {
             handle.cancel.cancel();
         }
+        self.kill_owned_jobs(&label);
         self.notify.notify_waiters();
         true
     }
@@ -1074,6 +1083,19 @@ impl SubagentManager {
 
     pub fn set_launcher(&self, tool: String, launcher: Arc<dyn ResumeLauncher>) {
         self.lock().launchers.insert(tool, launcher);
+    }
+
+    /// Shares the background job registry so cancelling a task also stops the
+    /// jobs its shell started.
+    pub fn set_job_manager(&self, jobs: Arc<JobManager>) {
+        self.lock().jobs = Some(jobs);
+    }
+
+    fn kill_owned_jobs(&self, label: &str) {
+        let jobs = self.lock().jobs.clone();
+        if let Some(jobs) = jobs {
+            jobs.kill_by_owner(label);
+        }
     }
 
     /// Registers the coordinator's background-result delivery hook. When set,
@@ -2648,6 +2670,33 @@ mod tests {
         assert!(cancel.content.contains("cancelling task #1"));
         let entry = manager.get(id).unwrap();
         assert_eq!(entry.status, SubagentStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancelling_task_kills_its_owned_jobs() {
+        let manager = SubagentManager::new();
+        let jobs = Arc::new(crate::jobs::JobManager::new(None));
+        manager.set_job_manager(Arc::clone(&jobs));
+        let id = jobs
+            .start_with_owner(
+                &std::env::temp_dir(),
+                "sleep 5",
+                Some("worker-1".to_string()),
+            )
+            .unwrap();
+        let (task_id, _) = manager.register(
+            SubagentRole::Worker,
+            "worker-1".to_string(),
+            "p".to_string(),
+            true,
+            "model".to_string(),
+            None,
+            CancellationToken::new(),
+        );
+        manager.set_running(task_id);
+        assert!(manager.cancel(task_id));
+        assert_eq!(jobs.running_len(), 0);
+        assert!(jobs.output(id).unwrap().contains("killed"));
     }
 
     #[test]

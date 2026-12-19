@@ -809,8 +809,10 @@ Session commands in the TUI:
   `--goal-budget <tokens>`) starts a goal from the CLI; goals are paused on
   cold resume and incompatible with plan mode.
 - `/plan <task>` enters plan mode, the read-only mode (the `plan` tool writes
-  `.tcode/plans/plan.md`); `/plan approve` restores the previous mode and
-  implements the saved plan, `/plan discard` removes it, `/plan off` exits.
+  `.tcode/plans/plan.md`); `/plan review` opens the plan review modal (Enter
+  approve and seed todos, `a` annotate, `r` refine, `d` discard); `/plan
+  approve` restores the previous mode and implements the saved plan, `/plan
+  discard` removes it, `/plan off` exits.
 - `/skills` lists discovered `SKILL.md` files and `/skill <name> [args]` loads
   one; `/commands` lists custom `.tcode/commands/*.md` commands and `/name
   args` expands them. Hooks, skills, commands and custom `agent_<name>` profiles
@@ -979,8 +981,11 @@ bench/                    benchmark snapshots (2026-12-11 … 2026-12-14)
 ```
 
 Agent background jobs: `bash(background: true)` starts a job (sandboxed only
-when `--sandbox` is active), `job`
-lists or reads capped output, and `job_kill` stops it (Exec approval). The TUI
+when `--sandbox` is active); `job` lists/inspects jobs, pages output with
+`tail` + `offset`, waits on one or more ids (`wait_mode: any|all|first_failure`),
+cancels with `action: cancel`, and cleans old finished jobs with `cleanup`.
+Finished jobs wake the agent with a `[background-job-result]` synthetic event
+unless an inline `job wait` consumes them. The TUI
 `/bg` and `/jobs` share the same manager, so user-started and model-started jobs
 are visible to both. At most 8 jobs run at once and only running jobs count
 against that cap; finished jobs stay readable for `job output` and are pruned to

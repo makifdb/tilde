@@ -104,7 +104,7 @@ pub fn default_registry_with_sandbox_search_jobs(
         bash::BashTool::new(sandbox)
     });
     registry.register(todo::TodoTool);
-    registry.register(goal::GoalTool);
+    registry.register(goal::GoalTool::default());
     registry.register(plan::PlanTool);
     registry.register(skills::SkillTool);
     if search {
@@ -1131,7 +1131,15 @@ mod tests {
             "active tool schemas use {chars} chars across {} tools: {active:?}",
             active.len()
         );
-        for deferred in ["skill", "index", "search", "web_search", "webfetch", "goal"] {
+        for deferred in [
+            "skill",
+            "index",
+            "search",
+            "web_search",
+            "webfetch",
+            "goal",
+            "plan",
+        ] {
             assert!(lazy.contains(deferred), "{deferred} should be deferred");
         }
     }

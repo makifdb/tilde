@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tcode_core::{
     validate_goal_reason, Goal, GoalStatus, RiskLevel, Tool, ToolContext, ToolError, ToolOutput,
     ToolReview, ToolTier,
@@ -8,6 +9,7 @@ use tcode_core::{
 use tokio_util::sync::CancellationToken;
 
 use crate::helpers::parse_args;
+use crate::tasks::SubagentManager;
 
 #[derive(Debug, Deserialize)]
 struct GoalArgs {
@@ -18,7 +20,16 @@ struct GoalArgs {
     evidence: Option<String>,
 }
 
-pub struct GoalTool;
+#[derive(Default)]
+pub struct GoalTool {
+    tasks: Option<Arc<SubagentManager>>,
+}
+
+impl GoalTool {
+    pub fn with_tasks(tasks: Arc<SubagentManager>) -> Self {
+        Self { tasks: Some(tasks) }
+    }
+}
 
 #[async_trait]
 impl Tool for GoalTool {
@@ -28,6 +39,10 @@ impl Tool for GoalTool {
 
     fn description(&self) -> &str {
         "Inspect or finish the active session goal. Ops: get returns the goal objective, status, token budget, usage and time; complete marks the goal complete after verification and requires evidence; blocked reports an impasse with a reason. Only the user can create, pause, resume, drop or re-budget a goal via /goal."
+    }
+
+    fn prompt_guidelines(&self) -> &'static [&'static str] {
+        &["An active session goal must be worked to completion: inspect it with op get, call op complete with concrete verification evidence only after every requirement is verified, and call op blocked with a reason only after a genuine blocker persists."]
     }
 
     fn schema(&self) -> Value {
@@ -119,6 +134,16 @@ impl Tool for GoalTool {
                 } else {
                     None
                 };
+                if new_status == GoalStatus::Complete {
+                    if let Some(tasks) = &self.tasks {
+                        let active = tasks.running_count();
+                        if active > 0 {
+                            return Err(ToolError::Message(format!(
+                                "cannot complete goal while {active} subagent task(s) are active; wait for or cancel them first"
+                            )));
+                        }
+                    }
+                }
                 let goal = ctx.with_state(|state| {
                     let goal = state.goal.as_mut().ok_or_else(|| {
                         ToolError::Message(
@@ -202,7 +227,9 @@ mod tests {
     use serde_json::json;
 
     async fn run(ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
-        GoalTool.execute(ctx, args, CancellationToken::new()).await
+        GoalTool::default()
+            .execute(ctx, args, CancellationToken::new())
+            .await
     }
 
     #[tokio::test]
@@ -269,6 +296,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_rejects_active_subagent_tasks() {
+        let manager = Arc::new(SubagentManager::new());
+        let (task_id, _) = manager.register(
+            crate::task::SubagentRole::Explorer,
+            "task-1".to_string(),
+            "p".to_string(),
+            true,
+            "model".to_string(),
+            None,
+            CancellationToken::new(),
+        );
+        manager.set_running(task_id);
+        let tool = GoalTool::with_tasks(Arc::clone(&manager));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        ctx.with_state(|state| state.goal = Some(Goal::new("ship", None).unwrap()));
+        let error = tool
+            .execute(
+                &ctx,
+                json!({"op":"complete","evidence":"tests passed"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("subagent task"), "{error}");
+        manager.cancel(task_id);
+        let completed = tool
+            .execute(
+                &ctx,
+                json!({"op":"complete","evidence":"tests passed"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(completed.content.contains("Goal complete"));
+    }
+
+    #[tokio::test]
     async fn rejects_user_control_ops_and_missing_reason() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path(), &[]).unwrap();
@@ -286,7 +351,7 @@ mod tests {
         assert!(run(&ctx, json!({"op":"blocked","reason":"  "}))
             .await
             .is_err());
-        let schema = GoalTool.schema();
+        let schema = GoalTool::default().schema();
         assert_eq!(
             schema["properties"]["op"]["enum"],
             json!(["get", "complete", "blocked"])

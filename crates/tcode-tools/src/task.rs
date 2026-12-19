@@ -315,6 +315,9 @@ impl TaskTool {
     }
 
     pub fn with_shell(mut self, shell: ShellConfig) -> Self {
+        if let Some(jobs) = &shell.jobs {
+            self.manager.set_job_manager(Arc::clone(jobs));
+        }
         self.shell = Some(shell);
         self.install_launcher();
         self

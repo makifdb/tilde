@@ -1651,6 +1651,9 @@ async fn build_setup(
         tools.register(tcode_tools::diagnostics::DiagnosticsTool);
     }
     let subagent_manager = std::sync::Arc::new(SubagentManager::new());
+    tools.register(tcode_tools::goal::GoalTool::with_tasks(
+        subagent_manager.clone(),
+    ));
     subagent_manager.restore(&tool_context);
     if !args.no_subagent {
         let permits = Arc::new(tokio::sync::Semaphore::new(

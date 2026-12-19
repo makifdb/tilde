@@ -51,7 +51,7 @@ fn tool_script(call_id: &str, tool: &str, args: &str) -> Vec<ProviderEvent> {
 
 fn goal_tools() -> Arc<ToolRegistry> {
     let mut tools = ToolRegistry::new();
-    tools.register(GoalTool);
+    tools.register(GoalTool::default());
     Arc::new(tools)
 }
 

@@ -636,6 +636,28 @@ impl JobManager {
         Ok(())
     }
 
+    /// Kills every running job owned by `owner`, returning how many were
+    /// signalled. Used when a subagent is cancelled so its background shell
+    /// processes do not outlive it.
+    pub fn kill_by_owner(&self, owner: &str) -> usize {
+        let ids: Vec<u64> = match self.inner.lock() {
+            Ok(guard) => guard
+                .jobs
+                .values()
+                .filter(|job| job.owner.as_deref() == Some(owner) && job.is_running())
+                .map(|job| job.id)
+                .collect(),
+            Err(_) => return 0,
+        };
+        let mut killed = 0;
+        for id in ids {
+            if self.kill(id).is_ok() {
+                killed += 1;
+            }
+        }
+        killed
+    }
+
     /// Removes finished jobs older than `max_age`, returning how many were
     /// dropped.
     pub fn cleanup(&self, max_age: Duration) -> usize {
