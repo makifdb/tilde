@@ -167,6 +167,345 @@ pub(crate) fn drain_pending_commands(
     }
 }
 
+struct LoopState {
+    agent: Agent,
+    steering: Arc<Mutex<VecDeque<UserPrompt>>>,
+    queue: VecDeque<QueuedPrompt>,
+    inbox: VecDeque<AgentCommand>,
+    pending_context: VecDeque<Message>,
+    session_hook: Option<SessionSwitchHook>,
+    btw_host: BtwHost,
+    fork_source: ForkSource,
+    pending_new_session: Option<std::path::PathBuf>,
+    shutdown_ack: Option<oneshot::Sender<()>>,
+    goal_continue_pending: bool,
+    loop_state: Option<LoopSpec>,
+}
+
+impl LoopState {
+    async fn run_turn(
+        &mut self,
+        queued: QueuedPrompt,
+        commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        lazy_session: bool,
+    ) -> bool {
+        let mut queued = queued;
+        if let Some(notice) = &queued.notice {
+            emit_notice(event_tx, notice.clone());
+        }
+        if let Some(usage) = queued.usage.take() {
+            self.agent.record_subagent_usage(usage);
+        }
+        let title_prompt = queued.prompt.title_text();
+        let synthetic = queued.synthetic;
+        let persist_goal_turn = matches!(
+            queued.prompt.kind,
+            Some(MessageKind::GoalContext | MessageKind::GoalContinuation)
+        );
+        if lazy_session && (!synthetic || persist_goal_turn) && self.agent.session_path().is_none()
+        {
+            ensure_lazy_session(
+                &mut self.agent,
+                event_tx,
+                self.session_hook.as_ref(),
+                &mut self.pending_new_session,
+            );
+        }
+        self.fork_source = ForkSource::capture(&self.agent);
+        let mut outcome = run_prompt(
+            &mut self.agent,
+            queued.prompt,
+            &self.steering,
+            commands,
+            &mut self.queue,
+            &mut self.inbox,
+            event_tx,
+            &self.fork_source,
+            &mut self.btw_host,
+            &mut self.pending_context,
+        )
+        .await;
+        for message in self.pending_context.drain(..) {
+            self.agent.inject_context_message(message);
+        }
+        if !outcome.shutdown {
+            // Any steering left behind by an abort, a max-turn stop, or a
+            // race at the final boundary runs next instead of stranding.
+            requeue_steering(&self.steering, &mut self.queue);
+        }
+        if outcome.completed
+            && !synthetic
+            && self.agent.auto_title_enabled()
+            && self.agent.session_title().is_none()
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.agent
+                    .generate_title(&title_prompt, &CancellationToken::new()),
+            )
+            .await;
+        }
+        if let Some(model) = outcome.model {
+            self.agent.set_model(model);
+        }
+        if let Some(effort) = outcome.reasoning_effort {
+            self.agent.set_reasoning_effort(effort);
+        }
+        if let Some(id) = outcome.save_btw {
+            if drain_queued_btw_close(commands, &mut self.inbox, id) {
+                handle_btw_close(id, &mut self.btw_host);
+            } else {
+                handle_btw_save(&self.agent, id, event_tx, &mut self.btw_host).await;
+            }
+        }
+        if let Some(id) = outcome.promote_btw {
+            if drain_queued_btw_close(commands, &mut self.inbox, id) {
+                handle_btw_close(id, &mut self.btw_host);
+            } else {
+                handle_btw_promote(
+                    &mut self.agent,
+                    id,
+                    event_tx,
+                    &mut self.btw_host,
+                    self.session_hook.as_ref(),
+                )
+                .await;
+            }
+        }
+        for command in std::mem::take(&mut outcome.goal_commands) {
+            handle_goal_command(&mut self.agent, event_tx, &mut self.queue, command);
+        }
+        self.goal_continue_pending =
+            outcome.completed && self.agent.goal_should_continue() && self.loop_state.is_none();
+        if self.loop_state.is_some() {
+            if outcome.completed {
+                if let Some(spec) = self.loop_state.as_mut() {
+                    match loop_next(spec).await {
+                        LoopStep::Run => {
+                            let prompt = spec.prompt.clone();
+                            let label = spec.label();
+                            self.queue.push_back(QueuedPrompt {
+                                prompt: UserPrompt::text(prompt),
+                                synthetic: false,
+                                notice: None,
+                                usage: None,
+                            });
+                            let _ = event_tx.send(AgentEvent::LoopUpdated { label: Some(label) });
+                        }
+                        LoopStep::Done(reason) => {
+                            self.loop_state = None;
+                            emit_notice(event_tx, format!("loop stopped: {reason}"));
+                            let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
+                        }
+                    }
+                }
+            } else {
+                self.loop_state = None;
+                emit_notice(event_tx, "loop stopped: run did not complete");
+                let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
+            }
+        }
+        self.fork_source = ForkSource::capture(&self.agent);
+        if outcome.shutdown {
+            self.shutdown_ack = outcome.shutdown_ack;
+            return true;
+        }
+        false
+    }
+
+    async fn handle_command(
+        &mut self,
+        command: Option<AgentCommand>,
+        commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        lazy_session: bool,
+    ) -> bool {
+        let is_new_session = matches!(command, Some(AgentCommand::NewSession));
+        if command.is_some() {
+            self.fork_source = ForkSource::capture(&self.agent);
+        }
+        match command {
+            Some(AgentCommand::Prompt(prompt)) | Some(AgentCommand::Steer(prompt)) => {
+                self.queue.push_back(QueuedPrompt {
+                    prompt,
+                    synthetic: false,
+                    notice: None,
+                    usage: None,
+                });
+            }
+            Some(AgentCommand::Synthetic {
+                prompt,
+                notice,
+                usage,
+            }) => self.queue.push_back(QueuedPrompt {
+                prompt,
+                synthetic: true,
+                notice: Some(notice),
+                usage,
+            }),
+            Some(AgentCommand::InjectContext { kind, text }) => {
+                self.agent.inject_context(kind, text);
+            }
+            Some(AgentCommand::Goal(command)) => {
+                handle_goal_command(&mut self.agent, event_tx, &mut self.queue, command);
+                if !self.agent.goal_should_continue() {
+                    self.goal_continue_pending = false;
+                }
+            }
+            Some(AgentCommand::RequestIdle) => {
+                let _ = event_tx.send(AgentEvent::Idle);
+            }
+            Some(AgentCommand::Abort) => {}
+            Some(AgentCommand::Dequeue { submission_id }) => {
+                if let Some((prompt, kind)) =
+                    dequeue_submission(submission_id, &mut self.queue, &self.steering)
+                {
+                    emit_prompt_dequeued(event_tx, submission_id, kind, &prompt);
+                }
+            }
+            Some(AgentCommand::ClearQueue) => {
+                let cleared = clear_queued_submissions(&mut self.queue, &self.steering);
+                let _ = event_tx.send(AgentEvent::QueueCleared {
+                    submission_ids: cleared,
+                });
+            }
+            Some(AgentCommand::SetModel(model)) => self.agent.set_model(model),
+            Some(AgentCommand::SeedTodos(steps)) => self.agent.seed_todos(steps),
+            Some(AgentCommand::SetLoop(spec)) => {
+                self.loop_state = spec;
+                let _ = event_tx.send(AgentEvent::LoopUpdated {
+                    label: self.loop_state.as_ref().map(LoopSpec::label),
+                });
+            }
+            Some(AgentCommand::SetReasoningEffort(effort)) => {
+                self.agent.set_reasoning_effort(effort)
+            }
+            Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
+                self.agent.set_interrupt_on_steer(enabled)
+            }
+            Some(AgentCommand::NewSession) if lazy_session => {
+                clear_steering(&self.steering);
+                self.pending_new_session =
+                    handle_lazy_new_session(&mut self.agent, event_tx, self.session_hook.as_ref());
+            }
+            Some(AgentCommand::NewSession) => {
+                clear_steering(&self.steering);
+                handle_new_session(&mut self.agent, event_tx, self.session_hook.as_ref())
+            }
+            Some(AgentCommand::Undo) => {
+                clear_steering(&self.steering);
+                handle_undo(&mut self.agent, event_tx, self.session_hook.as_ref())
+            }
+            Some(AgentCommand::Resume(path)) => {
+                clear_steering(&self.steering);
+                handle_resume(&mut self.agent, event_tx, path, self.session_hook.as_ref())
+            }
+            Some(AgentCommand::Compact(focus)) => {
+                if !self.agent.can_compact() {
+                    emit_notice(event_tx, "nothing to compact");
+                } else if !self
+                    .agent
+                    .compact_with_focus(focus.as_deref(), &CancellationToken::new())
+                    .await
+                {
+                    emit_notice(event_tx, "compaction aborted");
+                }
+            }
+            Some(AgentCommand::Rename(title)) => {
+                if lazy_session && self.agent.session_path().is_none() {
+                    ensure_lazy_session(
+                        &mut self.agent,
+                        event_tx,
+                        self.session_hook.as_ref(),
+                        &mut self.pending_new_session,
+                    );
+                    self.fork_source = ForkSource::capture(&self.agent);
+                }
+                handle_rename(&mut self.agent, event_tx, title)
+            }
+            Some(AgentCommand::Export(path)) => handle_export(&self.agent, event_tx, path),
+            Some(AgentCommand::Retry) => {
+                clear_steering(&self.steering);
+                if let Some(prompt) =
+                    handle_retry(&mut self.agent, event_tx, self.session_hook.as_ref())
+                {
+                    self.queue.push_back(QueuedPrompt {
+                        prompt,
+                        synthetic: false,
+                        notice: None,
+                        usage: None,
+                    });
+                }
+            }
+            Some(AgentCommand::Fork) => {
+                clear_steering(&self.steering);
+                handle_fork(&mut self.agent, event_tx, self.session_hook.as_ref())
+            }
+            Some(AgentCommand::Leaf(id)) => {
+                clear_steering(&self.steering);
+                handle_leaf(&mut self.agent, event_tx, id, self.session_hook.as_ref())
+            }
+            Some(AgentCommand::ContextReport) => emit_notice(event_tx, self.agent.context_report()),
+            Some(AgentCommand::HistoryPage {
+                request_id,
+                end_index,
+                limit,
+            }) => handle_history_page(&self.agent, request_id, end_index, limit, event_tx),
+            Some(AgentCommand::BtwSnapshot { id }) => {
+                handle_btw_snapshot(&self.fork_source, id, event_tx, &mut self.btw_host)
+            }
+            Some(AgentCommand::BtwHistoryPage {
+                id,
+                request_id,
+                end_index,
+                limit,
+            }) => {
+                handle_btw_history_page(&self.btw_host, id, request_id, end_index, limit, event_tx)
+            }
+            Some(AgentCommand::BtwStart { id, prompt }) => {
+                handle_btw_start(&self.fork_source, id, prompt, event_tx, &mut self.btw_host)
+            }
+            Some(AgentCommand::BtwAsk { id, prompt }) => {
+                handle_btw_ask(id, prompt, event_tx, &mut self.btw_host)
+            }
+            Some(AgentCommand::BtwCancel { id }) => handle_btw_cancel(id, &mut self.btw_host),
+            Some(AgentCommand::BtwClose { id }) => handle_btw_close(id, &mut self.btw_host),
+            Some(AgentCommand::BtwPromote { id }) => {
+                if drain_queued_btw_close(commands, &mut self.inbox, id) {
+                    handle_btw_close(id, &mut self.btw_host);
+                } else {
+                    handle_btw_promote(
+                        &mut self.agent,
+                        id,
+                        event_tx,
+                        &mut self.btw_host,
+                        self.session_hook.as_ref(),
+                    )
+                    .await;
+                }
+            }
+            Some(AgentCommand::BtwSave { id }) => {
+                if drain_queued_btw_close(commands, &mut self.inbox, id) {
+                    handle_btw_close(id, &mut self.btw_host);
+                } else {
+                    handle_btw_save(&self.agent, id, event_tx, &mut self.btw_host).await;
+                }
+            }
+            Some(AgentCommand::SetSessionSwitchHook(hook)) => self.session_hook = Some(hook),
+            Some(AgentCommand::Shutdown { ack }) => {
+                self.shutdown_ack = ack;
+                return true;
+            }
+            None => return true,
+        }
+        if !is_new_session && self.agent.session_path().is_some() {
+            self.pending_new_session = None;
+        }
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_loop(
     provider: Arc<dyn Provider>,
@@ -191,25 +530,30 @@ pub(crate) async fn run_loop(
     if !agent.messages().is_empty() || agent.session_path().is_some() {
         emit_session_changed(&agent, &event_tx, "session");
     }
-    let mut queue: VecDeque<QueuedPrompt> = VecDeque::new();
-    let mut inbox: VecDeque<AgentCommand> = VecDeque::new();
-    let mut pending_context: VecDeque<Message> = VecDeque::new();
-    let mut session_hook: Option<SessionSwitchHook> = None;
-    let mut btw_host = BtwHost::default();
-    let mut fork_source = ForkSource::capture(&agent);
-    let mut pending_new_session: Option<std::path::PathBuf> = None;
-    let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
-    let mut goal_continue_pending = false;
-    let mut loop_state: Option<LoopSpec> = None;
+    let fork_source = ForkSource::capture(&agent);
+    let mut state = LoopState {
+        agent,
+        steering,
+        queue: VecDeque::new(),
+        inbox: VecDeque::new(),
+        pending_context: VecDeque::new(),
+        session_hook: None,
+        btw_host: BtwHost::default(),
+        fork_source,
+        pending_new_session: None,
+        shutdown_ack: None,
+        goal_continue_pending: false,
+        loop_state: None,
+    };
 
     loop {
-        if queue.is_empty() && inbox.is_empty() && goal_continue_pending {
-            drain_pending_commands(&mut commands, &mut queue, &mut inbox);
-            if queue.is_empty() && inbox.is_empty() {
-                goal_continue_pending = false;
-                if agent.goal_should_continue() {
-                    enqueue_goal_continuation(&agent, &mut queue);
-                    if !queue.is_empty() {
+        if state.queue.is_empty() && state.inbox.is_empty() && state.goal_continue_pending {
+            drain_pending_commands(&mut commands, &mut state.queue, &mut state.inbox);
+            if state.queue.is_empty() && state.inbox.is_empty() {
+                state.goal_continue_pending = false;
+                if state.agent.goal_should_continue() {
+                    enqueue_goal_continuation(&state.agent, &mut state.queue);
+                    if !state.queue.is_empty() {
                         continue;
                     }
                 }
@@ -217,314 +561,34 @@ pub(crate) async fn run_loop(
                 continue;
             }
         }
-        if let Some(first) = queue.pop_front() {
-            let mut queued = if first.synthetic {
-                take_synthetic_batch(first, &mut queue, &mut commands, &mut inbox)
+        if let Some(first) = state.queue.pop_front() {
+            let queued = if first.synthetic {
+                take_synthetic_batch(first, &mut state.queue, &mut commands, &mut state.inbox)
             } else {
                 first
             };
-            if let Some(notice) = &queued.notice {
-                emit_notice(&event_tx, notice.clone());
-            }
-            if let Some(usage) = queued.usage.take() {
-                agent.record_subagent_usage(usage);
-            }
-            let title_prompt = queued.prompt.title_text();
-            let synthetic = queued.synthetic;
-            let persist_goal_turn = matches!(
-                queued.prompt.kind,
-                Some(MessageKind::GoalContext | MessageKind::GoalContinuation)
-            );
-            if lazy_session && (!synthetic || persist_goal_turn) && agent.session_path().is_none() {
-                ensure_lazy_session(
-                    &mut agent,
-                    &event_tx,
-                    session_hook.as_ref(),
-                    &mut pending_new_session,
-                );
-            }
-            fork_source = ForkSource::capture(&agent);
-            let mut outcome = run_prompt(
-                &mut agent,
-                queued.prompt,
-                &steering,
-                &mut commands,
-                &mut queue,
-                &mut inbox,
-                &event_tx,
-                &fork_source,
-                &mut btw_host,
-                &mut pending_context,
-            )
-            .await;
-            for message in pending_context.drain(..) {
-                agent.inject_context_message(message);
-            }
-            if !outcome.shutdown {
-                // Any steering left behind by an abort, a max-turn stop, or a
-                // race at the final boundary runs next instead of stranding.
-                requeue_steering(&steering, &mut queue);
-            }
-            if outcome.completed
-                && !synthetic
-                && agent.auto_title_enabled()
-                && agent.session_title().is_none()
+            if state
+                .run_turn(queued, &mut commands, &event_tx, lazy_session)
+                .await
             {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    agent.generate_title(&title_prompt, &CancellationToken::new()),
-                )
-                .await;
-            }
-            if let Some(model) = outcome.model {
-                agent.set_model(model);
-            }
-            if let Some(effort) = outcome.reasoning_effort {
-                agent.set_reasoning_effort(effort);
-            }
-            if let Some(id) = outcome.save_btw {
-                if drain_queued_btw_close(&mut commands, &mut inbox, id) {
-                    handle_btw_close(id, &mut btw_host);
-                } else {
-                    handle_btw_save(&agent, id, &event_tx, &mut btw_host).await;
-                }
-            }
-            if let Some(id) = outcome.promote_btw {
-                if drain_queued_btw_close(&mut commands, &mut inbox, id) {
-                    handle_btw_close(id, &mut btw_host);
-                } else {
-                    handle_btw_promote(
-                        &mut agent,
-                        id,
-                        &event_tx,
-                        &mut btw_host,
-                        session_hook.as_ref(),
-                    )
-                    .await;
-                }
-            }
-            for command in std::mem::take(&mut outcome.goal_commands) {
-                handle_goal_command(&mut agent, &event_tx, &mut queue, command);
-            }
-            goal_continue_pending =
-                outcome.completed && agent.goal_should_continue() && loop_state.is_none();
-            if loop_state.is_some() {
-                if outcome.completed {
-                    if let Some(spec) = loop_state.as_mut() {
-                        match loop_next(spec).await {
-                            LoopStep::Run => {
-                                let prompt = spec.prompt.clone();
-                                let label = spec.label();
-                                queue.push_back(QueuedPrompt {
-                                    prompt: UserPrompt::text(prompt),
-                                    synthetic: false,
-                                    notice: None,
-                                    usage: None,
-                                });
-                                let _ =
-                                    event_tx.send(AgentEvent::LoopUpdated { label: Some(label) });
-                            }
-                            LoopStep::Done(reason) => {
-                                loop_state = None;
-                                emit_notice(&event_tx, format!("loop stopped: {reason}"));
-                                let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
-                            }
-                        }
-                    }
-                } else {
-                    loop_state = None;
-                    emit_notice(&event_tx, "loop stopped: run did not complete");
-                    let _ = event_tx.send(AgentEvent::LoopUpdated { label: None });
-                }
-            }
-            fork_source = ForkSource::capture(&agent);
-            if outcome.shutdown {
-                shutdown_ack = outcome.shutdown_ack;
                 break;
             }
             continue;
         }
 
-        let command = match inbox.pop_front() {
+        let command = match state.inbox.pop_front() {
             Some(command) => Some(command),
             None => commands.recv().await,
         };
-        let is_new_session = matches!(command, Some(AgentCommand::NewSession));
-        if command.is_some() {
-            fork_source = ForkSource::capture(&agent);
-        }
-        match command {
-            Some(AgentCommand::Prompt(prompt)) | Some(AgentCommand::Steer(prompt)) => queue
-                .push_back(QueuedPrompt {
-                    prompt,
-                    synthetic: false,
-                    notice: None,
-                    usage: None,
-                }),
-            Some(AgentCommand::Synthetic {
-                prompt,
-                notice,
-                usage,
-            }) => queue.push_back(QueuedPrompt {
-                prompt,
-                synthetic: true,
-                notice: Some(notice),
-                usage,
-            }),
-            Some(AgentCommand::InjectContext { kind, text }) => {
-                agent.inject_context(kind, text);
-            }
-            Some(AgentCommand::Goal(command)) => {
-                handle_goal_command(&mut agent, &event_tx, &mut queue, command);
-                if !agent.goal_should_continue() {
-                    goal_continue_pending = false;
-                }
-            }
-            Some(AgentCommand::RequestIdle) => {
-                let _ = event_tx.send(AgentEvent::Idle);
-            }
-            Some(AgentCommand::Abort) => {}
-            Some(AgentCommand::Dequeue { submission_id }) => {
-                if let Some((prompt, kind)) =
-                    dequeue_submission(submission_id, &mut queue, &steering)
-                {
-                    emit_prompt_dequeued(&event_tx, submission_id, kind, &prompt);
-                }
-            }
-            Some(AgentCommand::ClearQueue) => {
-                let cleared = clear_queued_submissions(&mut queue, &steering);
-                let _ = event_tx.send(AgentEvent::QueueCleared {
-                    submission_ids: cleared,
-                });
-            }
-            Some(AgentCommand::SetModel(model)) => agent.set_model(model),
-            Some(AgentCommand::SeedTodos(steps)) => agent.seed_todos(steps),
-            Some(AgentCommand::SetLoop(spec)) => {
-                loop_state = spec;
-                let _ = event_tx.send(AgentEvent::LoopUpdated {
-                    label: loop_state.as_ref().map(LoopSpec::label),
-                });
-            }
-            Some(AgentCommand::SetReasoningEffort(effort)) => agent.set_reasoning_effort(effort),
-            Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
-                agent.set_interrupt_on_steer(enabled)
-            }
-            Some(AgentCommand::NewSession) if lazy_session => {
-                clear_steering(&steering);
-                pending_new_session =
-                    handle_lazy_new_session(&mut agent, &event_tx, session_hook.as_ref());
-            }
-            Some(AgentCommand::NewSession) => {
-                clear_steering(&steering);
-                handle_new_session(&mut agent, &event_tx, session_hook.as_ref())
-            }
-            Some(AgentCommand::Undo) => {
-                clear_steering(&steering);
-                handle_undo(&mut agent, &event_tx, session_hook.as_ref())
-            }
-            Some(AgentCommand::Resume(path)) => {
-                clear_steering(&steering);
-                handle_resume(&mut agent, &event_tx, path, session_hook.as_ref())
-            }
-            Some(AgentCommand::Compact(focus)) => {
-                if !agent.can_compact() {
-                    emit_notice(&event_tx, "nothing to compact");
-                } else if !agent
-                    .compact_with_focus(focus.as_deref(), &CancellationToken::new())
-                    .await
-                {
-                    emit_notice(&event_tx, "compaction aborted");
-                }
-            }
-            Some(AgentCommand::Rename(title)) => {
-                if lazy_session && agent.session_path().is_none() {
-                    ensure_lazy_session(
-                        &mut agent,
-                        &event_tx,
-                        session_hook.as_ref(),
-                        &mut pending_new_session,
-                    );
-                    fork_source = ForkSource::capture(&agent);
-                }
-                handle_rename(&mut agent, &event_tx, title)
-            }
-            Some(AgentCommand::Export(path)) => handle_export(&agent, &event_tx, path),
-            Some(AgentCommand::Retry) => {
-                clear_steering(&steering);
-                if let Some(prompt) = handle_retry(&mut agent, &event_tx, session_hook.as_ref()) {
-                    queue.push_back(QueuedPrompt {
-                        prompt,
-                        synthetic: false,
-                        notice: None,
-                        usage: None,
-                    });
-                }
-            }
-            Some(AgentCommand::Fork) => {
-                clear_steering(&steering);
-                handle_fork(&mut agent, &event_tx, session_hook.as_ref())
-            }
-            Some(AgentCommand::Leaf(id)) => {
-                clear_steering(&steering);
-                handle_leaf(&mut agent, &event_tx, id, session_hook.as_ref())
-            }
-            Some(AgentCommand::ContextReport) => emit_notice(&event_tx, agent.context_report()),
-            Some(AgentCommand::HistoryPage {
-                request_id,
-                end_index,
-                limit,
-            }) => handle_history_page(&agent, request_id, end_index, limit, &event_tx),
-            Some(AgentCommand::BtwSnapshot { id }) => {
-                handle_btw_snapshot(&fork_source, id, &event_tx, &mut btw_host)
-            }
-            Some(AgentCommand::BtwHistoryPage {
-                id,
-                request_id,
-                end_index,
-                limit,
-            }) => handle_btw_history_page(&btw_host, id, request_id, end_index, limit, &event_tx),
-            Some(AgentCommand::BtwStart { id, prompt }) => {
-                handle_btw_start(&fork_source, id, prompt, &event_tx, &mut btw_host)
-            }
-            Some(AgentCommand::BtwAsk { id, prompt }) => {
-                handle_btw_ask(id, prompt, &event_tx, &mut btw_host)
-            }
-            Some(AgentCommand::BtwCancel { id }) => handle_btw_cancel(id, &mut btw_host),
-            Some(AgentCommand::BtwClose { id }) => handle_btw_close(id, &mut btw_host),
-            Some(AgentCommand::BtwPromote { id }) => {
-                if drain_queued_btw_close(&mut commands, &mut inbox, id) {
-                    handle_btw_close(id, &mut btw_host);
-                } else {
-                    handle_btw_promote(
-                        &mut agent,
-                        id,
-                        &event_tx,
-                        &mut btw_host,
-                        session_hook.as_ref(),
-                    )
-                    .await;
-                }
-            }
-            Some(AgentCommand::BtwSave { id }) => {
-                if drain_queued_btw_close(&mut commands, &mut inbox, id) {
-                    handle_btw_close(id, &mut btw_host);
-                } else {
-                    handle_btw_save(&agent, id, &event_tx, &mut btw_host).await;
-                }
-            }
-            Some(AgentCommand::SetSessionSwitchHook(hook)) => session_hook = Some(hook),
-            Some(AgentCommand::Shutdown { ack }) => {
-                shutdown_ack = ack;
-                break;
-            }
-            None => break,
-        }
-        if !is_new_session && agent.session_path().is_some() {
-            pending_new_session = None;
+        if state
+            .handle_command(command, &mut commands, &event_tx, lazy_session)
+            .await
+        {
+            break;
         }
     }
-    btw_host.stop_all().await;
-    if let Some(ack) = shutdown_ack {
+    state.btw_host.stop_all().await;
+    if let Some(ack) = state.shutdown_ack {
         let _ = ack.send(());
     }
 }
