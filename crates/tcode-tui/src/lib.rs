@@ -93,6 +93,10 @@ const BTW_SURFACE_FG: Color = theme::OVERLAY_FG;
 const COMPOSER_MAX_LINES: usize = 6;
 /// Display columns taken by the composer prompt marker (`› `).
 const COMPOSER_PREFIX_WIDTH: usize = 2;
+/// Pastes over these limits collapse to a placeholder in the composer, matching
+/// Claude Code: more than three lines or more than 800 characters.
+const PASTE_COLLAPSE_MAX_LINES: usize = 3;
+const PASTE_COLLAPSE_MAX_CHARS: usize = 800;
 const INPUT_HISTORY_MAX: usize = 200;
 /// Cleared drafts kept for Up-arrow recall during one session.
 const INPUT_HISTORY_DRAFT_MAX: usize = 10;
@@ -1733,6 +1737,14 @@ struct PendingInput {
     kind: PendingInputKind,
     text: String,
     attachment_count: usize,
+}
+
+/// A collapsed paste: the composer shows `placeholder` while the full text is
+/// expanded back in when the prompt is submitted.
+#[derive(Debug, Clone)]
+struct PastedText {
+    placeholder: String,
+    text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -3465,6 +3477,8 @@ struct App {
     input: String,
     cursor: usize,
     composer_scroll: usize,
+    pasted_texts: Vec<PastedText>,
+    paste_seq: u64,
     draft_attachments: Vec<AttachmentBlock>,
     pending_clipboard: bool,
     undo: Vec<(String, usize)>,
@@ -5837,6 +5851,8 @@ impl App {
             input: String::new(),
             cursor: 0,
             composer_scroll: 0,
+            pasted_texts: Vec::new(),
+            paste_seq: 0,
             draft_attachments: Vec::new(),
             pending_clipboard: false,
             undo: Vec::new(),
@@ -10012,13 +10028,91 @@ impl App {
                 _ => {}
             }
         }
-        self.insert_text(text);
+        if should_collapse_paste(text) {
+            self.insert_pasted_text(text);
+        } else {
+            self.insert_text(text);
+        }
+    }
+
+    fn insert_pasted_text(&mut self, text: &str) {
+        self.paste_seq += 1;
+        let placeholder = paste_placeholder(self.paste_seq, text);
+        self.pasted_texts.push(PastedText {
+            placeholder: placeholder.clone(),
+            text: text.to_string(),
+        });
+        self.snapshot_input();
+        self.input.insert_str(self.cursor, &placeholder);
+        self.cursor += placeholder.len();
+        self.update_palette();
+        self.dirty = true;
+    }
+
+    /// Replaces every visible paste placeholder with its full text. Placeholders
+    /// whose backing text is gone stay literal instead of losing context.
+    fn expand_pasted_texts(&self, text: &str) -> String {
+        if self.pasted_texts.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut earliest: Option<(usize, &PastedText)> = None;
+            for paste in &self.pasted_texts {
+                if let Some(index) = rest.find(&paste.placeholder) {
+                    if earliest.is_none_or(|(best, _)| index < best) {
+                        earliest = Some((index, paste));
+                    }
+                }
+            }
+            let Some((index, paste)) = earliest else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..index]);
+            out.push_str(&paste.text);
+            rest = &rest[index + paste.placeholder.len()..];
+        }
+        out
+    }
+
+    fn paste_ranges(&self) -> Vec<(usize, usize)> {
+        let placeholders: Vec<&str> = self
+            .pasted_texts
+            .iter()
+            .map(|paste| paste.placeholder.as_str())
+            .collect();
+        placeholder_ranges(&self.input, &placeholders)
+    }
+
+    /// Keeps the cursor out of the middle of a paste placeholder so edits never
+    /// split its token into unexpandable text.
+    fn snap_out_of_paste(&self, cursor: usize, direction: isize) -> usize {
+        for (start, end) in self.paste_ranges() {
+            if cursor > start && cursor < end {
+                if direction < 0 {
+                    return start;
+                }
+                if direction > 0 {
+                    return end;
+                }
+                return if cursor - start < end - cursor {
+                    start
+                } else {
+                    end
+                };
+            }
+        }
+        cursor
     }
 
     fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
         self.composer_scroll = 0;
+        self.pasted_texts.clear();
+        self.paste_seq = 0;
         self.undo.clear();
         self.input_history.reset();
         self.restored_follow_up = false;
@@ -10029,7 +10123,8 @@ impl App {
     fn clear_draft(&mut self) {
         if !self.input.is_empty() {
             self.snapshot_input();
-            self.input_history.record_draft(&self.input);
+            let draft = self.expand_pasted_texts(&self.input);
+            self.input_history.record_draft(&draft);
         }
         self.input.clear();
         self.cursor = 0;
@@ -10753,6 +10848,7 @@ impl App {
     }
 
     fn insert_char(&mut self, ch: char) {
+        self.cursor = self.snap_out_of_paste(self.cursor, 1);
         self.snapshot_input();
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
@@ -10764,6 +10860,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.cursor = self.snap_out_of_paste(self.cursor, 1);
         self.snapshot_input();
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
@@ -10786,6 +10883,18 @@ impl App {
         if self.cursor == 0 {
             return;
         }
+        if let Some((start, end)) = self
+            .paste_ranges()
+            .into_iter()
+            .find(|(start, end)| *start < self.cursor && self.cursor <= *end)
+        {
+            self.snapshot_input();
+            self.input.replace_range(start..end, "");
+            self.cursor = start;
+            self.update_palette();
+            self.dirty = true;
+            return;
+        }
         self.snapshot_input();
         let start = prev_boundary(&self.input, self.cursor);
         self.input.replace_range(start..self.cursor, "");
@@ -10796,6 +10905,18 @@ impl App {
 
     fn delete_forward(&mut self) {
         if self.cursor == self.input.len() {
+            return;
+        }
+        if let Some((start, end)) = self
+            .paste_ranges()
+            .into_iter()
+            .find(|(start, end)| *start <= self.cursor && self.cursor < *end)
+        {
+            self.snapshot_input();
+            self.input.replace_range(start..end, "");
+            self.cursor = start;
+            self.update_palette();
+            self.dirty = true;
             return;
         }
         self.snapshot_input();
@@ -10811,6 +10932,7 @@ impl App {
         } else {
             next_word_boundary(&self.input, self.cursor)
         };
+        let next = self.snap_out_of_paste(next, direction);
         if next != self.cursor {
             self.cursor = next;
             self.update_palette();
@@ -10842,6 +10964,14 @@ impl App {
         if start >= end || end > self.input.len() {
             return;
         }
+        let mut start = start;
+        let mut end = end;
+        for (paste_start, paste_end) in self.paste_ranges() {
+            if paste_start < end && paste_end > start {
+                start = start.min(paste_start);
+                end = end.max(paste_end);
+            }
+        }
         self.snapshot_input();
         let killed = self.input[start..end].to_string();
         self.input.replace_range(start..end, "");
@@ -10861,6 +10991,7 @@ impl App {
             self.show_toast("kill ring is empty".to_string());
             return;
         };
+        self.cursor = self.snap_out_of_paste(self.cursor, 1);
         self.snapshot_input();
         self.input.insert_str(self.cursor, &text);
         self.cursor += text.len();
@@ -10878,6 +11009,7 @@ impl App {
         } else {
             cursor_vertical(&self.input, self.cursor, self.composer_width(), dy)
         };
+        let next = self.snap_out_of_paste(next, if dy == 0 { dx } else { 0 });
         if next != self.cursor {
             self.cursor = next;
             self.update_palette();
@@ -11143,19 +11275,21 @@ impl App {
     }
 
     fn submit_with(&mut self, follow_up: bool) {
-        let text = self.input.trim().to_string();
-        if text.is_empty() && self.draft_attachments.is_empty() {
+        let typed = self.input.trim().to_string();
+        if typed.is_empty() && self.draft_attachments.is_empty() {
             if self.active && !self.pending_inputs.is_empty() {
                 self.interrupt_for_pending();
             }
             return;
         }
-        if text.starts_with('/') {
-            self.run_command(&text);
+        if typed.starts_with('/') {
+            let command = self.expand_pasted_texts(&typed);
+            self.run_command(&command);
             return;
         }
-        if let Some(command) = text.strip_prefix('!') {
-            self.run_shell(command);
+        if let Some(command) = typed.strip_prefix('!') {
+            let command = self.expand_pasted_texts(command);
+            self.run_shell(&command);
             return;
         }
         if let Some(attachment) = self.draft_attachments.iter().find(|attachment| {
@@ -11167,6 +11301,10 @@ impl App {
                 self.model,
                 attachment.modality().label()
             ));
+            return;
+        }
+        let text = self.expand_pasted_texts(&typed).trim().to_string();
+        if text.is_empty() && self.draft_attachments.is_empty() {
             return;
         }
         self.input_history.record(&text);
@@ -13817,7 +13955,18 @@ impl App {
                 theme::accent(),
             )));
         }
-        text.extend(composer_lines(&self.input, width, start, visible));
+        let placeholders: Vec<&str> = self
+            .pasted_texts
+            .iter()
+            .map(|paste| paste.placeholder.as_str())
+            .collect();
+        text.extend(composer_lines_with_placeholders(
+            &self.input,
+            width,
+            start,
+            visible,
+            &placeholders,
+        ));
         if let Some(ghost) = self.command_ghost() {
             if let Some(line) = text.last_mut() {
                 line.spans
@@ -14164,6 +14313,39 @@ fn normalize_paste(text: &str) -> Cow<'_, str> {
     Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+fn should_collapse_paste(text: &str) -> bool {
+    text.split('\n').count() > PASTE_COLLAPSE_MAX_LINES
+        || text.chars().count() > PASTE_COLLAPSE_MAX_CHARS
+}
+
+fn paste_placeholder(seq: u64, text: &str) -> String {
+    if text.contains('\n') {
+        let lines = text.split('\n').count();
+        format!("[Pasted text #{seq} +{lines} lines]")
+    } else {
+        format!("[Pasted text #{seq}]")
+    }
+}
+
+/// Byte ranges of paste placeholders inside `input`, sorted by start.
+fn placeholder_ranges(input: &str, placeholders: &[&str]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for placeholder in placeholders {
+        if placeholder.is_empty() {
+            continue;
+        }
+        let mut offset = 0;
+        while let Some(index) = input[offset..].find(placeholder) {
+            let start = offset + index;
+            let end = start + placeholder.len();
+            ranges.push((start, end));
+            offset = end;
+        }
+    }
+    ranges.sort_unstable();
+    ranges
+}
+
 fn cursor_on_first_row(input: &str, cursor: usize, width: usize) -> bool {
     composer_cursor_at(input, cursor, width).0 == 0
 }
@@ -14335,7 +14517,19 @@ fn cursor_vertical(input: &str, cursor: usize, width: usize, delta: isize) -> us
 }
 
 /// Rows of the composer to draw, with the prompt marker on the first one.
+#[cfg(test)]
 fn composer_lines(input: &str, width: usize, start: usize, visible: usize) -> Vec<Line<'static>> {
+    composer_lines_with_placeholders(input, width, start, visible, &[])
+}
+
+fn composer_lines_with_placeholders(
+    input: &str,
+    width: usize,
+    start: usize,
+    visible: usize,
+    placeholders: &[&str],
+) -> Vec<Line<'static>> {
+    let ranges = placeholder_ranges(input, placeholders);
     composer_rows(input, width)
         .iter()
         .skip(start)
@@ -14343,10 +14537,27 @@ fn composer_lines(input: &str, width: usize, start: usize, visible: usize) -> Ve
         .enumerate()
         .map(|(offset, (from, to))| {
             let prefix = if start + offset == 0 { "› " } else { "  " };
-            Line::from(vec![
-                Span::styled(prefix, theme::accent()),
-                Span::raw(input[*from..*to].to_string()),
-            ])
+            let mut spans = vec![Span::styled(prefix, theme::accent())];
+            let mut cursor = *from;
+            for &(start, end) in &ranges {
+                if end <= *from || start >= *to {
+                    continue;
+                }
+                let from = start.max(*from);
+                let to = end.min(*to);
+                if from > cursor {
+                    spans.push(Span::raw(input[cursor..from].to_string()));
+                }
+                spans.push(Span::styled(
+                    input[from..to].to_string(),
+                    theme::accent_bright(),
+                ));
+                cursor = to;
+            }
+            if cursor < *to {
+                spans.push(Span::raw(input[cursor..*to].to_string()));
+            }
+            Line::from(spans)
         })
         .collect()
 }

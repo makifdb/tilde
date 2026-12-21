@@ -488,6 +488,21 @@ fn bracketed_paste_keeps_lines_and_normalizes_carriage_returns() {
 }
 
 #[test]
+fn large_pastes_collapse_to_placeholders() {
+    assert!(!should_collapse_paste("hello world"));
+    assert!(!should_collapse_paste("one\ntwo\nthree"));
+    assert!(should_collapse_paste("one\ntwo\nthree\nfour"));
+    assert!(!should_collapse_paste(&"x".repeat(800)));
+    assert!(should_collapse_paste(&"x".repeat(801)));
+    let pasted = (1..=300)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(paste_placeholder(1, &pasted), "[Pasted text #1 +300 lines]");
+    assert_eq!(paste_placeholder(2, &"x".repeat(900)), "[Pasted text #2]");
+}
+
+#[test]
 fn mention_span_finds_the_active_file_token() {
     assert_eq!(
         mention_span("hello @src/li", 13),
@@ -5705,6 +5720,136 @@ async fn at_palette_image_selection_attaches_and_removes_the_mention() {
     assert_eq!(app.draft_attachments.len(), 1);
     assert_eq!(app.input, "look ");
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn pasted_text_collapses_to_placeholder_and_expands_on_submit() {
+    let pasted = (1..=300)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = offline_test_app().await;
+    app.on_event(AgentEvent::RunStarted);
+    app.commit_pending();
+    app.insert_text("review this: ");
+    app.on_input(Event::Paste(pasted.clone()));
+    assert_eq!(app.input, "review this: [Pasted text #1 +300 lines]");
+    assert_eq!(composer_rows(&app.input, 80).len(), 1);
+    let screen = render_screen(&mut app, 80, 20);
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.contains("[Pasted text #1 +300 lines]")),
+        "{screen:?}"
+    );
+
+    app.submit_with(false);
+    assert_eq!(app.pending_inputs.len(), 1);
+    assert_eq!(app.pending_inputs[0].text, format!("review this: {pasted}"));
+    assert!(app.pasted_texts.is_empty());
+    assert!(app.input.is_empty());
+}
+
+#[tokio::test]
+async fn paste_placeholder_deletes_and_moves_as_one_token() {
+    let pasted = (1..=12)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let token = "[Pasted text #1 +12 lines]";
+    let mut app = image_test_app("mock", "mock-model");
+    app.insert_text("before ");
+    app.on_input(Event::Paste(pasted.clone()));
+    assert_eq!(app.input, format!("before {token}"));
+
+    let token_start = "before ".len();
+    app.move_cursor(-1, 0);
+    assert_eq!(app.cursor, token_start, "left arrow skips the whole token");
+    app.move_cursor(1, 0);
+    assert_eq!(app.cursor, app.input.len(), "right arrow skips it back");
+
+    app.delete_backward();
+    assert_eq!(app.input, "before ");
+    assert_eq!(app.cursor, token_start);
+
+    app.undo();
+    assert_eq!(app.input, format!("before {token}"));
+    assert_eq!(
+        app.expand_pasted_texts(&app.input),
+        format!("before {pasted}")
+    );
+
+    app.move_cursor(-1, 0);
+    assert_eq!(app.cursor, token_start);
+    app.delete_forward();
+    assert_eq!(app.input, "before ");
+}
+
+#[tokio::test]
+async fn multiple_pastes_expand_in_place() {
+    let first = (1..=5)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let second = "y".repeat(900);
+    let mut app = image_test_app("mock", "mock-model");
+    app.on_input(Event::Paste(first.clone()));
+    app.insert_text(" then ");
+    app.on_input(Event::Paste(second.clone()));
+    assert_eq!(app.input, "[Pasted text #1 +5 lines] then [Pasted text #2]");
+    assert_eq!(
+        app.expand_pasted_texts(&app.input),
+        format!("{first} then {second}")
+    );
+}
+
+#[tokio::test]
+async fn pasted_placeholder_records_expanded_text_in_history() {
+    let dir = history_temp_dir("paste-history");
+    let path = dir.join("history.jsonl");
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut app = auth_test_app(None);
+    app.load_input_history(path.clone(), &cwd);
+    let pasted = (1..=5)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.on_input(Event::Paste(pasted.clone()));
+    assert_eq!(app.input, "[Pasted text #1 +5 lines]");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let entries = tcode_core::history::load(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, pasted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cleared_paste_draft_recalls_expanded_text_and_undo_restores_placeholder() {
+    let mut app = image_test_app("mock", "mock-model");
+    let pasted = (1..=5)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.on_input(Event::Paste(pasted.clone()));
+    assert_eq!(app.input, "[Pasted text #1 +5 lines]");
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.input.is_empty());
+    app.undo();
+    assert_eq!(app.input, "[Pasted text #1 +5 lines]");
+    assert_eq!(app.expand_pasted_texts(&app.input), pasted);
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    assert_eq!(app.input, pasted);
 }
 
 #[tokio::test]
