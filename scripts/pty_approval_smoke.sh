@@ -14,6 +14,7 @@ if [[ ! -f "$FIXTURE" ]]; then
 fi
 
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 SESSION="tcode-approval-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
@@ -21,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "$BIN --tui --no-session --replay $FIXTURE"
+tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --replay '$FIXTURE'"
 sleep 0.8
 # --tui starts in auto mode; cycle auto -> yolo -> plan -> manual so the write opens a modal.
 tmux send-keys -t "$SESSION" BTab

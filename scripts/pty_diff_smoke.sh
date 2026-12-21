@@ -10,6 +10,7 @@ fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 printf 'hello\n' >"$TMP/a.txt"
 SESSION="tcode-diff-smoke-$$"
 cleanup() {
@@ -18,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "$BIN --tui --no-session --replay $FIXTURE"
+tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --replay '$FIXTURE'"
 sleep 0.8
 # Auto mode applies the edit without a prompt; full cards show the diff preview.
 tmux send-keys -t "$SESSION" -l '/toolcalls full'

@@ -11,6 +11,7 @@ fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 SESSION="tcode-guard-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
@@ -19,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Plan mode must not write, and the statusline must show the mode.
-tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "$BIN --tui --plan --replay $WRITE_FIXTURE"
+tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --plan --replay '$WRITE_FIXTURE'"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
@@ -39,7 +40,7 @@ sleep 0.2
 tmux kill-session -t "$SESSION" 2>/dev/null || true
 
 # Catastrophic command must be blocked even with explicit --yes.
-tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "$BIN --tui --yes --replay $CATA_FIXTURE"
+tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --yes --replay '$CATA_FIXTURE'"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter

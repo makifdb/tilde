@@ -13,6 +13,7 @@ if ! command -v tmux >/dev/null 2>&1; then
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 SESSION="tcode-auto-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
@@ -22,7 +23,7 @@ trap cleanup EXIT
 
 # Safe command: no prompt, auto status, tool result.
 tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 \
-  "$BIN --tui --no-session --replay $SAFE_FIXTURE"
+  "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --replay '$SAFE_FIXTURE'"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
@@ -55,7 +56,7 @@ cat >"$TMP/risky.jsonl" <<'EOF'
 {"Done":{"stop":"stop"}}
 EOF
 tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 \
-  "$BIN --tui --auto --no-session --replay $TMP/risky.jsonl"
+  "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --auto --no-session --replay '$TMP/risky.jsonl'"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter

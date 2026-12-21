@@ -13,6 +13,7 @@ if ! command -v tmux >/dev/null 2>&1; then
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 SESSION="tcode-notify-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
@@ -24,7 +25,7 @@ run_once() {
   local notify_value=$1
   local bell_before bell_after
   tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 \
-    "XDG_CONFIG_HOME='$TMP/config' TCODE_NOTIFY='$notify_value' '$BIN' --tui --auto --no-session --replay '$SAFE_FIXTURE'"
+    "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' TCODE_NOTIFY='$notify_value' '$BIN' --tui --auto --no-session --replay '$SAFE_FIXTURE'"
   sleep 0.8
   bell_before=$(tmux display-message -p -t "$SESSION" '#{window_bell_flag}')
   tmux send-keys -t "$SESSION" -l 'run'

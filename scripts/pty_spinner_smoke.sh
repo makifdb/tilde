@@ -16,8 +16,9 @@ cleanup() {
 trap cleanup EXIT
 
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 tmux new-session -d -s "$SESSION" -x 120 -y 40 -c "$TMP" \
-  "$BIN --tui --no-session --yes --replay '$FIXTURE'"
+  "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --yes --replay '$FIXTURE'"
 sleep 1
 tmux send-keys -t "$SESSION" -l "run the sleep check"
 tmux send-keys -t "$SESSION" Enter

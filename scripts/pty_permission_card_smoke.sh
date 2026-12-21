@@ -11,6 +11,7 @@ BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 SESSION="tcode-perm-$$"
 TMP=$(mktemp -d)
+mkdir -p "$TMP/config" "$TMP/data"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   rm -rf "$TMP"
@@ -19,7 +20,7 @@ trap cleanup EXIT
 
 # Auto mode denies unresolved exec; an explicit ask rule opens the permission modal.
 tmux new-session -d -s "$SESSION" -x 120 -y 40 -c "$TMP" \
-  "$BIN --tui --no-session --ask 'Bash(*)' --replay '$FIXTURE'"
+  "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --ask 'Bash(*)' --replay '$FIXTURE'"
 sleep 1
 tmux send-keys -t "$SESSION" -l "run the long command"
 tmux send-keys -t "$SESSION" Enter
