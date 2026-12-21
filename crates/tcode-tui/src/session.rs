@@ -368,44 +368,15 @@ impl App {
                 usage,
                 ui,
                 attachment_modalities,
-            } => {
-                if let Some(usage) = usage {
-                    self.session_usage = add_usage(self.session_usage, usage);
-                }
-                self.message_count = self.message_count.saturating_add(1);
-                let id = call_id.to_string();
-                let Some(index) = self.tool_entries.iter().position(|tool| tool.id == id) else {
-                    self.ensure_blank();
-                    self.pending.push(TranscriptCell::Notice {
-                        text: if ok {
-                            summary
-                        } else {
-                            format!("tool error: {summary}")
-                        },
-                        style: if ok { theme::accent() } else { theme::error() },
-                        wrap: true,
-                    });
-                    self.files = None;
-                    self.dirty = true;
-                    return;
-                };
-                self.tool_entries[index].result = Some(ToolResultInfo {
-                    ok,
-                    summary,
-                    duration_ms,
-                });
-                self.tool_entries[index].ui = ui;
-                self.tool_entries[index].omitted_attachment =
-                    attachment_modalities.iter().copied().find(|modality| {
-                        tcode_core::supports_modality(&self.provider, &self.model, *modality)
-                            == Some(false)
-                    });
-                if self.tool_entries.iter().all(|tool| tool.result.is_some()) {
-                    self.flush_tool_entries(false);
-                }
-                self.files = None;
-                self.dirty = true;
-            }
+            } => self.on_event_tool_finished(
+                call_id,
+                ok,
+                summary,
+                duration_ms,
+                usage,
+                ui,
+                attachment_modalities,
+            ),
             AgentEvent::CompactionStarted { reason } => {
                 self.flush_tool_entries(true);
                 self.ensure_blank();
@@ -454,41 +425,7 @@ impl App {
                 self.active = false;
                 self.dirty = true;
             }
-            AgentEvent::RunFinished { reason } => {
-                self.flush_tool_entries(true);
-                self.drop_approvals(|pending| pending.prompt.source.is_some());
-                self.active = false;
-                self.started_at = None;
-                self.last_spinner_frame = 0;
-                self.state = if reason == RunEnd::Completed {
-                    "ready"
-                } else {
-                    "stopped"
-                };
-                if !self.live.is_empty() || !self.live_reasoning.is_empty() {
-                    self.finalize_live(StopReason::Stop);
-                }
-                self.files = None;
-                self.tool_entries.clear();
-                if self.mode_state.get() == ApprovalMode::Plan {
-                    let path = plan_file_path();
-                    if path.is_file() {
-                        self.open_plan_modal();
-                        self.push_notice(
-                            "plan ready for review — Enter approve · a annotate · r refine · d discard",
-                        );
-                    }
-                }
-                if reason == RunEnd::Completed && self.notify {
-                    let title = self
-                        .session_title
-                        .clone()
-                        .or_else(|| self.git.as_ref().map(|git| git.folder.clone()))
-                        .unwrap_or_else(|| "tcode".to_string());
-                    self.pending_notification = Some((title, "Complete".to_string()));
-                }
-                self.dirty = true;
-            }
+            AgentEvent::RunFinished { reason } => self.on_event_run_finished(reason),
             AgentEvent::Notice { message } => self.push_notice(&message),
             AgentEvent::TodoUpdated { todos } => {
                 self.todos = todos;
@@ -498,32 +435,7 @@ impl App {
                 self.loop_label = label;
                 self.dirty = true;
             }
-            AgentEvent::GoalUpdated { goal } => {
-                let previous_status = self.goal.as_ref().map(|goal| goal.status);
-                let previous_id = self.goal.as_ref().map(|goal| goal.id.clone());
-                let next_status = goal.as_ref().map(|goal| goal.status);
-                self.goal = goal;
-                if let Some(goal) = self.goal.as_ref() {
-                    if previous_status != next_status
-                        && matches!(
-                            goal.status,
-                            GoalStatus::Paused
-                                | GoalStatus::Blocked
-                                | GoalStatus::Complete
-                                | GoalStatus::BudgetLimited
-                        )
-                    {
-                        self.push_notice(&format!(
-                            "goal {}: {}",
-                            goal.status.as_str(),
-                            goal.objective.lines().next().unwrap_or("")
-                        ));
-                    }
-                } else if previous_id.is_some() {
-                    self.push_notice("goal cleared");
-                }
-                self.dirty = true;
-            }
+            AgentEvent::GoalUpdated { goal } => self.on_event_goal_updated(goal),
             AgentEvent::BudgetExceeded { message } => {
                 self.push_notice(&message);
                 self.state = "stopped";
@@ -1746,6 +1658,117 @@ impl App {
         }
         self.palette = Some(Palette::new(PaletteKind::Sessions, "Sessions", items, 0));
         self.clear_input();
+        self.dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_event_tool_finished(
+        &mut self,
+        call_id: Arc<str>,
+        ok: bool,
+        summary: String,
+        duration_ms: u64,
+        usage: Option<Usage>,
+        ui: Option<ToolUi>,
+        attachment_modalities: Vec<Modality>,
+    ) {
+        if let Some(usage) = usage {
+            self.session_usage = add_usage(self.session_usage, usage);
+        }
+        self.message_count = self.message_count.saturating_add(1);
+        let id = call_id.to_string();
+        let Some(index) = self.tool_entries.iter().position(|tool| tool.id == id) else {
+            self.ensure_blank();
+            self.pending.push(TranscriptCell::Notice {
+                text: if ok {
+                    summary
+                } else {
+                    format!("tool error: {summary}")
+                },
+                style: if ok { theme::accent() } else { theme::error() },
+                wrap: true,
+            });
+            self.files = None;
+            self.dirty = true;
+            return;
+        };
+        self.tool_entries[index].result = Some(ToolResultInfo {
+            ok,
+            summary,
+            duration_ms,
+        });
+        self.tool_entries[index].ui = ui;
+        self.tool_entries[index].omitted_attachment =
+            attachment_modalities.iter().copied().find(|modality| {
+                tcode_core::supports_modality(&self.provider, &self.model, *modality) == Some(false)
+            });
+        if self.tool_entries.iter().all(|tool| tool.result.is_some()) {
+            self.flush_tool_entries(false);
+        }
+        self.files = None;
+        self.dirty = true;
+    }
+
+    fn on_event_run_finished(&mut self, reason: RunEnd) {
+        self.flush_tool_entries(true);
+        self.drop_approvals(|pending| pending.prompt.source.is_some());
+        self.active = false;
+        self.started_at = None;
+        self.last_spinner_frame = 0;
+        self.state = if reason == RunEnd::Completed {
+            "ready"
+        } else {
+            "stopped"
+        };
+        if !self.live.is_empty() || !self.live_reasoning.is_empty() {
+            self.finalize_live(StopReason::Stop);
+        }
+        self.files = None;
+        self.tool_entries.clear();
+        if self.mode_state.get() == ApprovalMode::Plan {
+            let path = plan_file_path();
+            if path.is_file() {
+                self.open_plan_modal();
+                self.push_notice(
+                    "plan ready for review — Enter approve · a annotate · r refine · d discard",
+                );
+            }
+        }
+        if reason == RunEnd::Completed && self.notify {
+            let title = self
+                .session_title
+                .clone()
+                .or_else(|| self.git.as_ref().map(|git| git.folder.clone()))
+                .unwrap_or_else(|| "tcode".to_string());
+            self.pending_notification = Some((title, "Complete".to_string()));
+        }
+        self.dirty = true;
+    }
+
+    fn on_event_goal_updated(&mut self, goal: Option<Goal>) {
+        let previous_status = self.goal.as_ref().map(|goal| goal.status);
+        let previous_id = self.goal.as_ref().map(|goal| goal.id.clone());
+        let next_status = goal.as_ref().map(|goal| goal.status);
+        self.goal = goal;
+        if let Some(goal) = self.goal.as_ref() {
+            if previous_status != next_status
+                && matches!(
+                    goal.status,
+                    GoalStatus::Paused
+                        | GoalStatus::Blocked
+                        | GoalStatus::Complete
+                        | GoalStatus::BudgetLimited
+                )
+            {
+                self.push_notice(&format!(
+                    "goal {}: {}",
+                    goal.status.as_str(),
+                    goal.objective.lines().next().unwrap_or("")
+                ));
+            }
+        } else if previous_id.is_some() {
+            self.push_notice("goal cleared");
+        }
         self.dirty = true;
     }
 }
