@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tcode_core::{
@@ -690,6 +691,8 @@ fn load_trust_file(path: &Path) -> Result<McpTrustFile, String> {
     }
 }
 
+static TRUST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn save_trust_file(path: &Path, store: &McpTrustFile) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
@@ -710,7 +713,11 @@ fn save_trust_file(path: &Path, store: &McpTrustFile) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp = path.with_file_name(format!(".mcp-trust.tmp-{}-{stamp}", std::process::id()));
+    let seq = TRUST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".mcp-trust.tmp-{}-{stamp}-{seq}",
+        std::process::id()
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
