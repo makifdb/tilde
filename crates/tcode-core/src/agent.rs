@@ -147,6 +147,11 @@ pub struct Agent {
     todo_snapshot: Vec<TodoItem>,
 }
 
+enum StreamFailure {
+    Aborted,
+    Error(ProviderError),
+}
+
 struct StreamedTurn {
     text: String,
     reasoning: String,
@@ -1794,27 +1799,9 @@ impl Agent {
                 return Ok(RunEnd::Budget);
             }
             self.refresh_project_context();
-            let critical = self.critical_compaction_due();
-            if critical || self.compaction_due() {
-                let reason = if critical { "critical" } else { "threshold" };
-                // Replaying the pinned prefix lets provider caching price the
-                // summary against cached input; pruning old tool output first
-                // would mutate that prefix and destroy the cache hit. Prune
-                // only when no prefix can be replayed or nothing is compactable.
-                if self.prompt_baseline.is_some() && self.can_compact() {
-                    if !self.compact(reason, None, &cancel).await {
-                        self.finish(RunEnd::Aborted);
-                        return Ok(RunEnd::Aborted);
-                    }
-                } else {
-                    let pruned = self.prune_old_tool_results();
-                    if (pruned == 0 || self.should_compact() || critical)
-                        && !self.compact(reason, None, &cancel).await
-                    {
-                        self.finish(RunEnd::Aborted);
-                        return Ok(RunEnd::Aborted);
-                    }
-                }
+            if !self.compact_if_due(&cancel).await {
+                self.finish(RunEnd::Aborted);
+                return Ok(RunEnd::Aborted);
             }
             self.inject_workspace_notices();
             self.inject_goal_context_if_pending();
@@ -1835,65 +1822,13 @@ impl Agent {
             // Retry the model call only when nothing reached the transcript:
             // a retry after streamed text would duplicate it.
             let turn_started = std::time::Instant::now();
-            let mut attempt = 0u32;
-            let streamed = loop {
-                attempt += 1;
-                match self.stream_assistant(&cancel, !last_turn).await {
-                    Ok(streamed) => break streamed,
-                    Err((error, emitted)) => {
-                        if matches!(&error, ProviderError::Cancelled) || cancel.is_cancelled() {
-                            self.finish(RunEnd::Aborted);
-                            return Ok(RunEnd::Aborted);
-                        }
-                        if error.is_context_overflow() && !overflow_retry_used {
-                            overflow_retry_used = true;
-                            self.emit(AgentEvent::Notice {
-                                message: "context overflow: compacting, then retrying once"
-                                    .to_string(),
-                            });
-                            if !self.compact("overflow", None, &cancel).await {
-                                self.finish(RunEnd::Aborted);
-                                return Ok(RunEnd::Aborted);
-                            }
-                            attempt = attempt.saturating_sub(1);
-                            continue;
-                        }
-                        if !emitted && error.is_retryable() && attempt <= MAX_STREAM_RETRIES {
-                            let now = tokio::time::Instant::now();
-                            let deadline = error.retry_after_deadline().unwrap_or_else(|| {
-                                now + std::time::Duration::from_millis(
-                                    400 * 2u64.saturating_pow(attempt - 1),
-                                )
-                            });
-                            let wait = deadline.saturating_duration_since(now);
-                            self.emit(AgentEvent::Notice {
-                                message: format!(
-                                    "{error}; retrying in {} ms (attempt {} of {})",
-                                    wait.as_millis(),
-                                    attempt,
-                                    MAX_STREAM_RETRIES + 1
-                                ),
-                            });
-                            tokio::select! {
-                                _ = cancel.cancelled() => {
-                                    self.finish(RunEnd::Aborted);
-                                    return Ok(RunEnd::Aborted);
-                                }
-                                _ = tokio::time::sleep_until(deadline) => {}
-                            }
-                            continue;
-                        }
-                        let retryable = error.is_retryable();
-                        let mut message = error.to_string();
-                        if let Some(hint) = error.action_hint() {
-                            message.push('\n');
-                            message.push_str(hint);
-                        }
-                        self.emit(AgentEvent::Error { message, retryable });
-                        self.finish(RunEnd::Error);
-                        return Err(error);
-                    }
-                }
+            let streamed = match self
+                .stream_turn_with_retries(&cancel, !last_turn, &mut overflow_retry_used)
+                .await
+            {
+                Ok(streamed) => streamed,
+                Err(StreamFailure::Aborted) => return Ok(RunEnd::Aborted),
+                Err(StreamFailure::Error(error)) => return Err(error),
             };
             let StreamedTurn {
                 text,
@@ -2060,6 +1995,98 @@ impl Agent {
 
         self.finish(RunEnd::MaxTurns);
         Ok(RunEnd::MaxTurns)
+    }
+
+    async fn compact_if_due(&mut self, cancel: &CancellationToken) -> bool {
+        let critical = self.critical_compaction_due();
+        if critical || self.compaction_due() {
+            let reason = if critical { "critical" } else { "threshold" };
+            // Replaying the pinned prefix lets provider caching price the
+            // summary against cached input; pruning old tool output first
+            // would mutate that prefix and destroy the cache hit. Prune
+            // only when no prefix can be replayed or nothing is compactable.
+            if self.prompt_baseline.is_some() && self.can_compact() {
+                if !self.compact(reason, None, cancel).await {
+                    return false;
+                }
+            } else {
+                let pruned = self.prune_old_tool_results();
+                if (pruned == 0 || self.should_compact() || critical)
+                    && !self.compact(reason, None, cancel).await
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn stream_turn_with_retries(
+        &mut self,
+        cancel: &CancellationToken,
+        allow_tools: bool,
+        overflow_retry_used: &mut bool,
+    ) -> Result<StreamedTurn, StreamFailure> {
+        let mut attempt = 0u32;
+        let streamed = loop {
+            attempt += 1;
+            match self.stream_assistant(cancel, allow_tools).await {
+                Ok(streamed) => break streamed,
+                Err((error, emitted)) => {
+                    if matches!(&error, ProviderError::Cancelled) || cancel.is_cancelled() {
+                        self.finish(RunEnd::Aborted);
+                        return Err(StreamFailure::Aborted);
+                    }
+                    if error.is_context_overflow() && !*overflow_retry_used {
+                        *overflow_retry_used = true;
+                        self.emit(AgentEvent::Notice {
+                            message: "context overflow: compacting, then retrying once".to_string(),
+                        });
+                        if !self.compact("overflow", None, cancel).await {
+                            self.finish(RunEnd::Aborted);
+                            return Err(StreamFailure::Aborted);
+                        }
+                        attempt = attempt.saturating_sub(1);
+                        continue;
+                    }
+                    if !emitted && error.is_retryable() && attempt <= MAX_STREAM_RETRIES {
+                        let now = tokio::time::Instant::now();
+                        let deadline = error.retry_after_deadline().unwrap_or_else(|| {
+                            now + std::time::Duration::from_millis(
+                                400 * 2u64.saturating_pow(attempt - 1),
+                            )
+                        });
+                        let wait = deadline.saturating_duration_since(now);
+                        self.emit(AgentEvent::Notice {
+                            message: format!(
+                                "{error}; retrying in {} ms (attempt {} of {})",
+                                wait.as_millis(),
+                                attempt,
+                                MAX_STREAM_RETRIES + 1
+                            ),
+                        });
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                self.finish(RunEnd::Aborted);
+                                return Err(StreamFailure::Aborted);
+                            }
+                            _ = tokio::time::sleep_until(deadline) => {}
+                        }
+                        continue;
+                    }
+                    let retryable = error.is_retryable();
+                    let mut message = error.to_string();
+                    if let Some(hint) = error.action_hint() {
+                        message.push('\n');
+                        message.push_str(hint);
+                    }
+                    self.emit(AgentEvent::Error { message, retryable });
+                    self.finish(RunEnd::Error);
+                    return Err(StreamFailure::Error(error));
+                }
+            }
+        };
+        Ok(streamed)
     }
 
     /// Streams one assistant turn. Returns the failure together with a flag
