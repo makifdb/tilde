@@ -105,48 +105,7 @@ pub(crate) async fn build_setup(
         ApprovalPolicy::DenyAll
     };
 
-    let (session, messages) = if let Some(source) = &args.fork {
-        let target = args
-            .session
-            .clone()
-            .unwrap_or_else(|| default_fork_path(source));
-        let (session, messages) = if let Some(entry) = args.entry {
-            Session::fork_entry(source, &target, entry)
-        } else {
-            Session::fork(source, &target, args.at)
-        }
-        .map_err(|error| format!("{}: {error}", source.display()))?;
-        eprintln!("forked session: {}", target.display());
-        (Some(session), messages)
-    } else {
-        match (&args.session, &args.resume) {
-            _ if args.continue_session => {
-                let path = tcode_core::session::latest_session(cwd)
-                    .ok_or_else(|| format!("no saved session to continue in {}", cwd.display()))?;
-                let (session, messages) = open_session(&path, args.leaf)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                eprintln!("continuing session: {}", path.display());
-                (Some(session), messages)
-            }
-            (Some(path), _) => {
-                let (session, messages) = open_session(path, args.leaf)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                (Some(session), messages)
-            }
-            (_, Some(path)) => {
-                if !path.exists() {
-                    return Err(format!(
-                        "cannot resume {}: file does not exist",
-                        path.display()
-                    ));
-                }
-                let (session, messages) = open_session(path, args.leaf)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                (Some(session), messages)
-            }
-            _ => (None, Vec::new()),
-        }
-    };
+    let (session, messages) = open_initial_session(args, cwd)?;
     let (blob_dir, sessionless_root) = match session.as_ref() {
         Some(session) => (session.blob_dir(), None),
         None => {
@@ -248,35 +207,16 @@ pub(crate) async fn build_setup(
         subagent_manager.clone(),
     ));
     subagent_manager.restore(&tool_context);
-    if !args.no_subagent {
-        let permits = Arc::new(tokio::sync::Semaphore::new(
-            DEFAULT_MAX_CONCURRENT_SUBAGENTS,
-        ));
-        let shell = ShellConfig {
-            sandbox: sandbox_for_children.clone(),
-            jobs: Some(job_manager.clone()),
-        };
-        tools.register(
-            TaskTool::new(provider.clone(), config.clone(), args.retrieval)
-                .with_permits(permits.clone())
-                .with_manager(subagent_manager.clone()),
-        );
-        tools.register(
-            TaskTool::worker(provider.clone(), config.clone(), args.retrieval)
-                .with_permits(permits.clone())
-                .with_manager(subagent_manager.clone())
-                .with_shell(shell.clone()),
-        );
-        for profile in tcode_core::discover_agents(cwd) {
-            tools.register(
-                TaskTool::custom(profile, provider.clone(), config.clone(), args.retrieval)
-                    .with_permits(permits.clone())
-                    .with_manager(subagent_manager.clone())
-                    .with_shell(shell.clone()),
-            );
-        }
-        tools.register(TaskResultTool::new(subagent_manager.clone()));
-    }
+    register_subagent_tools(
+        args,
+        &provider,
+        &config,
+        &mut tools,
+        &subagent_manager,
+        &job_manager,
+        &sandbox_for_children,
+        cwd,
+    );
     if let Some(path) = &args.mcp_config {
         let count = tcode_tools::mcp::register_mcp_servers_trusted(
             &mut tools,
@@ -363,4 +303,96 @@ pub(crate) fn plan_system_prompt(system: Option<&str>, plan: bool) -> Option<Str
         tcode_core::base_system_prompt(system),
         tcode_core::PLAN_MODE_INSTRUCTION
     ))
+}
+
+fn open_initial_session(
+    args: &Args,
+    cwd: &std::path::Path,
+) -> Result<(Option<Session>, Vec<Message>), String> {
+    let (session, messages) = if let Some(source) = &args.fork {
+        let target = args
+            .session
+            .clone()
+            .unwrap_or_else(|| default_fork_path(source));
+        let (session, messages) = if let Some(entry) = args.entry {
+            Session::fork_entry(source, &target, entry)
+        } else {
+            Session::fork(source, &target, args.at)
+        }
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+        eprintln!("forked session: {}", target.display());
+        (Some(session), messages)
+    } else {
+        match (&args.session, &args.resume) {
+            _ if args.continue_session => {
+                let path = tcode_core::session::latest_session(cwd)
+                    .ok_or_else(|| format!("no saved session to continue in {}", cwd.display()))?;
+                let (session, messages) = open_session(&path, args.leaf)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                eprintln!("continuing session: {}", path.display());
+                (Some(session), messages)
+            }
+            (Some(path), _) => {
+                let (session, messages) = open_session(path, args.leaf)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                (Some(session), messages)
+            }
+            (_, Some(path)) => {
+                if !path.exists() {
+                    return Err(format!(
+                        "cannot resume {}: file does not exist",
+                        path.display()
+                    ));
+                }
+                let (session, messages) = open_session(path, args.leaf)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                (Some(session), messages)
+            }
+            _ => (None, Vec::new()),
+        }
+    };
+    Ok((session, messages))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_subagent_tools(
+    args: &Args,
+    provider: &Arc<dyn Provider>,
+    config: &AgentConfig,
+    tools: &mut ToolRegistry,
+    manager: &Arc<SubagentManager>,
+    job_manager: &Arc<JobManager>,
+    sandbox: &Option<sandbox::Sandbox>,
+    cwd: &std::path::Path,
+) {
+    if args.no_subagent {
+        return;
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+    ));
+    let shell = ShellConfig {
+        sandbox: sandbox.clone(),
+        jobs: Some(job_manager.clone()),
+    };
+    tools.register(
+        TaskTool::new(provider.clone(), config.clone(), args.retrieval)
+            .with_permits(permits.clone())
+            .with_manager(manager.clone()),
+    );
+    tools.register(
+        TaskTool::worker(provider.clone(), config.clone(), args.retrieval)
+            .with_permits(permits.clone())
+            .with_manager(manager.clone())
+            .with_shell(shell.clone()),
+    );
+    for profile in tcode_core::discover_agents(cwd) {
+        tools.register(
+            TaskTool::custom(profile, provider.clone(), config.clone(), args.retrieval)
+                .with_permits(permits.clone())
+                .with_manager(manager.clone())
+                .with_shell(shell.clone()),
+        );
+    }
+    tools.register(TaskResultTool::new(manager.clone()));
 }
