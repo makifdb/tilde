@@ -154,22 +154,61 @@ impl App {
     pub(crate) fn run_command(&mut self, text: &str) {
         let text = text.trim();
         self.clear_input();
+        if self.try_conversation_command(text)
+            || self.try_config_command(text)
+            || self.try_session_command(text)
+            || self.try_runtime_command(text)
+            || self.try_meta_command(text)
+            || self.try_extensions_command(text)
+        {
+            return;
+        }
+        if let Some(output) = local_command(text) {
+            self.push_local(&output);
+            return;
+        }
+        if let Some(rest) = text.strip_prefix('/') {
+            let (name, args) = match rest.find(char::is_whitespace) {
+                Some(index) => (&rest[..index], rest[index..].trim()),
+                None => (rest, ""),
+            };
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Some(command) = tcode_core::find_command(&cwd, name) {
+                if self.active {
+                    self.push_local("abort the active run first (Esc)");
+                    return;
+                }
+                let expanded = tcode_core::expand_command(&command.body, args);
+                self.startcode_prompt(expanded);
+                return;
+            }
+        }
+        if text.starts_with('/') {
+            self.push_local(&format!("unknown command: {text}\nuse /help"));
+        }
+    }
+
+    fn try_conversation_command(&mut self, text: &str) -> bool {
         if text == "/btw" {
             self.open_btw(None);
-            return;
+            return true;
         }
         if text == "/queue" || text.starts_with("/queue ") {
             self.queue_command(text);
-            return;
+            return true;
         }
         if let Some(question) = text.strip_prefix("/btw ") {
             self.open_btw(Some(question.to_string()));
-            return;
+            return true;
         }
         if text == "/auth" || text.starts_with("/auth ") {
             self.handle_auth_command(text);
-            return;
+            return true;
         }
+        false
+    }
+
+    fn try_config_command(&mut self, text: &str) -> bool {
         if text == "/models refresh" {
             if self.active {
                 self.push_local("abort the active run first (Esc)");
@@ -181,7 +220,7 @@ impl App {
                 self.catalog_refresh_request = Some(CatalogRefreshReason::Command);
                 self.push_local("refreshing model catalog…");
             }
-            return;
+            return true;
         }
         if text == "/models" {
             if self.active {
@@ -189,7 +228,7 @@ impl App {
             } else {
                 self.open_model_palette(None);
             }
-            return;
+            return true;
         }
         if text == "/variant" {
             if self.active {
@@ -197,26 +236,26 @@ impl App {
             } else {
                 self.open_variant_palette();
             }
-            return;
+            return true;
         }
         if let Some(value) = text.strip_prefix("/variant ") {
             if self.active {
                 self.push_local("abort the active run first (Esc)");
-                return;
+                return true;
             }
             let value = value.trim();
             if value == "default" {
                 self.apply_variant(None);
                 self.push_local("thinking variant: model default");
                 self.persist_variant();
-                return;
+                return true;
             }
             let Some(model) = self.catalog_model(&self.provider, &self.model) else {
                 self.push_local(&format!(
                     "no variant catalog for {} / {}",
                     self.provider, self.model
                 ));
-                return;
+                return true;
             };
             let levels = tcode_core::variant_levels(&model);
             if levels.is_empty() {
@@ -231,11 +270,11 @@ impl App {
                     levels.join(", ")
                 ));
             }
-            return;
+            return true;
         }
         if text == "/thinking" {
             self.toggle_reasoning_visibility();
-            return;
+            return true;
         }
         if let Some(value) = text.strip_prefix("/thinking ") {
             match value.trim() {
@@ -245,7 +284,7 @@ impl App {
                 "hide" => self.set_reasoning_visibility(false),
                 _ => self.push_local("usage: /thinking [on|off|show|hide]"),
             }
-            return;
+            return true;
         }
         if text == "/notify" {
             let state = if self.notify { "on" } else { "off" };
@@ -255,7 +294,7 @@ impl App {
                 ""
             };
             self.push_local(&format!("turn notifications: {state}{env_note}"));
-            return;
+            return true;
         }
         if let Some(value) = text.strip_prefix("/notify ") {
             match value.trim() {
@@ -263,11 +302,11 @@ impl App {
                 "off" => self.set_notify(false),
                 _ => self.push_local("usage: /notify [on|off]"),
             }
-            return;
+            return true;
         }
         if text == "/mode" {
             self.open_mode_palette();
-            return;
+            return true;
         }
         if text == "/keys" {
             self.ensure_blank();
@@ -284,22 +323,22 @@ impl App {
                 });
             }
             self.dirty = true;
-            return;
+            return true;
         }
         if text == "/settings" {
             self.open_settings_palette(None);
-            return;
+            return true;
         }
         if text.starts_with("/settings ") {
             self.push_local("usage: /settings");
-            return;
+            return true;
         }
         if text == "/toolcalls" {
             self.push_local(&format!(
                 "tool calls: {} (usage: /toolcalls quiet|full)",
                 self.tool_verbosity.label()
             ));
-            return;
+            return true;
         }
         if let Some(mode) = text.strip_prefix("/toolcalls ") {
             match mode.trim() {
@@ -314,27 +353,31 @@ impl App {
                 _ => self.push_local("usage: /toolcalls quiet|full"),
             }
             self.dirty = true;
-            return;
+            return true;
         }
+        false
+    }
+
+    fn try_session_command(&mut self, text: &str) -> bool {
         if text == "/new" {
             self.start_new_session();
-            return;
+            return true;
         }
         if text.starts_with("/new ") {
             self.push_local("usage: /new");
-            return;
+            return true;
         }
         if text == "/undo" {
             self.undo_turn();
-            return;
+            return true;
         }
         if text == "/resume" {
             self.open_sessions_palette();
-            return;
+            return true;
         }
         if text.starts_with("/resume ") {
             self.push_local("usage: /resume");
-            return;
+            return true;
         }
         if text == "/retry" {
             if self.active {
@@ -343,11 +386,11 @@ impl App {
                 self.clear_input();
                 self.handle.retry();
             }
-            return;
+            return true;
         }
         if text == "/copy" {
             self.copy_last_assistant();
-            return;
+            return true;
         }
         if text == "/fork" {
             if self.active {
@@ -356,49 +399,53 @@ impl App {
                 self.clear_input();
                 self.handle.fork();
             }
-            return;
+            return true;
         }
         if text == "/tree" {
             self.push_local(&self.session_tree_text());
-            return;
+            return true;
         }
         if text == "/leaf" {
             self.push_local("usage: /leaf <entry-id>");
-            return;
+            return true;
         }
         if let Some(id) = text.strip_prefix("/leaf ") {
             if self.active {
                 self.push_local("abort the active run first (Esc)");
-                return;
+                return true;
             }
             let Ok(id) = id.trim().parse::<u64>() else {
                 self.push_local("usage: /leaf <entry-id>");
-                return;
+                return true;
             };
             self.clear_input();
             self.handle.leaf(id);
-            return;
+            return true;
         }
+        false
+    }
+
+    fn try_runtime_command(&mut self, text: &str) -> bool {
         if text == "/diff" {
             self.open_diff_review();
-            return;
+            return true;
         }
         if text == "/diff raw" {
             self.push_local(&git_diff_text());
-            return;
+            return true;
         }
         if text == "/bg" {
             self.push_local("usage: /bg <command>");
-            return;
+            return true;
         }
         if let Some(command) = text.strip_prefix("/bg ") {
             self.start_background(command);
-            return;
+            return true;
         }
         if text == "/jobs" {
             let output = self.list_jobs(false);
             self.push_local(&output);
-            return;
+            return true;
         }
         if let Some(rest) = text.strip_prefix("/jobs ") {
             if rest.trim() == "all" {
@@ -416,11 +463,11 @@ impl App {
             } else {
                 self.push_local("usage: /jobs [all | <id> | kill <id>]");
             }
-            return;
+            return true;
         }
         if text == "/loop" {
             self.push_local("usage: /loop [count|duration|--until '<cmd>'|--while '<cmd>'] <prompt> | /loop off");
-            return;
+            return true;
         }
         if let Some(rest) = text.strip_prefix("/loop ") {
             match parse_loop_spec(rest.trim()) {
@@ -433,7 +480,7 @@ impl App {
                 Ok(Some(spec)) => {
                     if self.active {
                         self.push_local("abort the active run first (Esc)");
-                        return;
+                        return true;
                     }
                     let prompt = spec.prompt.clone();
                     self.handle.set_loop(Some(spec));
@@ -442,7 +489,7 @@ impl App {
                 }
                 Err(error) => self.push_local(&error),
             }
-            return;
+            return true;
         }
         if text == "/todos" {
             self.todo_panel = !self.todo_panel;
@@ -452,11 +499,11 @@ impl App {
                 self.push_local(&todo_text(&self.todos));
             }
             self.dirty = true;
-            return;
+            return true;
         }
         if text == "/tasks" {
             self.open_tasks_modal(false);
-            return;
+            return true;
         }
         if let Some(rest) = text.strip_prefix("/tasks ") {
             let rest = rest.trim();
@@ -492,41 +539,45 @@ impl App {
                     "usage: /tasks [all | <id> | stop <id> | send <id> <message>] (Ctrl+B opens the live panel)",
                 );
             }
-            return;
+            return true;
         }
+        false
+    }
+
+    fn try_meta_command(&mut self, text: &str) -> bool {
         if text == "/rename" {
             self.push_local("usage: /rename <title>");
-            return;
+            return true;
         }
         if let Some(title) = text.strip_prefix("/rename ") {
             self.rename_session(title.trim());
-            return;
+            return true;
         }
         if text == "/compact" {
             self.compact_session(None);
-            return;
+            return true;
         }
         if let Some(focus) = text.strip_prefix("/compact ") {
             self.compact_session(Some(focus.trim().to_string()));
-            return;
+            return true;
         }
         if text == "/export" {
             self.export_transcript(None);
-            return;
+            return true;
         }
         if let Some(path) = text.strip_prefix("/export ") {
             self.export_transcript(Some(path.trim().to_string()));
-            return;
+            return true;
         }
         if text == "/init" {
             if self.active {
                 self.push_local("abort the active run first (Esc)");
-                return;
+                return true;
             }
             let mode = self.mode_state.get();
             if mode == ApprovalMode::Plan {
                 self.push_local("/init needs write access; switch mode first");
-                return;
+                return true;
             }
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let target = ["AGENTS.override.md", "AGENTS.md"]
@@ -539,7 +590,7 @@ impl App {
                 target.display()
             ));
             self.startcode_prompt(init_prompt(&target));
-            return;
+            return true;
         }
         if text == "/context files" {
             if self.active {
@@ -547,15 +598,15 @@ impl App {
             } else {
                 self.handle.context_report();
             }
-            return;
+            return true;
         }
         if text == "/usage" || text == "/cache" {
             self.open_usage_modal();
-            return;
+            return true;
         }
         if text == "/context" {
             self.push_local(&self.context_text());
-            return;
+            return true;
         }
         if text == "/permissions" {
             let mut sections = Vec::new();
@@ -579,43 +630,47 @@ impl App {
             } else {
                 self.push_local(&sections.join("\n\n"));
             }
-            return;
+            return true;
         }
         if text == "/permissions clear" {
             self.grants.clear();
             self.blocked.clear();
             self.push_local("session grants and recent blocks cleared (rules unchanged)");
-            return;
+            return true;
         }
         if text == "/cache clear" {
             self.cache_events.clear();
             self.push_local("cache diagnostics cleared");
-            return;
+            return true;
         }
         if text == "/doctor" {
             self.push_local(&self.doctor_text());
-            return;
+            return true;
         }
+        false
+    }
+
+    fn try_extensions_command(&mut self, text: &str) -> bool {
         if let Some(rest) = text.strip_prefix("/goal") {
             if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
                 self.handle_goal_command(text);
-                return;
+                return true;
             }
         }
         if text.starts_with("/plan") {
             self.handle_plan_command(text);
-            return;
+            return true;
         }
         if text == "/search" {
             self.input = "/search ".to_string();
             self.cursor = self.input.len();
             self.composer_scroll = 0;
             self.dirty = true;
-            return;
+            return true;
         }
         if let Some(query) = text.strip_prefix("/search ") {
             self.push_local(&self.search_transcript(query));
-            return;
+            return true;
         }
         if text == "/skills" {
             let skills = tcode_core::discover_skills(
@@ -636,7 +691,7 @@ impl App {
                     .collect();
                 self.push_local(&format!("skills:\n{}", lines.join("\n")));
             }
-            return;
+            return true;
         }
         if let Some(rest) = text.strip_prefix("/skill ") {
             let rest = rest.trim();
@@ -649,7 +704,7 @@ impl App {
                 Some(skill) => {
                     if self.active {
                         self.push_local("abort the active run first (Esc)");
-                        return;
+                        return true;
                     }
                     self.startcode_prompt(tcode_core::skill_prompt(&skill, args));
                 }
@@ -657,7 +712,7 @@ impl App {
                     "unknown skill {name:?}; use /skills to list installed skills"
                 )),
             }
-            return;
+            return true;
         }
         if text == "/commands" {
             let commands = tcode_core::discover_commands(
@@ -681,31 +736,9 @@ impl App {
                     .collect();
                 self.push_local(&format!("custom commands:\n{}", lines.join("\n")));
             }
-            return;
+            return true;
         }
-        if let Some(output) = local_command(text) {
-            self.push_local(&output);
-            return;
-        }
-        if let Some(rest) = text.strip_prefix('/') {
-            let (name, args) = match rest.find(char::is_whitespace) {
-                Some(index) => (&rest[..index], rest[index..].trim()),
-                None => (rest, ""),
-            };
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            if let Some(command) = tcode_core::find_command(&cwd, name) {
-                if self.active {
-                    self.push_local("abort the active run first (Esc)");
-                    return;
-                }
-                let expanded = tcode_core::expand_command(&command.body, args);
-                self.startcode_prompt(expanded);
-                return;
-            }
-        }
-        if text.starts_with('/') {
-            self.push_local(&format!("unknown command: {text}\nuse /help"));
-        }
+        false
     }
 
     pub(crate) fn handle_goal_command(&mut self, text: &str) {
