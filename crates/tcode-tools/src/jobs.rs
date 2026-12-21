@@ -152,7 +152,10 @@ impl JobNotice {
     pub fn notice(&self) -> String {
         format!(
             "background job #{} {} · {}s · {}",
-            self.id, self.status, self.elapsed_secs, self.command
+            self.id,
+            self.status,
+            self.elapsed_secs,
+            command_summary(&self.command)
         )
     }
 
@@ -178,6 +181,23 @@ impl JobNotice {
         ));
         output
     }
+}
+
+/// One-line preview of a job command for notices; keeps multi-line heredocs
+/// and long paths from flooding the transcript.
+fn command_summary(command: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let mut lines = command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("");
+    let truncated = first.chars().count() > MAX_CHARS || lines.next().is_some();
+    let mut summary: String = first.chars().take(MAX_CHARS).collect();
+    if truncated {
+        summary.push('…');
+    }
+    summary
 }
 
 /// Keeps a job's completion notification suppressed while an inline `job wait`
@@ -1231,6 +1251,35 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         output
+    }
+
+    #[test]
+    fn notice_summarizes_long_and_multiline_commands() {
+        let notice = JobNotice {
+            id: 3,
+            command: "grep -o 'pattern' /Users/makifdb/.local/share/tcode/sessions/freeride/session-1797501452060.jsonl | head -3"
+                .to_string(),
+            status: "killed".to_string(),
+            elapsed_secs: 31,
+            owner: None,
+            tail: String::new(),
+        };
+        let text = notice.notice();
+        assert!(
+            text.starts_with("background job #3 killed · 31s · grep -o 'pattern'"),
+            "{text}"
+        );
+        assert!(text.ends_with('…'), "{text}");
+        assert!(text.chars().count() < 100, "{text}");
+
+        let multiline = JobNotice {
+            command: "cat > /tmp/out <<'EOF'\nbody\nEOF".to_string(),
+            ..notice
+        };
+        assert_eq!(
+            multiline.notice(),
+            "background job #3 killed · 31s · cat > /tmp/out <<'EOF'…"
+        );
     }
 
     #[tokio::test]

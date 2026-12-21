@@ -3294,7 +3294,7 @@ async fn tasks_send_resumes_finished_task_through_launcher() {
 #[tokio::test]
 async fn background_result_session_message_renders_as_notice() {
     let mut app = auth_test_app(None);
-    let synthetic = "[background-task-result]\nBackground subagent task #1 completed.\n[/background-task-result]";
+    let synthetic = "[background-job-result]\nBackground job #1 finished with status killed after 31s.\nThis is an automated event, not a user message.\ncommand: grep -o 'pattern' /Users/makifdb/.local/share/tcode/sessions/freeride/session-1797501452060.jsonl | head -3\nrecent output:\npartial line\nUse job action output id=1 to read the captured stdout/stderr.\nContinue the user's work using this report; do not ask the user to re-run the command.\n[/background-job-result]";
     app.on_event(AgentEvent::SessionChanged {
         reason: "session".to_string(),
         path: None,
@@ -3304,12 +3304,34 @@ async fn background_result_session_message_renders_as_notice() {
         subagent_usage: Usage::default(),
     });
     let notice = last_notice_text(&app).expect("background notice");
-    assert_eq!(notice, synthetic);
+    assert!(
+        notice.starts_with("background job #1 killed · 31s · grep -o 'pattern'"),
+        "{notice}"
+    );
+    assert!(notice.ends_with("..."), "{notice}");
+    assert!(!notice.contains("[background-job-result]"), "{notice}");
+    assert!(!notice.contains("automated event"), "{notice}");
+    assert!(!notice.contains("Use job action"), "{notice}");
     assert!(
         !app.pending
             .iter()
             .any(|cell| matches!(cell, TranscriptCell::User { .. })),
         "synthetic background message must not render as a user bubble"
+    );
+
+    let task = "[background-task-result]\nBackground subagent task #1 (worker, scope) finished with status completed.\nThis is an automated event, not a user message.\nreport:\nall done\n[/background-task-result]";
+    app.on_event(AgentEvent::SessionChanged {
+        reason: "session".to_string(),
+        path: None,
+        title: None,
+        variant: None,
+        messages: vec![Message::user(task)],
+        subagent_usage: Usage::default(),
+    });
+    let notice = last_notice_text(&app).expect("task notice");
+    assert_eq!(
+        notice,
+        "background subagent task #1 (worker, scope) completed"
     );
 }
 
@@ -6381,10 +6403,12 @@ async fn orphan_tool_finished_renders_error_notice() {
 }
 
 #[tokio::test]
-async fn background_result_delivery_renders_as_notice() {
+async fn background_result_delivery_does_not_echo_raw_prompt() {
     let mut app = offline_test_app().await;
-    let synthetic =
-        "[background-task-result]\nBackground subagent task #1 completed.\n[/background-task-result]";
+    let synthetic = "[background-job-result]\nBackground job #1 finished with status killed after 31s.\nThis is an automated event, not a user message.\ncommand: sleep 30\nUse job action output id=1 to read the captured stdout/stderr.\nContinue the user's work using this report; do not ask the user to re-run the command.\n[/background-job-result]";
+    app.on_event(AgentEvent::Notice {
+        message: "background job #1 killed · 31s · sleep 30".to_string(),
+    });
     app.on_event(AgentEvent::UserPromptDelivered {
         submission_id: None,
         kind: UserPromptKind::Prompt,
@@ -6392,7 +6416,15 @@ async fn background_result_delivery_renders_as_notice() {
         attachments: Vec::new(),
     });
     app.commit_pending();
-    assert!(cells_contain_text(&app.live_cells, synthetic));
+    assert!(cells_contain_text(
+        &app.live_cells,
+        "background job #1 killed · 31s · sleep 30"
+    ));
+    assert!(!cells_contain_text(
+        &app.live_cells,
+        "[background-job-result]"
+    ));
+    assert!(!cells_contain_text(&app.live_cells, "automated event"));
     assert!(first_user_cell(&app.live_cells).is_none());
 }
 

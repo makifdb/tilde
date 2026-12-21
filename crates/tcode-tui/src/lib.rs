@@ -4357,7 +4357,7 @@ fn history_cells_from_messages(
                         cells.push(TranscriptCell::Blank);
                     }
                     cells.push(TranscriptCell::Notice {
-                        text,
+                        text: background_result_notice(&text).unwrap_or(text),
                         style: theme::accent(),
                         wrap: true,
                     });
@@ -9527,12 +9527,8 @@ impl App {
         if text.starts_with("[background-task-result]")
             || text.starts_with("[background-job-result]")
         {
-            self.ensure_blank();
-            self.pending.push(TranscriptCell::Notice {
-                text,
-                style: theme::accent(),
-                wrap: true,
-            });
+            // The host emits the compact completion notice before delivering
+            // the synthetic prompt; don't echo the raw internal payload.
         } else {
             self.push_user_message(&text, &attachments);
         }
@@ -14889,6 +14885,33 @@ fn transcript_lines(
         );
     }
     lines
+}
+
+/// Converts the raw `[background-*-result]` prompt delivered to the model
+/// into the compact notice shown when a session is reloaded.
+fn background_result_notice(text: &str) -> Option<String> {
+    let body = text.trim_start();
+    let rest = body
+        .strip_prefix("[background-job-result]")
+        .or_else(|| body.strip_prefix("[background-task-result]"))?;
+    let header = rest.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let header = header.strip_prefix("Background ").unwrap_or(header);
+    let header = header.strip_suffix('.').unwrap_or(header);
+    let header = header.replacen(" finished with status ", " ", 1);
+    let header = match header.rsplit_once(" after ") {
+        Some((prefix, elapsed)) if elapsed.trim_end_matches('s').parse::<u64>().is_ok() => {
+            format!("{prefix} · {elapsed}")
+        }
+        _ => header,
+    };
+    let command = rest
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("command: "))
+        .map(|line| truncate_text(line, 60));
+    Some(match command {
+        Some(command) if !command.is_empty() => format!("background {header} · {command}"),
+        _ => format!("background {header}"),
+    })
 }
 
 /// Renders a notice. Local notices word-wrap; preformatted notices keep their
