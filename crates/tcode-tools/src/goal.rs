@@ -9,7 +9,7 @@ use tcode_core::{
 use tokio_util::sync::CancellationToken;
 
 use crate::helpers::parse_args;
-use crate::tasks::SubagentManager;
+use crate::subagents::SubagentManager;
 
 #[derive(Debug, Deserialize)]
 struct GoalArgs {
@@ -299,7 +299,7 @@ mod tests {
     async fn complete_rejects_active_subagent_tasks() {
         let manager = Arc::new(SubagentManager::new());
         let (task_id, _) = manager.register(
-            crate::task::SubagentRole::Explorer,
+            crate::subagent::SubagentRole::Explorer,
             "task-1".to_string(),
             "p".to_string(),
             true,

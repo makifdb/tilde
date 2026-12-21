@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::helpers::{parse_args, truncate_chars};
 use crate::jobs::JobManager;
-use crate::task::SubagentRole;
+use crate::subagent::SubagentRole;
 
 const MAX_FINISHED_TASKS: usize = 16;
 const MAX_ACTIVITY_STEPS: usize = 600;

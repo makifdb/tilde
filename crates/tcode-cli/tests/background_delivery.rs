@@ -8,8 +8,8 @@ use tcode_core::{
     ProviderEvent, StopReason, ToolContext, ToolRegistry, Usage, UserPrompt,
 };
 use tcode_host::LocalHost;
-use tcode_tools::task::TaskTool;
-use tcode_tools::tasks::SubagentManager;
+use tcode_tools::subagent::TaskTool;
+use tcode_tools::subagents::SubagentManager;
 use tokio_util::sync::CancellationToken;
 
 struct DeliveryProvider {

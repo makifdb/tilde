@@ -28,8 +28,8 @@ use tcode_tools::{
     jobs::JobManager,
     mcp::{list_mcp_trust, trust_mcp_config},
     sandbox,
-    task::{ShellConfig, TaskTool, DEFAULT_MAX_CONCURRENT_SUBAGENTS},
-    tasks::{SubagentManager, TaskResultTool},
+    subagent::{ShellConfig, TaskTool, DEFAULT_MAX_CONCURRENT_SUBAGENTS},
+    subagents::{SubagentManager, TaskResultTool},
 };
 use tcode_tui::{ApprovalMode, BlockedActions, ModeState, TuiAuthConfig, TuiConfig};
 

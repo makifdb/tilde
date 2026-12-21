@@ -13,7 +13,7 @@ use tcode_core::{
 use tcode_providers::ScriptedProvider;
 use tcode_tools::default_registry;
 use tcode_tools::read::ReadTool;
-use tcode_tools::task::TaskTool;
+use tcode_tools::subagent::TaskTool;
 use tokio::sync::{mpsc, Barrier, Semaphore};
 use tokio_util::sync::CancellationToken;
 

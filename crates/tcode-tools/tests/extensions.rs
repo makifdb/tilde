@@ -6,7 +6,7 @@ use tcode_core::{
     ProviderEvent, StopReason, Tool, ToolContext, ToolRegistry,
 };
 use tcode_tools::{
-    edit::EditTool, plan::PlanTool, read::ReadTool, skills::SkillTool, task::TaskTool,
+    edit::EditTool, plan::PlanTool, read::ReadTool, skills::SkillTool, subagent::TaskTool,
 };
 use tokio_util::sync::CancellationToken;
 

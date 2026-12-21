@@ -1,0 +1,247 @@
+//! Git status polling and diff hunk helpers.
+
+use super::*;
+
+pub(crate) const GIT_STATUS_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const GIT_FOLDER_MAX_CHARS: usize = 24;
+pub(crate) const GIT_BRANCH_MAX_CHARS: usize = 32;
+
+/// Folder and git work-tree context shown in the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitInfo {
+    pub(crate) folder: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) dirty: bool,
+}
+
+/// Parses `git status --porcelain=v2 --branch` into `(branch, dirty)`.
+/// Detached HEAD renders as `@<short-sha>`; `None` when no branch header exists.
+pub(crate) fn parse_git_status(output: &str) -> Option<(String, bool)> {
+    let mut head: Option<&str> = None;
+    let mut oid: Option<&str> = None;
+    let mut dirty = false;
+    for line in output.lines() {
+        if let Some(value) = line.strip_prefix("# branch.head ") {
+            head = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("# branch.oid ") {
+            oid = Some(value.trim());
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            dirty = true;
+        }
+    }
+    let head = head?;
+    let branch = if head == "(detached)" {
+        match oid.filter(|oid| *oid != "(initial)") {
+            Some(oid) => format!("@{}", &oid[..oid.len().min(7)]),
+            None => "@HEAD".to_string(),
+        }
+    } else {
+        head.to_string()
+    };
+    Some((branch, dirty))
+}
+
+pub(crate) fn probe_git_info(cwd: &Path) -> GitInfo {
+    let folder = cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+    let parsed = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_git_status(&String::from_utf8_lossy(&output.stdout)));
+    let (branch, dirty) = match parsed {
+        Some((branch, dirty)) => (Some(branch), dirty),
+        None => (None, false),
+    };
+    GitInfo {
+        folder,
+        branch,
+        dirty,
+    }
+}
+
+pub(crate) fn spawn_git_status_poller(cwd: PathBuf, tx: mpsc::UnboundedSender<GitInfo>) {
+    tokio::spawn(async move {
+        let mut ticker = interval(GIT_STATUS_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let probe_cwd = cwd.clone();
+            let Ok(info) = tokio::task::spawn_blocking(move || probe_git_info(&probe_cwd)).await
+            else {
+                continue;
+            };
+            if tx.send(info).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+pub(crate) fn git_output(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+pub(crate) fn cap_text_lines(text: &str, max_lines: usize) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    lines.truncate(max_lines);
+    let mut out = lines.join("\n");
+    if total > max_lines {
+        out.push_str(&format!("\n... +{} lines", total - max_lines));
+    }
+    out
+}
+
+pub(crate) fn git_diff_hunks() -> Result<Vec<DiffHunk>, String> {
+    let diff = git_output(&["diff", "--no-ext-diff", "--color=never"])?;
+    let mut hunks = Vec::new();
+    let mut path = String::new();
+    let mut file_headers: Vec<String> = Vec::new();
+    let mut hunk_header: Option<String> = None;
+    let mut hunk_lines: Vec<String> = Vec::new();
+    let flush = |hunks: &mut Vec<DiffHunk>,
+                 path: &str,
+                 file_headers: &[String],
+                 header: &mut Option<String>,
+                 lines: &mut Vec<String>| {
+        if let Some(header_text) = header.take() {
+            if lines.is_empty() {
+                return;
+            }
+            let mut patch = String::new();
+            for item in file_headers {
+                patch.push_str(item);
+                patch.push('\n');
+            }
+            patch.push_str(&header_text);
+            patch.push('\n');
+            for line in lines.iter() {
+                patch.push_str(line);
+                patch.push('\n');
+            }
+            hunks.push(DiffHunk {
+                path: path.to_string(),
+                header: header_text,
+                patch,
+            });
+            lines.clear();
+        }
+    };
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            flush(
+                &mut hunks,
+                &path,
+                &file_headers,
+                &mut hunk_header,
+                &mut hunk_lines,
+            );
+            file_headers.clear();
+            path = line
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches("b/")
+                .to_string();
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+            file_headers.push(line.to_string());
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                let name = rest.trim_start_matches("b/").trim_start_matches("a/");
+                if !name.is_empty() && name != "/dev/null" {
+                    path = name.to_string();
+                }
+            }
+        } else if line.starts_with("@@") {
+            flush(
+                &mut hunks,
+                &path,
+                &file_headers,
+                &mut hunk_header,
+                &mut hunk_lines,
+            );
+            hunk_header = Some(line.to_string());
+        } else if hunk_header.is_some() {
+            hunk_lines.push(line.to_string());
+        }
+    }
+    flush(
+        &mut hunks,
+        &path,
+        &file_headers,
+        &mut hunk_header,
+        &mut hunk_lines,
+    );
+    Ok(hunks)
+}
+
+pub(crate) fn git_apply_reverse(patch: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git apply: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .map_err(|error| format!("git apply stdin: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("git apply wait: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+pub(crate) fn git_diff_text() -> String {
+    let status = match git_output(&["status", "--short"]) {
+        Ok(status) => status,
+        Err(error) => return format!("diff: not a git repository ({error})"),
+    };
+    let stat = git_output(&["diff", "--stat", "--no-ext-diff"]).unwrap_or_default();
+    let diff = git_output(&["diff", "--no-ext-diff", "--color=never"]).unwrap_or_default();
+    let mut out = String::new();
+    if !status.trim().is_empty() {
+        out.push_str("status:\n");
+        out.push_str(status.trim_end());
+        out.push('\n');
+    }
+    if !stat.trim().is_empty() {
+        out.push_str("stat:\n");
+        out.push_str(stat.trim_end());
+        out.push('\n');
+    }
+    if !diff.trim().is_empty() {
+        out.push_str("diff:\n");
+        out.push_str(&cap_text_lines(&diff, 160));
+    }
+    if out.trim().is_empty() {
+        "working tree clean".to_string()
+    } else {
+        out.trim_end().to_string()
+    }
+}

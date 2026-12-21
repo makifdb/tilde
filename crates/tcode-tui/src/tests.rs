@@ -2922,7 +2922,7 @@ fn modal_text(lines: &[Line<'_>]) -> String {
 fn tasks_panel_formats_running_and_finished() {
     let manager = SubagentManager::new();
     let (id, _steering) = manager.register(
-        tcode_tools::task::SubagentRole::Worker,
+        tcode_tools::subagent::SubagentRole::Worker,
         "worker-1".to_string(),
         "fix parser".to_string(),
         true,
@@ -2961,7 +2961,7 @@ fn tasks_panel_formats_running_and_finished() {
 
     manager.complete(
         id,
-        tcode_tools::tasks::SubagentResult {
+        tcode_tools::subagents::SubagentResult {
             content: "found it".to_string(),
             summary: "worker: 2 turns · 1.5K tokens".to_string(),
             trailer: "files changed: src/a.rs".to_string(),
@@ -2997,10 +2997,10 @@ fn tasks_panel_formats_running_and_finished() {
 fn tasks_panel_shows_interrupted_tasks_without_counting_active() {
     let interrupted = SubagentEntry {
         id: 1,
-        role: tcode_tools::task::SubagentRole::Explorer,
+        role: tcode_tools::subagent::SubagentRole::Explorer,
         label: "task-1".to_string(),
         prompt: "audit".to_string(),
-        status: tcode_tools::tasks::SubagentStatus::Interrupted,
+        status: tcode_tools::subagents::SubagentStatus::Interrupted,
         background: true,
         turns: 2,
         current_tool: None,
@@ -3040,7 +3040,7 @@ fn tasks_modal_renders_list_and_detail_screen() {
     use ratatui::backend::TestBackend;
     let manager = SubagentManager::new();
     let (id, _) = manager.register(
-        tcode_tools::task::SubagentRole::Explorer,
+        tcode_tools::subagent::SubagentRole::Explorer,
         "task-1".to_string(),
         "audit crates".to_string(),
         true,
@@ -3136,7 +3136,7 @@ fn tasks_modal_renders_list_and_detail_screen() {
 fn tasks_modal_detail_renders_live_steps_and_strip_overflow() {
     let manager = SubagentManager::new();
     let (id, _) = manager.register(
-        tcode_tools::task::SubagentRole::Explorer,
+        tcode_tools::subagent::SubagentRole::Explorer,
         "task-1".to_string(),
         "audit crates".to_string(),
         true,
@@ -3178,7 +3178,7 @@ fn tasks_modal_detail_renders_live_steps_and_strip_overflow() {
     assert!(text.contains("Found the issue."), "{text}");
     for index in 2..=5 {
         manager.register(
-            tcode_tools::task::SubagentRole::Explorer,
+            tcode_tools::subagent::SubagentRole::Explorer,
             format!("extra-{index}"),
             "extra".to_string(),
             true,
@@ -3236,7 +3236,7 @@ struct RecordingLauncher {
     launched: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
 }
 
-impl tcode_tools::tasks::ResumeLauncher for RecordingLauncher {
+impl tcode_tools::subagents::ResumeLauncher for RecordingLauncher {
     fn launch(&self, id: u64, prompt: String) -> Result<(), String> {
         self.launched.lock().unwrap().push((id, prompt));
         Ok(())
@@ -3254,7 +3254,7 @@ async fn tasks_send_resumes_finished_task_through_launcher() {
         }),
     );
     let (id, _) = app.tasks.register(
-        tcode_tools::task::SubagentRole::Explorer,
+        tcode_tools::subagent::SubagentRole::Explorer,
         "task-1".to_string(),
         "audit".to_string(),
         false,
@@ -3265,7 +3265,7 @@ async fn tasks_send_resumes_finished_task_through_launcher() {
     app.tasks.set_running(id);
     app.tasks.complete_partial(
         id,
-        tcode_tools::tasks::SubagentResult {
+        tcode_tools::subagents::SubagentResult {
             content: "partial findings".to_string(),
             summary: "task: 2 turns (partial)".to_string(),
             trailer: "partial: max turns reached; resume with task resume=1".to_string(),
@@ -3400,7 +3400,7 @@ async fn context_text_follows_catalog_window_unless_pinned() {
 async fn tasks_command_lists_steers_and_stops() {
     let mut app = auth_test_app(None);
     let (id, steering) = app.tasks.register(
-        tcode_tools::task::SubagentRole::Worker,
+        tcode_tools::subagent::SubagentRole::Worker,
         "worker-1".to_string(),
         "fix parser".to_string(),
         true,

@@ -1,3 +1,6 @@
+//! Model-facing `task` tool: launches a subagent (explorer or worker) and
+//! registers it with the manager in [`crate::subagents`].
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::helpers::{parse_args, truncate_chars};
 use crate::jobs::JobManager;
 use crate::sandbox::Sandbox;
-use crate::tasks::{
+use crate::subagents::{
     BackgroundDelivery, ResumeLauncher, ResumeState, ResumeWorktree, SubagentManager,
     SubagentResult, SubagentStatus, TaskMeta,
 };
@@ -2353,7 +2356,7 @@ mod tests {
             "{notices:?}"
         );
 
-        let result_tool = crate::tasks::TaskResultTool::new(Arc::clone(&manager));
+        let result_tool = crate::subagents::TaskResultTool::new(Arc::clone(&manager));
         let collected = result_tool
             .execute(&ctx, json!({"id": 1}), CancellationToken::new())
             .await
@@ -2408,7 +2411,7 @@ mod tests {
                 .any(|notice| notice.contains("background task #1") && notice.contains("failed")),
             "{notices:?}"
         );
-        let result_tool = crate::tasks::TaskResultTool::new(Arc::clone(&manager));
+        let result_tool = crate::subagents::TaskResultTool::new(Arc::clone(&manager));
         let failed = result_tool
             .execute(&ctx, json!({"id": 1}), CancellationToken::new())
             .await
@@ -3007,7 +3010,7 @@ mod tests {
         );
         old.attach_meta(
             id,
-            crate::tasks::TaskMeta {
+            crate::subagents::TaskMeta {
                 search: false,
                 notify_agent: "main".to_string(),
                 context_window_tokens: 200_000,
@@ -3180,7 +3183,7 @@ mod tests {
         .expect("background task timed out")
         .unwrap();
         assert_eq!(entry.status, SubagentStatus::Partial);
-        let result_tool = crate::tasks::TaskResultTool::new(Arc::clone(&manager));
+        let result_tool = crate::subagents::TaskResultTool::new(Arc::clone(&manager));
         let collected = result_tool
             .execute(&ctx, json!({"id": 1}), CancellationToken::new())
             .await
@@ -3195,7 +3198,7 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_activity_records_user_tool_and_assistant_steps() {
-        use crate::tasks::SubagentStepKind;
+        use crate::subagents::SubagentStepKind;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("README.md"), "hello from readme\n").unwrap();
         let ctx =
