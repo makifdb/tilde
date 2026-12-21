@@ -1201,317 +1201,321 @@ impl App {
             return false;
         }
         match event {
-            Event::Paste(text) => {
-                let normalized = normalize_paste(&text).into_owned();
-                if self.shell_modal.as_ref().is_some_and(ShellModal::busy) {
-                    self.send_shell_input(normalized.into_bytes());
+            Event::Paste(text) => self.handle_shell_paste(&text),
+            Event::Mouse(mouse) => self.handle_shell_mouse(mouse),
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_shell_key(&key),
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_shell_paste(&mut self, text: &str) {
+        let normalized = normalize_paste(text).into_owned();
+        if self.shell_modal.as_ref().is_some_and(ShellModal::busy) {
+            self.send_shell_input(normalized.into_bytes());
+        } else {
+            let changed = if let Some(modal) = self.shell_modal.as_mut() {
+                modal.insert_text(&normalized);
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn handle_shell_mouse(&mut self, mouse: MouseEvent) {
+        let Some(area) = self.shell_modal.as_ref().map(|modal| modal.body_area) else {
+            return;
+        };
+        let inside = area.width > 0
+            && area.height > 0
+            && mouse.column >= area.x
+            && mouse.column < area.right()
+            && mouse.row >= area.y
+            && mouse.row < area.bottom();
+        let mut changed = false;
+        let mut selected = None;
+        if let Some(modal) = self.shell_modal.as_mut() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    modal.scroll_up(3);
+                    modal.selection = None;
+                    changed = true;
+                }
+                MouseEventKind::ScrollDown => {
+                    modal.scroll_down(3);
+                    modal.selection = None;
+                    changed = true;
+                }
+                MouseEventKind::Down(MouseButton::Left) if inside => {
+                    modal.freeze_scroll_for_selection();
+                    modal.selection = Some(TextSelection {
+                        anchor: (mouse.column, mouse.row),
+                        focus: (mouse.column, mouse.row),
+                    });
+                    changed = true;
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(mut selection) = modal.selection {
+                        selection.focus = (
+                            mouse.column.clamp(area.x, area.right().saturating_sub(1)),
+                            mouse.row.clamp(area.y, area.bottom().saturating_sub(1)),
+                        );
+                        modal.selection = Some(selection);
+                        changed = true;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(selection) = modal.selection.take() {
+                        if selection.anchor != selection.focus {
+                            selected = Some(selection);
+                        }
+                        modal.finish_selection();
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(selection) = selected {
+            let rows = self
+                .shell_modal
+                .as_ref()
+                .map(|modal| modal.screen_rows.clone())
+                .unwrap_or_default();
+            if let Some(text) = selected_text(&rows, area, selection) {
+                let count = text.chars().count();
+                let copied = copy_to_clipboard(&text);
+                self.show_toast(if copied {
+                    format!("copied {count} chars")
                 } else {
-                    let changed = if let Some(modal) = self.shell_modal.as_mut() {
-                        modal.insert_text(&normalized);
-                        true
-                    } else {
-                        false
-                    };
-                    if changed {
-                        self.dirty = true;
+                    "clipboard unavailable".to_string()
+                });
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_shell_key(&mut self, key: &KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.shell_modal.as_ref().is_some_and(ShellModal::busy) {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_shell_running();
+                }
+                KeyCode::PageUp => {
+                    if let Some(modal) = self.shell_modal.as_mut() {
+                        modal.scroll_up(10);
+                        modal.selection = None;
+                    }
+                    self.dirty = true;
+                }
+                KeyCode::PageDown => {
+                    if let Some(modal) = self.shell_modal.as_mut() {
+                        modal.scroll_down(10);
+                        modal.selection = None;
+                    }
+                    self.dirty = true;
+                }
+                _ => {
+                    if let Some(bytes) = shell_pty_key_bytes(key) {
+                        self.send_shell_input(bytes);
                     }
                 }
             }
-            Event::Mouse(mouse) => {
-                let Some(area) = self.shell_modal.as_ref().map(|modal| modal.body_area) else {
-                    return true;
-                };
-                let inside = area.width > 0
-                    && area.height > 0
-                    && mouse.column >= area.x
-                    && mouse.column < area.right()
-                    && mouse.row >= area.y
-                    && mouse.row < area.bottom();
-                let mut changed = false;
-                let mut selected = None;
+            return;
+        }
+        if control && key.code == KeyCode::Char('c') {
+            let has_input = self
+                .shell_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.input.is_empty());
+            if has_input {
                 if let Some(modal) = self.shell_modal.as_mut() {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            modal.scroll_up(3);
-                            modal.selection = None;
-                            changed = true;
-                        }
-                        MouseEventKind::ScrollDown => {
-                            modal.scroll_down(3);
-                            modal.selection = None;
-                            changed = true;
-                        }
-                        MouseEventKind::Down(MouseButton::Left) if inside => {
-                            modal.freeze_scroll_for_selection();
-                            modal.selection = Some(TextSelection {
-                                anchor: (mouse.column, mouse.row),
-                                focus: (mouse.column, mouse.row),
-                            });
-                            changed = true;
-                        }
-                        MouseEventKind::Drag(MouseButton::Left) => {
-                            if let Some(mut selection) = modal.selection {
-                                selection.focus = (
-                                    mouse.column.clamp(area.x, area.right().saturating_sub(1)),
-                                    mouse.row.clamp(area.y, area.bottom().saturating_sub(1)),
-                                );
-                                modal.selection = Some(selection);
-                                changed = true;
-                            }
-                        }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some(selection) = modal.selection.take() {
-                                if selection.anchor != selection.focus {
-                                    selected = Some(selection);
-                                }
-                                modal.finish_selection();
-                                changed = true;
-                            }
-                        }
-                        _ => {}
-                    }
+                    modal.input.clear();
+                    modal.cursor = 0;
+                    modal.reset_history_nav();
                 }
-                if let Some(selection) = selected {
-                    let rows = self
-                        .shell_modal
-                        .as_ref()
-                        .map(|modal| modal.screen_rows.clone())
-                        .unwrap_or_default();
-                    if let Some(text) = selected_text(&rows, area, selection) {
-                        let count = text.chars().count();
-                        let copied = copy_to_clipboard(&text);
-                        self.show_toast(if copied {
-                            format!("copied {count} chars")
-                        } else {
-                            "clipboard unavailable".to_string()
-                        });
-                    }
-                }
-                if changed {
+                self.dirty = true;
+            } else {
+                self.close_shell_modal();
+            }
+            return;
+        }
+        if control && key.code == KeyCode::Char('d') {
+            let empty = self
+                .shell_modal
+                .as_ref()
+                .is_some_and(|modal| modal.input.is_empty());
+            if empty {
+                self.close_shell_modal();
+            }
+            return;
+        }
+        if control && key.code == KeyCode::Char('l') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                modal.clear_scrollback();
+            }
+            self.dirty = true;
+            return;
+        }
+        if control && key.code == KeyCode::Char('s') {
+            self.send_last_shell_result_to_model();
+            return;
+        }
+        if control && key.code == KeyCode::Char('u') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                modal.input.clear();
+                modal.cursor = 0;
+                modal.reset_history_nav();
+            }
+            self.dirty = true;
+            return;
+        }
+        if control && key.code == KeyCode::Char('k') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                modal.kill_to_line_end();
+            }
+            self.dirty = true;
+            return;
+        }
+        if control && key.code == KeyCode::Char('w') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                modal.delete_word_backward();
+            }
+            self.dirty = true;
+            return;
+        }
+        if control && key.code == KeyCode::Char('a') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                let (start, _) = cursor_line_bounds(&modal.input, modal.cursor);
+                modal.cursor = start;
+            }
+            self.dirty = true;
+            return;
+        }
+        if control && key.code == KeyCode::Char('e') {
+            if let Some(modal) = self.shell_modal.as_mut() {
+                let (_, end) = cursor_line_bounds(&modal.input, modal.cursor);
+                modal.cursor = end;
+            }
+            self.dirty = true;
+            return;
+        }
+        if alt && !matches!(key.code, KeyCode::Left | KeyCode::Right) {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.close_shell_modal();
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.insert_char('\n');
                     self.dirty = true;
                 }
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-                if self.shell_modal.as_ref().is_some_and(ShellModal::busy) {
-                    match key.code {
-                        KeyCode::Esc => {
-                            self.cancel_shell_running();
-                        }
-                        KeyCode::PageUp => {
-                            if let Some(modal) = self.shell_modal.as_mut() {
-                                modal.scroll_up(10);
-                                modal.selection = None;
-                            }
-                            self.dirty = true;
-                        }
-                        KeyCode::PageDown => {
-                            if let Some(modal) = self.shell_modal.as_mut() {
-                                modal.scroll_down(10);
-                                modal.selection = None;
-                            }
-                            self.dirty = true;
-                        }
-                        _ => {
-                            if let Some(bytes) = shell_pty_key_bytes(&key) {
-                                self.send_shell_input(bytes);
-                            }
-                        }
-                    }
-                    return true;
+            KeyCode::Enter => self.submit_shell_modal_input(),
+            KeyCode::PageUp => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.scroll_up(10);
+                    modal.selection = None;
+                    self.dirty = true;
                 }
-                if control && key.code == KeyCode::Char('c') {
-                    let has_input = self
-                        .shell_modal
-                        .as_ref()
-                        .is_some_and(|modal| !modal.input.is_empty());
-                    if has_input {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.input.clear();
-                            modal.cursor = 0;
-                            modal.reset_history_nav();
-                        }
-                        self.dirty = true;
+            }
+            KeyCode::PageDown => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.scroll_down(10);
+                    modal.selection = None;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    let width = modal.input_text_width.max(1);
+                    if cursor_on_first_row(&modal.input, modal.cursor, width) {
+                        modal.history_up();
                     } else {
-                        self.close_shell_modal();
-                    }
-                    return true;
-                }
-                if control && key.code == KeyCode::Char('d') {
-                    let empty = self
-                        .shell_modal
-                        .as_ref()
-                        .is_some_and(|modal| modal.input.is_empty());
-                    if empty {
-                        self.close_shell_modal();
-                    }
-                    return true;
-                }
-                if control && key.code == KeyCode::Char('l') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        modal.clear_scrollback();
+                        modal.cursor = cursor_vertical(&modal.input, modal.cursor, width, -1);
                     }
                     self.dirty = true;
-                    return true;
                 }
-                if control && key.code == KeyCode::Char('s') {
-                    self.send_last_shell_result_to_model();
-                    return true;
-                }
-                if control && key.code == KeyCode::Char('u') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        modal.input.clear();
-                        modal.cursor = 0;
-                        modal.reset_history_nav();
+            }
+            KeyCode::Down => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    let width = modal.input_text_width.max(1);
+                    if cursor_on_last_row(&modal.input, modal.cursor, width) {
+                        modal.history_down();
+                    } else {
+                        modal.cursor = cursor_vertical(&modal.input, modal.cursor, width, 1);
                     }
                     self.dirty = true;
-                    return true;
                 }
-                if control && key.code == KeyCode::Char('k') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        modal.kill_to_line_end();
-                    }
+            }
+            KeyCode::Backspace => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.delete_backward();
                     self.dirty = true;
-                    return true;
                 }
-                if control && key.code == KeyCode::Char('w') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        modal.delete_word_backward();
-                    }
+            }
+            KeyCode::Delete => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.delete_forward();
                     self.dirty = true;
-                    return true;
                 }
-                if control && key.code == KeyCode::Char('a') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        let (start, _) = cursor_line_bounds(&modal.input, modal.cursor);
-                        modal.cursor = start;
-                    }
+            }
+            KeyCode::Left => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.cursor = if control || alt {
+                        prev_word_boundary(&modal.input, modal.cursor)
+                    } else {
+                        prev_boundary(&modal.input, modal.cursor)
+                    };
                     self.dirty = true;
-                    return true;
                 }
-                if control && key.code == KeyCode::Char('e') {
-                    if let Some(modal) = self.shell_modal.as_mut() {
-                        let (_, end) = cursor_line_bounds(&modal.input, modal.cursor);
-                        modal.cursor = end;
-                    }
+            }
+            KeyCode::Right => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    modal.cursor = if control || alt {
+                        next_word_boundary(&modal.input, modal.cursor)
+                    } else {
+                        next_boundary(&modal.input, modal.cursor)
+                    };
                     self.dirty = true;
-                    return true;
                 }
-                if alt && !matches!(key.code, KeyCode::Left | KeyCode::Right) {
-                    return true;
+            }
+            KeyCode::Home => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    let (start, _) = cursor_line_bounds(&modal.input, modal.cursor);
+                    modal.cursor = start;
+                    self.dirty = true;
                 }
-                match key.code {
-                    KeyCode::Esc => {
-                        self.close_shell_modal();
+            }
+            KeyCode::End => {
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    let (_, end) = cursor_line_bounds(&modal.input, modal.cursor);
+                    modal.cursor = end;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char(ch) => {
+                let plain =
+                    key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+                if !ch.is_ascii_control() && (plain || is_altgr(key.modifiers)) {
+                    if let Some(modal) = self.shell_modal.as_mut() {
+                        modal.insert_char(ch);
+                        self.dirty = true;
                     }
-                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.insert_char('\n');
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Enter => self.submit_shell_modal_input(),
-                    KeyCode::PageUp => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.scroll_up(10);
-                            modal.selection = None;
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.scroll_down(10);
-                            modal.selection = None;
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Up => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            let width = modal.input_text_width.max(1);
-                            if cursor_on_first_row(&modal.input, modal.cursor, width) {
-                                modal.history_up();
-                            } else {
-                                modal.cursor =
-                                    cursor_vertical(&modal.input, modal.cursor, width, -1);
-                            }
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Down => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            let width = modal.input_text_width.max(1);
-                            if cursor_on_last_row(&modal.input, modal.cursor, width) {
-                                modal.history_down();
-                            } else {
-                                modal.cursor =
-                                    cursor_vertical(&modal.input, modal.cursor, width, 1);
-                            }
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.delete_backward();
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Delete => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.delete_forward();
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Left => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.cursor = if control || alt {
-                                prev_word_boundary(&modal.input, modal.cursor)
-                            } else {
-                                prev_boundary(&modal.input, modal.cursor)
-                            };
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Right => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            modal.cursor = if control || alt {
-                                next_word_boundary(&modal.input, modal.cursor)
-                            } else {
-                                next_boundary(&modal.input, modal.cursor)
-                            };
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Home => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            let (start, _) = cursor_line_bounds(&modal.input, modal.cursor);
-                            modal.cursor = start;
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::End => {
-                        if let Some(modal) = self.shell_modal.as_mut() {
-                            let (_, end) = cursor_line_bounds(&modal.input, modal.cursor);
-                            modal.cursor = end;
-                            self.dirty = true;
-                        }
-                    }
-                    KeyCode::Char(ch) => {
-                        let plain = key.modifiers == KeyModifiers::NONE
-                            || key.modifiers == KeyModifiers::SHIFT;
-                        if !ch.is_ascii_control() && (plain || is_altgr(key.modifiers)) {
-                            if let Some(modal) = self.shell_modal.as_mut() {
-                                modal.insert_char(ch);
-                                self.dirty = true;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
             _ => {}
         }
-        true
     }
 
     pub(crate) fn take_shell_request(&mut self) -> Option<ShellRequest> {
