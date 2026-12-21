@@ -34,59 +34,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
             Command::Sessions(sessions) => return sessions_command(sessions),
         }
     }
-    if args.tui && args.print.is_some() {
-        return Err("--tui and --print cannot be used together".to_string());
-    }
-    if args.goal.is_some() && args.print.is_none() && !args.tui {
-        return Err("--goal requires --tui or -p/--print".to_string());
-    }
-    if args.goal.is_some() && args.plan {
-        return Err("--goal cannot be used with --plan".to_string());
-    }
-    if let Some(objective) = args.goal.as_deref() {
-        if objective.trim().is_empty() {
-            return Err("--goal objective must not be empty".to_string());
-        }
-    }
-    if args.goal_budget == Some(0) {
-        return Err("--goal-budget must be greater than 0".to_string());
-    }
-    if let (Some(budget), Some(max)) = (args.goal_budget, loaded_config.max_goal_token_budget()) {
-        if budget > max {
-            return Err(format!(
-                "--goal-budget {budget} exceeds max_goal_token_budget {max} in config"
-            ));
-        }
-    }
-    if args.tui && args.json {
-        return Err("--json is not available with --tui".to_string());
-    }
-    if args.print.is_none() && !args.tui && !args.gc && !args.tree && !args.list_models {
-        return Err(
-            "nothing to do: pass -p/--print PROMPT, --tui, --gc, --tree or --list-models"
-                .to_string(),
-        );
-    }
-    if args.session.is_some() && args.resume.is_some() {
-        return Err("--session and --resume cannot be used together".to_string());
-    }
-    if args.continue_session
-        && (args.session.is_some() || args.resume.is_some() || args.fork.is_some())
-    {
-        return Err("--continue cannot be combined with --session, --resume or --fork".to_string());
-    }
-    if args.continue_session && args.no_session {
-        return Err("--continue cannot be combined with --no-session".to_string());
-    }
-    if args.fork.is_some() && args.resume.is_some() {
-        return Err("--fork and --resume cannot be used together".to_string());
-    }
-    if args.at.is_some() && args.fork.is_none() {
-        return Err("--at requires --fork".to_string());
-    }
-    if args.entry.is_some() && args.fork.is_none() {
-        return Err("--entry requires --fork".to_string());
-    }
+    validate_args(&args, &loaded_config)?;
     if args.tree {
         if args.fork.is_some() {
             return Err("--tree cannot be used with --fork".to_string());
@@ -199,25 +147,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
     let provider = build_provider(&args, &settings, auth_mode, api_key_helper.as_deref())?;
     let provider_slot = ProviderSlot::new(provider);
     let provider: Arc<dyn Provider> = Arc::new(provider_slot.clone());
-    let rules = RuleStore::load_default(&cwd);
-    for raw in &args.allow {
-        rules
-            .add_user(RuleEffect::Allow, raw.clone())
-            .map_err(|error| format!("--allow: {error}"))?;
-    }
-    for raw in &args.ask {
-        rules
-            .add_user(RuleEffect::Ask, raw.clone())
-            .map_err(|error| format!("--ask: {error}"))?;
-    }
-    for raw in &args.deny {
-        rules
-            .add_user(RuleEffect::Deny, raw.clone())
-            .map_err(|error| format!("--deny: {error}"))?;
-    }
-    for warning in rules.warnings() {
-        eprintln!("tcode: permissions: {warning}");
-    }
+    let rules = load_rules(&args, &cwd)?;
     let offline = settings.kind == "mock" || args.replay.is_some() || args.record.is_some();
     let reviewer_enabled = args.auto || (args.tui && !args.yes && !args.plan);
     let reviewer: Option<Arc<dyn ActionReviewer>> =
@@ -416,4 +346,84 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         .clone()
         .map(|objective| (objective, args.goal_budget));
     print_mode(setup, prompt, args.json, attachments, goal).await
+}
+
+fn validate_args(args: &Args, loaded_config: &LoadedConfig) -> Result<(), String> {
+    if args.tui && args.print.is_some() {
+        return Err("--tui and --print cannot be used together".to_string());
+    }
+    if args.goal.is_some() && args.print.is_none() && !args.tui {
+        return Err("--goal requires --tui or -p/--print".to_string());
+    }
+    if args.goal.is_some() && args.plan {
+        return Err("--goal cannot be used with --plan".to_string());
+    }
+    if let Some(objective) = args.goal.as_deref() {
+        if objective.trim().is_empty() {
+            return Err("--goal objective must not be empty".to_string());
+        }
+    }
+    if args.goal_budget == Some(0) {
+        return Err("--goal-budget must be greater than 0".to_string());
+    }
+    if let (Some(budget), Some(max)) = (args.goal_budget, loaded_config.max_goal_token_budget()) {
+        if budget > max {
+            return Err(format!(
+                "--goal-budget {budget} exceeds max_goal_token_budget {max} in config"
+            ));
+        }
+    }
+    if args.tui && args.json {
+        return Err("--json is not available with --tui".to_string());
+    }
+    if args.print.is_none() && !args.tui && !args.gc && !args.tree && !args.list_models {
+        return Err(
+            "nothing to do: pass -p/--print PROMPT, --tui, --gc, --tree or --list-models"
+                .to_string(),
+        );
+    }
+    if args.session.is_some() && args.resume.is_some() {
+        return Err("--session and --resume cannot be used together".to_string());
+    }
+    if args.continue_session
+        && (args.session.is_some() || args.resume.is_some() || args.fork.is_some())
+    {
+        return Err("--continue cannot be combined with --session, --resume or --fork".to_string());
+    }
+    if args.continue_session && args.no_session {
+        return Err("--continue cannot be combined with --no-session".to_string());
+    }
+    if args.fork.is_some() && args.resume.is_some() {
+        return Err("--fork and --resume cannot be used together".to_string());
+    }
+    if args.at.is_some() && args.fork.is_none() {
+        return Err("--at requires --fork".to_string());
+    }
+    if args.entry.is_some() && args.fork.is_none() {
+        return Err("--entry requires --fork".to_string());
+    }
+    Ok(())
+}
+
+fn load_rules(args: &Args, cwd: &std::path::Path) -> Result<RuleStore, String> {
+    let rules = RuleStore::load_default(cwd);
+    for raw in &args.allow {
+        rules
+            .add_user(RuleEffect::Allow, raw.clone())
+            .map_err(|error| format!("--allow: {error}"))?;
+    }
+    for raw in &args.ask {
+        rules
+            .add_user(RuleEffect::Ask, raw.clone())
+            .map_err(|error| format!("--ask: {error}"))?;
+    }
+    for raw in &args.deny {
+        rules
+            .add_user(RuleEffect::Deny, raw.clone())
+            .map_err(|error| format!("--deny: {error}"))?;
+    }
+    for warning in rules.warnings() {
+        eprintln!("tcode: permissions: {warning}");
+    }
+    Ok(rules)
 }
