@@ -3,9 +3,10 @@
 Small, safe Rust coding agent with a fullscreen TUI, print mode, streaming
 providers, subagents, approvals and an online model catalog.
 
-- Docs: [getting started](docs/getting-started.md), [configuration](docs/configuration.md),
-  [providers and catalog](docs/providers.md), [security](docs/security.md),
-  [extensions](docs/extensions.md), [evaluation](docs/evaluation.md).
+- Docs: [getting started](docs/getting-started.md), [architecture](docs/architecture.md),
+  [configuration](docs/configuration.md), [providers and catalog](docs/providers.md),
+  [security](docs/security.md), [extensions](docs/extensions.md),
+  [evaluation](docs/evaluation.md).
 - Install: `./scripts/install.sh` or the macOS `tcode` launcher below.
 - License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`); changes in
   [CHANGELOG.md](CHANGELOG.md).
