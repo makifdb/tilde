@@ -149,57 +149,7 @@ impl App {
             return;
         }
         if !self.pending_approvals.is_empty() {
-            if let Event::Key(key) = &event {
-                if key.kind == KeyEventKind::Press {
-                    if matches!(map_global_action(key), Some(GlobalAction::CycleMode)) {
-                        self.cycle_mode();
-                        return;
-                    }
-                    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                    if control && key.code == KeyCode::Char('c') {
-                        self.resolve_approval(ApprovalDecision::Deny);
-                        self.handle.abort();
-                        self.state = "aborting";
-                        self.dirty = true;
-                        return;
-                    }
-                    if control || key.modifiers.contains(KeyModifiers::ALT) {
-                        return;
-                    }
-                    match key.code {
-                        KeyCode::Up => self.move_approval(-1),
-                        KeyCode::Down => self.move_approval(1),
-                        KeyCode::Enter => {
-                            if let Some(selected) = self
-                                .pending_approvals
-                                .front()
-                                .map(|pending| pending.selected)
-                            {
-                                self.apply_approval_choice(selected);
-                            }
-                        }
-                        KeyCode::Char('y') | KeyCode::Char('Y') => {
-                            self.apply_approval_choice(ApprovalChoice::AllowOnce)
-                        }
-                        KeyCode::Char('a') => {
-                            self.apply_approval_choice(ApprovalChoice::AllowSession)
-                        }
-                        KeyCode::Char('A') => {
-                            self.apply_approval_choice(ApprovalChoice::AlwaysAllow)
-                        }
-                        KeyCode::Char('n') | KeyCode::Char('N') => {
-                            self.apply_approval_choice(ApprovalChoice::Deny)
-                        }
-                        KeyCode::Esc => {
-                            self.resolve_approval(ApprovalDecision::Deny);
-                            self.handle.abort();
-                            self.state = "aborting";
-                            self.dirty = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            self.handle_pending_approval_input(&event);
             return;
         }
 
@@ -229,260 +179,11 @@ impl App {
                     return;
                 }
 
-                if self.palette.is_some() {
-                    if self
-                        .palette
-                        .as_ref()
-                        .is_some_and(|palette| palette.kind == PaletteKind::Sessions)
-                    {
-                        match key.code {
-                            KeyCode::Char(ch) => {
-                                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                    && !key.modifiers.contains(KeyModifiers::ALT)
-                                {
-                                    let mut query = self
-                                        .palette
-                                        .as_ref()
-                                        .map(Palette::session_query)
-                                        .unwrap_or_default();
-                                    query.push(ch);
-                                    self.update_session_filter(query);
-                                }
-                                return;
-                            }
-                            KeyCode::Backspace => {
-                                let mut query = self
-                                    .palette
-                                    .as_ref()
-                                    .map(Palette::session_query)
-                                    .unwrap_or_default();
-                                query.pop();
-                                self.update_session_filter(query);
-                                return;
-                            }
-                            KeyCode::Delete => {
-                                self.delete_selected_session();
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if self.palette.as_ref().is_some_and(|palette| {
-                        matches!(palette.kind, PaletteKind::Models | PaletteKind::ModelScopes)
-                    }) {
-                        match key.code {
-                            KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if ch == 'u' {
-                                    self.update_model_filter(String::new());
-                                }
-                                return;
-                            }
-                            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                                let mut query = self
-                                    .palette
-                                    .as_ref()
-                                    .map(Palette::model_query)
-                                    .unwrap_or_default();
-                                if !ch.is_control() {
-                                    query.push(ch);
-                                    self.update_model_filter(query);
-                                }
-                                return;
-                            }
-                            KeyCode::Backspace => {
-                                let mut query = self
-                                    .palette
-                                    .as_ref()
-                                    .map(Palette::model_query)
-                                    .unwrap_or_default();
-                                query.pop();
-                                self.update_model_filter(query);
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    match key.code {
-                        KeyCode::Up => {
-                            self.move_palette(-1);
-                            return;
-                        }
-                        KeyCode::Down => {
-                            self.move_palette(1);
-                            return;
-                        }
-                        KeyCode::PageUp => {
-                            let page = self.palette_page_rows() as isize;
-                            self.move_palette_clamped(-page);
-                            return;
-                        }
-                        KeyCode::PageDown => {
-                            let page = self.palette_page_rows() as isize;
-                            self.move_palette_clamped(page);
-                            return;
-                        }
-                        KeyCode::Home => {
-                            let first = self
-                                .palette
-                                .as_ref()
-                                .and_then(|palette| {
-                                    palette.items.iter().position(|item| !item.header)
-                                })
-                                .unwrap_or(0);
-                            self.set_palette_selected(first);
-                            return;
-                        }
-                        KeyCode::End => {
-                            let last = self
-                                .palette
-                                .as_ref()
-                                .and_then(|palette| {
-                                    palette.items.iter().rposition(|item| !item.header)
-                                })
-                                .unwrap_or(0);
-                            self.set_palette_selected(last);
-                            return;
-                        }
-                        KeyCode::Esc => {
-                            let kind = self.palette.as_ref().map(|palette| palette.kind);
-                            let model_query = self
-                                .palette
-                                .as_ref()
-                                .filter(|palette| {
-                                    matches!(
-                                        palette.kind,
-                                        PaletteKind::Models | PaletteKind::ModelScopes
-                                    )
-                                })
-                                .map(Palette::model_query)
-                                .unwrap_or_default();
-                            if !model_query.is_empty() {
-                                self.update_model_filter(String::new());
-                                self.dirty = true;
-                                return;
-                            }
-                            if kind == Some(PaletteKind::Models) {
-                                let preferred = self.model_scope_provider.clone();
-                                self.open_model_palette(preferred.as_deref());
-                            } else if kind == Some(PaletteKind::EditDiffStyles) {
-                                self.open_settings_palette(Some("edit_diff_style"));
-                            } else {
-                                self.palette = None;
-                                if kind != Some(PaletteKind::Files) {
-                                    self.clear_input();
-                                }
-                            }
-                            self.dirty = true;
-                            return;
-                        }
-                        KeyCode::Tab => {
-                            if self
-                                .palette
-                                .as_ref()
-                                .is_some_and(|palette| palette.kind == PaletteKind::Commands)
-                            {
-                                self.complete_command();
-                            } else {
-                                self.select_palette();
-                            }
-                            return;
-                        }
-                        KeyCode::Enter => {
-                            self.select_palette();
-                            return;
-                        }
-                        KeyCode::Char('a') | KeyCode::Char('A')
-                            if self
-                                .palette
-                                .as_ref()
-                                .is_some_and(|palette| palette.kind == PaletteKind::Diff) =>
-                        {
-                            self.accept_selected_hunk();
-                            return;
-                        }
-                        KeyCode::Char('r') | KeyCode::Char('R')
-                            if self
-                                .palette
-                                .as_ref()
-                                .is_some_and(|palette| palette.kind == PaletteKind::Diff) =>
-                        {
-                            self.reject_selected_hunk();
-                            return;
-                        }
-                        _ => {}
-                    }
-                    if matches!(
-                        self.palette.as_ref().map(|palette| palette.kind),
-                        Some(PaletteKind::Settings | PaletteKind::EditDiffStyles)
-                    ) {
-                        return;
-                    }
+                if self.handle_palette_key(&key) {
+                    return;
                 }
 
-                match key.code {
-                    KeyCode::Enter => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !self.transcript_scroll.is_latest()
-                        {
-                            self.jump_to_latest();
-                        } else {
-                            self.submit();
-                        }
-                    }
-                    KeyCode::Backspace => self.delete_backward(),
-                    KeyCode::Delete => self.delete_forward(),
-                    KeyCode::Left => self.move_cursor(-1, 0),
-                    KeyCode::Right => {
-                        if !(self.cursor == self.input.len() && self.complete_command()) {
-                            self.move_cursor(1, 0);
-                        }
-                    }
-                    KeyCode::Up => {
-                        if cursor_on_first_row(&self.input, self.cursor, self.composer_width()) {
-                            self.recall_previous();
-                        } else {
-                            self.move_cursor(0, -1);
-                        }
-                    }
-                    KeyCode::Down => {
-                        if cursor_on_last_row(&self.input, self.cursor, self.composer_width()) {
-                            self.recall_next();
-                        } else {
-                            self.move_cursor(0, 1);
-                        }
-                    }
-                    KeyCode::Home => self.move_cursor_home(),
-                    KeyCode::End => self.move_cursor_end(),
-                    KeyCode::PageUp => {
-                        self.selection = None;
-                        self.transcript_scroll.up(10);
-                        self.dirty = true;
-                    }
-                    KeyCode::PageDown => {
-                        self.selection = None;
-                        self.transcript_scroll.down(10);
-                        self.dirty = true;
-                    }
-                    KeyCode::Esc => {
-                        if !self.transcript_scroll.is_latest() {
-                            self.jump_to_latest();
-                        } else if self.active {
-                            self.handle.abort();
-                            self.state = "aborting";
-                            self.dirty = true;
-                        } else if !self.cancel_shell() {
-                            self.quit = true;
-                        }
-                    }
-                    KeyCode::Char(ch) => {
-                        let plain = key.modifiers == KeyModifiers::NONE
-                            || key.modifiers == KeyModifiers::SHIFT;
-                        if !ch.is_ascii_control() && (plain || is_altgr(key.modifiers)) {
-                            self.insert_char(ch);
-                        }
-                    }
-                    _ => {}
-                }
+                self.handle_composer_key(&key);
             }
             Event::Paste(text) => {
                 let normalized = normalize_paste(&text).into_owned();
@@ -518,6 +219,310 @@ impl App {
                 }
             }
             Event::Mouse(mouse) => self.on_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    fn handle_pending_approval_input(&mut self, event: &Event) {
+        if let Event::Key(key) = &event {
+            if key.kind == KeyEventKind::Press {
+                if matches!(map_global_action(key), Some(GlobalAction::CycleMode)) {
+                    self.cycle_mode();
+                    return;
+                }
+                let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                if control && key.code == KeyCode::Char('c') {
+                    self.resolve_approval(ApprovalDecision::Deny);
+                    self.handle.abort();
+                    self.state = "aborting";
+                    self.dirty = true;
+                    return;
+                }
+                if control || key.modifiers.contains(KeyModifiers::ALT) {
+                    return;
+                }
+                match key.code {
+                    KeyCode::Up => self.move_approval(-1),
+                    KeyCode::Down => self.move_approval(1),
+                    KeyCode::Enter => {
+                        if let Some(selected) = self
+                            .pending_approvals
+                            .front()
+                            .map(|pending| pending.selected)
+                        {
+                            self.apply_approval_choice(selected);
+                        }
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.apply_approval_choice(ApprovalChoice::AllowOnce)
+                    }
+                    KeyCode::Char('a') => self.apply_approval_choice(ApprovalChoice::AllowSession),
+                    KeyCode::Char('A') => self.apply_approval_choice(ApprovalChoice::AlwaysAllow),
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.apply_approval_choice(ApprovalChoice::Deny)
+                    }
+                    KeyCode::Esc => {
+                        self.resolve_approval(ApprovalDecision::Deny);
+                        self.handle.abort();
+                        self.state = "aborting";
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_palette_key(&mut self, key: &KeyEvent) -> bool {
+        if self.palette.is_none() {
+            return false;
+        }
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.kind == PaletteKind::Sessions)
+        {
+            match key.code {
+                KeyCode::Char(ch) => {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                    {
+                        let mut query = self
+                            .palette
+                            .as_ref()
+                            .map(Palette::session_query)
+                            .unwrap_or_default();
+                        query.push(ch);
+                        self.update_session_filter(query);
+                    }
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let mut query = self
+                        .palette
+                        .as_ref()
+                        .map(Palette::session_query)
+                        .unwrap_or_default();
+                    query.pop();
+                    self.update_session_filter(query);
+                    return true;
+                }
+                KeyCode::Delete => {
+                    self.delete_selected_session();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.palette.as_ref().is_some_and(|palette| {
+            matches!(palette.kind, PaletteKind::Models | PaletteKind::ModelScopes)
+        }) {
+            match key.code {
+                KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if ch == 'u' {
+                        self.update_model_filter(String::new());
+                    }
+                    return true;
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    let mut query = self
+                        .palette
+                        .as_ref()
+                        .map(Palette::model_query)
+                        .unwrap_or_default();
+                    if !ch.is_control() {
+                        query.push(ch);
+                        self.update_model_filter(query);
+                    }
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let mut query = self
+                        .palette
+                        .as_ref()
+                        .map(Palette::model_query)
+                        .unwrap_or_default();
+                    query.pop();
+                    self.update_model_filter(query);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Up => {
+                self.move_palette(-1);
+                return true;
+            }
+            KeyCode::Down => {
+                self.move_palette(1);
+                return true;
+            }
+            KeyCode::PageUp => {
+                let page = self.palette_page_rows() as isize;
+                self.move_palette_clamped(-page);
+                return true;
+            }
+            KeyCode::PageDown => {
+                let page = self.palette_page_rows() as isize;
+                self.move_palette_clamped(page);
+                return true;
+            }
+            KeyCode::Home => {
+                let first = self
+                    .palette
+                    .as_ref()
+                    .and_then(|palette| palette.items.iter().position(|item| !item.header))
+                    .unwrap_or(0);
+                self.set_palette_selected(first);
+                return true;
+            }
+            KeyCode::End => {
+                let last = self
+                    .palette
+                    .as_ref()
+                    .and_then(|palette| palette.items.iter().rposition(|item| !item.header))
+                    .unwrap_or(0);
+                self.set_palette_selected(last);
+                return true;
+            }
+            KeyCode::Esc => {
+                let kind = self.palette.as_ref().map(|palette| palette.kind);
+                let model_query = self
+                    .palette
+                    .as_ref()
+                    .filter(|palette| {
+                        matches!(palette.kind, PaletteKind::Models | PaletteKind::ModelScopes)
+                    })
+                    .map(Palette::model_query)
+                    .unwrap_or_default();
+                if !model_query.is_empty() {
+                    self.update_model_filter(String::new());
+                    self.dirty = true;
+                    return true;
+                }
+                if kind == Some(PaletteKind::Models) {
+                    let preferred = self.model_scope_provider.clone();
+                    self.open_model_palette(preferred.as_deref());
+                } else if kind == Some(PaletteKind::EditDiffStyles) {
+                    self.open_settings_palette(Some("edit_diff_style"));
+                } else {
+                    self.palette = None;
+                    if kind != Some(PaletteKind::Files) {
+                        self.clear_input();
+                    }
+                }
+                self.dirty = true;
+                return true;
+            }
+            KeyCode::Tab => {
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.kind == PaletteKind::Commands)
+                {
+                    self.complete_command();
+                } else {
+                    self.select_palette();
+                }
+                return true;
+            }
+            KeyCode::Enter => {
+                self.select_palette();
+                return true;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.kind == PaletteKind::Diff) =>
+            {
+                self.accept_selected_hunk();
+                return true;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.kind == PaletteKind::Diff) =>
+            {
+                self.reject_selected_hunk();
+                return true;
+            }
+            _ => {}
+        }
+        if matches!(
+            self.palette.as_ref().map(|palette| palette.kind),
+            Some(PaletteKind::Settings | PaletteKind::EditDiffStyles)
+        ) {
+            return true;
+        }
+        false
+    }
+
+    fn handle_composer_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !self.transcript_scroll.is_latest()
+                {
+                    self.jump_to_latest();
+                } else {
+                    self.submit();
+                }
+            }
+            KeyCode::Backspace => self.delete_backward(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left => self.move_cursor(-1, 0),
+            KeyCode::Right => {
+                if !(self.cursor == self.input.len() && self.complete_command()) {
+                    self.move_cursor(1, 0);
+                }
+            }
+            KeyCode::Up => {
+                if cursor_on_first_row(&self.input, self.cursor, self.composer_width()) {
+                    self.recall_previous();
+                } else {
+                    self.move_cursor(0, -1);
+                }
+            }
+            KeyCode::Down => {
+                if cursor_on_last_row(&self.input, self.cursor, self.composer_width()) {
+                    self.recall_next();
+                } else {
+                    self.move_cursor(0, 1);
+                }
+            }
+            KeyCode::Home => self.move_cursor_home(),
+            KeyCode::End => self.move_cursor_end(),
+            KeyCode::PageUp => {
+                self.selection = None;
+                self.transcript_scroll.up(10);
+                self.dirty = true;
+            }
+            KeyCode::PageDown => {
+                self.selection = None;
+                self.transcript_scroll.down(10);
+                self.dirty = true;
+            }
+            KeyCode::Esc => {
+                if !self.transcript_scroll.is_latest() {
+                    self.jump_to_latest();
+                } else if self.active {
+                    self.handle.abort();
+                    self.state = "aborting";
+                    self.dirty = true;
+                } else if !self.cancel_shell() {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char(ch) => {
+                let plain =
+                    key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+                if !ch.is_ascii_control() && (plain || is_altgr(key.modifiers)) {
+                    self.insert_char(ch);
+                }
+            }
             _ => {}
         }
     }
