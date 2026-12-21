@@ -73,7 +73,8 @@ module declarations. Behaviour is split by concern:
   and git status/diff helpers.
 
 `impl App` blocks may live in several modules; methods shared across modules are
-`pub(crate)`.
+`pub(crate)`. Tests live in `tests.rs` (shared helpers) with per-domain modules
+under `tests/`.
 
 ## Boundaries
 
