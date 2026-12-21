@@ -752,208 +752,212 @@ impl App {
             } else {
                 self.pending_row_areas.clear();
             }
-            if self.auth_modal.is_some() {
-                let spinner = self.spinner_icon();
-                if let Some(modal) = &self.auth_modal {
-                    render_auth_modal(frame, transcript_area, modal, spinner);
-                }
-            } else if let Some(pending) = self.pending_approvals.front() {
-                render_permission_modal(
-                    frame,
-                    transcript_area,
-                    &pending.prompt.request,
-                    pending.selected,
-                );
-            } else if let Some(modal) = self.plan_modal.clone() {
-                render_plan_modal(frame, transcript_area, &modal);
-            } else if let Some(modal) = self.tasks_modal.clone() {
-                let entries = self.tasks.list();
-                let steps = modal.detail.and_then(|id| self.tasks.steps(id));
-                let spinner = self.spinner_icon().to_string();
-                render_tasks_modal(
-                    frame,
-                    transcript_area,
-                    &modal,
-                    &entries,
-                    steps.as_deref(),
-                    &spinner,
-                );
-            } else if let Some(modal) = self.usage_modal.clone() {
-                let lines =
-                    self.usage_modal_lines(transcript_area.width.saturating_sub(2).max(1) as usize);
-                render_usage_modal(frame, transcript_area, &modal, &lines);
-            } else if self.btw_modal.is_some() {
-                let spinner = self.spinner_icon().to_string();
-                let expanded = self.expanded_tools;
-                let verbosity = self.tool_verbosity;
-                let show_reasoning = self.show_reasoning;
-                let edit_diff_style = self.edit_diff_style;
-                let selection = self.btw_modal.as_ref().and_then(|modal| modal.selection);
-                let modal_id = self.btw_modal.as_ref().map(|modal| modal.id);
-                let mut near_top = false;
-                let mut placeholder_visible = false;
-                if let Some(modal) = self.btw_modal.as_mut() {
-                    let (
-                        body_area,
-                        screen_rows,
-                        modal_near_top,
-                        modal_placeholder_visible,
-                        budget_changed,
-                    ) = render_btw_modal(
-                        frame,
-                        transcript_area,
-                        modal,
-                        &spinner,
-                        expanded,
-                        verbosity,
-                        show_reasoning,
-                        edit_diff_style,
-                    );
-                    near_top = modal_near_top;
-                    placeholder_visible = modal_placeholder_visible;
-                    self.btw_body_area = body_area;
-                    self.btw_screen_rows = screen_rows;
-                    paint_selection(frame, body_area, selection);
-                    if budget_changed {
-                        self.dirty = true;
-                    }
-                }
-                if let Some(id) = modal_id {
-                    self.maybe_request_btw_history(id, near_top);
-                    self.maybe_request_btw_newer_history(id, placeholder_visible);
-                }
-            } else if self.shell_modal.is_some() {
-                let spinner = self.spinner_icon().to_string();
-                let selection = self.shell_modal.as_ref().and_then(|modal| modal.selection);
-                if let Some(modal) = self.shell_modal.as_mut() {
-                    let (body_area, screen_rows) =
-                        render_shell_modal(frame, transcript_area, modal, &spinner);
-                    modal.body_area = body_area;
-                    modal.screen_rows = screen_rows;
-                    paint_selection(frame, body_area, selection);
-                }
-            } else if let Some(palette) = self.palette.as_mut() {
-                let preview_rows = palette_preview_rows(
-                    palette.kind,
-                    transcript_area.width,
-                    transcript_area.height,
-                );
-                let height = palette_window_height(
-                    palette.items.len(),
-                    transcript_area.height,
-                    preview_rows,
-                );
-                let palette_area = Rect::new(
-                    transcript_area.x,
-                    transcript_area.y + transcript_area.height.saturating_sub(height),
-                    transcript_area.width,
-                    height,
-                );
-                let preview_style = (palette.kind == PaletteKind::EditDiffStyles)
-                    .then(|| palette.items.get(palette.selected))
-                    .flatten()
-                    .and_then(|item| EditDiffStyle::parse(&item.value));
-                if let Some(style) = preview_style {
-                    render_diff_style_preview(frame, transcript_area, palette_area, style);
-                }
-                frame.render_widget(Clear, palette_area);
-                render_palette(frame, palette_area, palette);
-            }
+            self.render_overlays(frame, transcript_area);
 
-            let icon = self.status_icon();
-            let chip = self.status_model_chip();
-            let base_width =
-                UnicodeWidthStr::width(chip.as_str()) + 1 + UnicodeWidthStr::width(icon);
-            // Reserve room for the follow hint so the status line never pushes it
-            // off the right edge while the reader is scrolled away.
-            let hint_reserve = if self.toast.is_none() && self.transcript_scroll.is_scrolled_away()
-            {
-                self.follow_hint_label(status_area.width)
-                    .map(|label| UnicodeWidthStr::width(label) + 1)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let mut segments = self.status_segments();
-            let state = fit_status_segments(
-                &mut segments,
-                usize::from(status_area.width).saturating_sub(base_width + hint_reserve),
+            self.render_status_bar(frame, status_area);
+
+            self.render_footer(frame, area, composer_area);
+        }
+    }
+
+    fn render_overlays(&mut self, frame: &mut Frame, transcript_area: Rect) {
+        if self.auth_modal.is_some() {
+            let spinner = self.spinner_icon();
+            if let Some(modal) = &self.auth_modal {
+                render_auth_modal(frame, transcript_area, modal, spinner);
+            }
+        } else if let Some(pending) = self.pending_approvals.front() {
+            render_permission_modal(
+                frame,
+                transcript_area,
+                &pending.prompt.request,
+                pending.selected,
             );
-            let status_width = base_width + UnicodeWidthStr::width(state.as_str());
-            let status = Line::from(vec![
-                Span::styled(chip, theme::selected()),
-                Span::raw(" "),
-                Span::styled(icon, self.status_icon_style()),
-                Span::styled(state, theme::muted()),
-            ]);
-            frame.render_widget(Paragraph::new(status), status_area);
-            render_toast(frame, status_area, self.toast.as_ref());
-            self.follow_hint_area = Rect::new(0, 0, 0, 0);
-            if self.toast.is_none() && self.transcript_scroll.is_scrolled_away() {
-                let available = status_area
-                    .width
-                    .saturating_sub((status_width as u16).saturating_add(1));
-                if let Some(hint) = self.follow_hint_label(available) {
-                    let hint_width = UnicodeWidthStr::width(hint) as u16;
-                    self.follow_hint_area = Rect::new(
-                        status_area.right().saturating_sub(hint_width),
-                        status_area.y,
-                        hint_width,
-                        status_area.height,
-                    );
-                    let hovered = self
-                        .follow_hint_pointer
-                        .is_some_and(|point| self.follow_hint_contains(point.x, point.y));
-                    let style = if hovered || self.follow_hint_pressed {
-                        theme::selected_warn().add_modifier(Modifier::BOLD)
-                    } else {
-                        theme::warn()
-                    };
-                    frame.render_widget(
-                        Paragraph::new(Line::from(Span::styled(hint, style)))
-                            .alignment(Alignment::Right),
-                        status_area,
-                    );
+        } else if let Some(modal) = self.plan_modal.clone() {
+            render_plan_modal(frame, transcript_area, &modal);
+        } else if let Some(modal) = self.tasks_modal.clone() {
+            let entries = self.tasks.list();
+            let steps = modal.detail.and_then(|id| self.tasks.steps(id));
+            let spinner = self.spinner_icon().to_string();
+            render_tasks_modal(
+                frame,
+                transcript_area,
+                &modal,
+                &entries,
+                steps.as_deref(),
+                &spinner,
+            );
+        } else if let Some(modal) = self.usage_modal.clone() {
+            let lines =
+                self.usage_modal_lines(transcript_area.width.saturating_sub(2).max(1) as usize);
+            render_usage_modal(frame, transcript_area, &modal, &lines);
+        } else if self.btw_modal.is_some() {
+            let spinner = self.spinner_icon().to_string();
+            let expanded = self.expanded_tools;
+            let verbosity = self.tool_verbosity;
+            let show_reasoning = self.show_reasoning;
+            let edit_diff_style = self.edit_diff_style;
+            let selection = self.btw_modal.as_ref().and_then(|modal| modal.selection);
+            let modal_id = self.btw_modal.as_ref().map(|modal| modal.id);
+            let mut near_top = false;
+            let mut placeholder_visible = false;
+            if let Some(modal) = self.btw_modal.as_mut() {
+                let (
+                    body_area,
+                    screen_rows,
+                    modal_near_top,
+                    modal_placeholder_visible,
+                    budget_changed,
+                ) = render_btw_modal(
+                    frame,
+                    transcript_area,
+                    modal,
+                    &spinner,
+                    expanded,
+                    verbosity,
+                    show_reasoning,
+                    edit_diff_style,
+                );
+                near_top = modal_near_top;
+                placeholder_visible = modal_placeholder_visible;
+                self.btw_body_area = body_area;
+                self.btw_screen_rows = screen_rows;
+                paint_selection(frame, body_area, selection);
+                if budget_changed {
+                    self.dirty = true;
                 }
             }
-            if self.follow_hint_area.width == 0 {
-                self.follow_hint_pressed = false;
+            if let Some(id) = modal_id {
+                self.maybe_request_btw_history(id, near_top);
+                self.maybe_request_btw_newer_history(id, placeholder_visible);
             }
+        } else if self.shell_modal.is_some() {
+            let spinner = self.spinner_icon().to_string();
+            let selection = self.shell_modal.as_ref().and_then(|modal| modal.selection);
+            if let Some(modal) = self.shell_modal.as_mut() {
+                let (body_area, screen_rows) =
+                    render_shell_modal(frame, transcript_area, modal, &spinner);
+                modal.body_area = body_area;
+                modal.screen_rows = screen_rows;
+                paint_selection(frame, body_area, selection);
+            }
+        } else if let Some(palette) = self.palette.as_mut() {
+            let preview_rows =
+                palette_preview_rows(palette.kind, transcript_area.width, transcript_area.height);
+            let height =
+                palette_window_height(palette.items.len(), transcript_area.height, preview_rows);
+            let palette_area = Rect::new(
+                transcript_area.x,
+                transcript_area.y + transcript_area.height.saturating_sub(height),
+                transcript_area.width,
+                height,
+            );
+            let preview_style = (palette.kind == PaletteKind::EditDiffStyles)
+                .then(|| palette.items.get(palette.selected))
+                .flatten()
+                .and_then(|item| EditDiffStyle::parse(&item.value));
+            if let Some(style) = preview_style {
+                render_diff_style_preview(frame, transcript_area, palette_area, style);
+            }
+            frame.render_widget(Clear, palette_area);
+            render_palette(frame, palette_area, palette);
+        }
+    }
 
-            if self.auth_modal.is_some() {
-                self.render_auth_footer(frame, composer_area);
-            } else if !self.pending_approvals.is_empty() {
-                render_modal_footer(
-                    frame,
-                    composer_area,
-                    " permission modal — Esc denies and cancels the run",
+    fn render_status_bar(&mut self, frame: &mut Frame, status_area: Rect) {
+        let icon = self.status_icon();
+        let chip = self.status_model_chip();
+        let base_width = UnicodeWidthStr::width(chip.as_str()) + 1 + UnicodeWidthStr::width(icon);
+        // Reserve room for the follow hint so the status line never pushes it
+        // off the right edge while the reader is scrolled away.
+        let hint_reserve = if self.toast.is_none() && self.transcript_scroll.is_scrolled_away() {
+            self.follow_hint_label(status_area.width)
+                .map(|label| UnicodeWidthStr::width(label) + 1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut segments = self.status_segments();
+        let state = fit_status_segments(
+            &mut segments,
+            usize::from(status_area.width).saturating_sub(base_width + hint_reserve),
+        );
+        let status_width = base_width + UnicodeWidthStr::width(state.as_str());
+        let status = Line::from(vec![
+            Span::styled(chip, theme::selected()),
+            Span::raw(" "),
+            Span::styled(icon, self.status_icon_style()),
+            Span::styled(state, theme::muted()),
+        ]);
+        frame.render_widget(Paragraph::new(status), status_area);
+        render_toast(frame, status_area, self.toast.as_ref());
+        self.follow_hint_area = Rect::new(0, 0, 0, 0);
+        if self.toast.is_none() && self.transcript_scroll.is_scrolled_away() {
+            let available = status_area
+                .width
+                .saturating_sub((status_width as u16).saturating_add(1));
+            if let Some(hint) = self.follow_hint_label(available) {
+                let hint_width = UnicodeWidthStr::width(hint) as u16;
+                self.follow_hint_area = Rect::new(
+                    status_area.right().saturating_sub(hint_width),
+                    status_area.y,
+                    hint_width,
+                    status_area.height,
                 );
-            } else if let Some(modal) = &self.plan_modal {
-                let footer = plan_modal_footer(modal);
-                render_modal_footer(frame, composer_area, &footer);
-            } else if let Some(modal) = &self.tasks_modal {
-                let footer = task_modal_footer(modal);
-                render_modal_footer(frame, composer_area, &footer);
-            } else if self.usage_modal.is_some() {
-                render_modal_footer(frame, composer_area, usage_modal_footer());
-            } else if let Some(modal) = &self.btw_modal {
-                let footer = btw_modal_footer(modal);
-                render_modal_footer(frame, composer_area, &footer);
-            } else if let Some(modal) = &self.shell_modal {
-                let footer = shell_modal_footer(modal);
-                render_modal_footer(frame, composer_area, &footer);
-            } else {
-                self.render_composer(frame, composer_area);
-                self.place_composer_cursor(frame, composer_area, area);
+                let hovered = self
+                    .follow_hint_pointer
+                    .is_some_and(|point| self.follow_hint_contains(point.x, point.y));
+                let style = if hovered || self.follow_hint_pressed {
+                    theme::selected_warn().add_modifier(Modifier::BOLD)
+                } else {
+                    theme::warn()
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(hint, style)))
+                        .alignment(Alignment::Right),
+                    status_area,
+                );
             }
-            if self.tasks_modal.is_none()
-                && self.plan_modal.is_none()
-                && self.usage_modal.is_none()
-                && self.btw_modal.is_none()
-                && self.shell_modal.is_none()
-            {
-                paint_selection(frame, self.transcript_area, self.selection);
-            }
+        }
+        if self.follow_hint_area.width == 0 {
+            self.follow_hint_pressed = false;
+        }
+    }
+
+    fn render_footer(&mut self, frame: &mut Frame, area: Rect, composer_area: Rect) {
+        if self.auth_modal.is_some() {
+            self.render_auth_footer(frame, composer_area);
+        } else if !self.pending_approvals.is_empty() {
+            render_modal_footer(
+                frame,
+                composer_area,
+                " permission modal — Esc denies and cancels the run",
+            );
+        } else if let Some(modal) = &self.plan_modal {
+            let footer = plan_modal_footer(modal);
+            render_modal_footer(frame, composer_area, &footer);
+        } else if let Some(modal) = &self.tasks_modal {
+            let footer = task_modal_footer(modal);
+            render_modal_footer(frame, composer_area, &footer);
+        } else if self.usage_modal.is_some() {
+            render_modal_footer(frame, composer_area, usage_modal_footer());
+        } else if let Some(modal) = &self.btw_modal {
+            let footer = btw_modal_footer(modal);
+            render_modal_footer(frame, composer_area, &footer);
+        } else if let Some(modal) = &self.shell_modal {
+            let footer = shell_modal_footer(modal);
+            render_modal_footer(frame, composer_area, &footer);
+        } else {
+            self.render_composer(frame, composer_area);
+            self.place_composer_cursor(frame, composer_area, area);
+        }
+        if self.tasks_modal.is_none()
+            && self.plan_modal.is_none()
+            && self.usage_modal.is_none()
+            && self.btw_modal.is_none()
+            && self.shell_modal.is_none()
+        {
+            paint_selection(frame, self.transcript_area, self.selection);
         }
     }
 
