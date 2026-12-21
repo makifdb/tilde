@@ -76,6 +76,14 @@ module declarations. Behaviour is split by concern:
 `pub(crate)`. Tests live in `tests.rs` (shared helpers) with per-domain modules
 under `tests/`.
 
+### `tcode-cli`
+
+`main.rs` keeps `main()` and module wiring. The implementation lives in
+`args.rs` (clap definitions), `approvers.rs` (restricted and auto-review
+approvers), `provider_setup.rs`, `subcommands.rs` (`mcp` and `sessions`),
+`setup.rs`, `print_mode.rs`, `run.rs`, `auth_cmd.rs` (auth subcommand) and
+`tests.rs`.
+
 ## Boundaries
 
 - `tcode-core` is the only crate every other crate may depend on.
