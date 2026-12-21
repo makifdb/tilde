@@ -1016,33 +1016,67 @@ fn is_scratch_target(path: &Path, cwd: &Path) -> bool {
     )
 }
 
-fn check_destructive_target(raw: &str, unknown: bool, cwd: &Path, reasons: &mut Vec<String>) {
+fn check_destructive_target(
+    raw: &str,
+    unknown: bool,
+    overwrite_redirect: bool,
+    cwd: &Path,
+    reasons: &mut Vec<String>,
+) {
     if raw.is_empty() || raw == "/dev/null" {
         return;
     }
     if unknown || raw.contains(['$', '`', '*', '?']) {
-        reasons.push(format!(
-            "target `{raw}` contains a glob or runtime expansion, so its blast radius is unknown"
-        ));
+        if !expansion_prefix_is_scratch(raw, cwd) {
+            reasons.push(format!(
+                "target `{raw}` contains a glob or runtime expansion, so its blast radius is unknown"
+            ));
+        }
         return;
     }
     let resolved = resolve_destructive_target(raw, cwd);
-    if !is_scratch_target(&resolved, cwd) {
-        let display = resolved.display().to_string();
-        if display == cwd.display().to_string() {
-            reasons.push(format!(
-                "destructive operation targets the working directory `{raw}`"
-            ));
-        } else {
-            reasons.push(format!(
-                "destructive operation targets `{raw}` (`{display}`), outside temp/build scratch paths"
-            ));
-        }
+    if is_scratch_target(&resolved, cwd) {
+        return;
+    }
+    if overwrite_redirect && std::fs::symlink_metadata(&resolved).is_err() {
+        // Redirecting into a path that does not exist yet creates it; nothing is overwritten.
+        return;
+    }
+    let display = resolved.display().to_string();
+    if display == cwd.display().to_string() {
+        reasons.push(format!(
+            "destructive operation targets the working directory `{raw}`"
+        ));
+    } else {
+        reasons.push(format!(
+            "destructive operation targets `{raw}` (`{display}`), outside temp/build scratch paths"
+        ));
     }
 }
 
+/// A target with a runtime expansion or glob is still safe when the static
+/// directory prefix before it stays inside a scratch root.
+fn expansion_prefix_is_scratch(raw: &str, cwd: &Path) -> bool {
+    let Some(index) = raw.find(['$', '`', '*', '?']) else {
+        return false;
+    };
+    let prefix = &raw[..index];
+    let Some(slash) = prefix.rfind('/') else {
+        return false;
+    };
+    let directory = &prefix[..slash + 1];
+    if directory.is_empty() {
+        return false;
+    }
+    is_scratch_target(&resolve_destructive_target(directory, cwd), cwd)
+}
+
 enum DestructiveOp {
-    Target { raw: String, unknown: bool },
+    Target {
+        raw: String,
+        unknown: bool,
+        overwrite_redirect: bool,
+    },
     Reason(String),
 }
 
@@ -1051,8 +1085,12 @@ fn collect_destructive_reasons(command: &str, cwd: &Path, reasons: &mut Vec<Stri
     collect_destructive_ops(command, 0, &mut ops);
     for op in ops {
         match op {
-            DestructiveOp::Target { raw, unknown } => {
-                check_destructive_target(&raw, unknown, cwd, reasons);
+            DestructiveOp::Target {
+                raw,
+                unknown,
+                overwrite_redirect,
+            } => {
+                check_destructive_target(&raw, unknown, overwrite_redirect, cwd, reasons);
             }
             DestructiveOp::Reason(reason) => reasons.push(reason),
         }
@@ -1079,7 +1117,11 @@ fn walk_destructive(node: Node<'_>, source: &str, depth: usize, ops: &mut Vec<De
         "command" => analyze_destructive_command(node, source, depth, ops),
         "file_redirect" => {
             if let Some((raw, unknown)) = overwrite_redirect_target(node, source) {
-                ops.push(DestructiveOp::Target { raw, unknown });
+                ops.push(DestructiveOp::Target {
+                    raw,
+                    unknown,
+                    overwrite_redirect: true,
+                });
             }
         }
         "heredoc_redirect" => {
@@ -1139,6 +1181,7 @@ fn analyze_destructive_command(
                 ops.push(DestructiveOp::Target {
                     raw: target.text.clone(),
                     unknown: target.glob || target.expansion,
+                    overwrite_redirect: false,
                 });
             }
         }
@@ -1150,7 +1193,11 @@ fn analyze_destructive_command(
                     Some(word) => (word.text.clone(), word.glob || word.expansion),
                     None => (".".to_string(), false),
                 };
-                ops.push(DestructiveOp::Target { raw, unknown });
+                ops.push(DestructiveOp::Target {
+                    raw,
+                    unknown,
+                    overwrite_redirect: false,
+                });
             }
         }
         "dd" => {
@@ -1159,6 +1206,7 @@ fn analyze_destructive_command(
                     ops.push(DestructiveOp::Target {
                         raw: target.to_string(),
                         unknown: word.glob || word.expansion,
+                        overwrite_redirect: false,
                     });
                 }
             }
@@ -1193,6 +1241,7 @@ fn analyze_destructive_command(
                         ops.push(DestructiveOp::Target {
                             raw: target.text.clone(),
                             unknown: target.glob || target.expansion,
+                            overwrite_redirect: false,
                         });
                     }
                 }
@@ -1232,6 +1281,7 @@ fn analyze_destructive_command(
                 ops.push(DestructiveOp::Target {
                     raw: target.text.clone(),
                     unknown: target.glob || target.expansion,
+                    overwrite_redirect: false,
                 });
             }
         }
@@ -2308,7 +2358,23 @@ mod tests {
         assert!(reflection_prompt("rm -f src/main.rs", cwd, None).is_some());
         assert!(reflection_prompt("rm -rf crates/engine", cwd, None).is_some());
         assert!(reflection_prompt("git rm crates/world/src/biome.rs", cwd, None).is_some());
-        assert!(reflection_prompt("echo x > crates/world/src/lib.rs", cwd, None).is_some());
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(reflection_prompt("echo x > Cargo.toml", workspace, None).is_some());
+        // Creating a new file with a redirect overwrites nothing.
+        assert!(reflection_prompt(
+            "cat > crates/tideglass/Cargo.toml <<'EOF'\n[package]\nname = \"tideglass\"\nEOF",
+            workspace,
+            None
+        )
+        .is_none());
+        // Runtime expansions still need reflection unless their directory is scratch.
+        assert!(reflection_prompt("echo x > src/$NAME", cwd, None).is_some());
+        assert!(reflection_prompt(
+            "for key in a b; do ./target/release/run >/tmp/al-test/$key.log 2>&1; done",
+            cwd,
+            None
+        )
+        .is_none());
         assert!(reflection_prompt("rm -f $TARGET", cwd, None).is_some());
         assert!(reflection_prompt("rm -rf", cwd, None).is_some());
         assert!(reflection_prompt("git reset --hard", cwd, None).is_some());
@@ -2363,20 +2429,31 @@ mod tests {
 
     #[test]
     fn real_redirection_and_nested_shells_still_need_reflection() {
-        let cwd = Path::new("/workspace/freeride");
+        // The package directory has a real `src/lib.rs`, so redirecting into it
+        // overwrites existing data while `src/other.rs` would only create a file.
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         for command in [
-            "echo hi > src/main.rs",
-            "cat > src/main.rs <<'EOF'\nfn main() {}\nEOF",
-            "bash -c 'rm -f src/main.rs'",
+            "echo hi > src/lib.rs",
+            "cat > src/lib.rs <<'EOF'\nfn main() {}\nEOF",
+            "bash -c 'rm -f src/lib.rs'",
             "sh -c \"echo hi > src/lib.rs\"",
-            "bash <<'EOF'\nrm -f src/main.rs\nEOF",
-            "bash <<< 'rm -f src/main.rs'",
+            "bash <<'EOF'\nrm -f src/lib.rs\nEOF",
+            "bash <<< 'rm -f src/lib.rs'",
             "find src -name '*.rs' -exec rm -f {} \\;",
             "find . -type d -name __pycache__ -exec rm -r {} +",
         ] {
             assert!(
                 reflection_prompt(command, cwd, None).is_some(),
                 "should trigger reflection: {command}"
+            );
+        }
+        for command in [
+            "echo hi > src/other.rs",
+            "cat > crates/tideglass/src/lib.rs <<'EOF'\npub fn x() {}\nEOF",
+        ] {
+            assert!(
+                reflection_prompt(command, cwd, None).is_none(),
+                "should not trigger reflection for creating a new file: {command}"
             );
         }
         for command in [
