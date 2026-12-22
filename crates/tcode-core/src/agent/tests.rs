@@ -1525,6 +1525,92 @@ fn compaction_tail_is_bounded_by_tokens() {
 }
 
 #[test]
+fn small_window_tail_budget_lands_under_recovery_band() {
+    let small = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 32_000,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    // 32k window: threshold 15616, reserve 16384; the recovery band is below
+    // the reserve, so the tail budget is half the band.
+    assert_eq!(small.compact_threshold_tokens(), 15_616);
+    assert_eq!(small.effective_keep_recent_tokens(), 6_246);
+
+    let medium = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 16_384,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    assert_eq!(medium.compact_threshold_tokens(), 13_107);
+    assert_eq!(medium.effective_keep_recent_tokens(), 8_028);
+
+    // Large windows keep the configured 20k tail unchanged.
+    let large = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 200_000,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    assert_eq!(large.effective_keep_recent_tokens(), 20_000);
+}
+
+#[test]
+fn small_window_compaction_starts_when_oldest_message_crosses_tail_budget() {
+    let messages: Vec<Message> = (0..9)
+        .map(|index| Message::user(format!("m{index} {}", "x".repeat(3_550))))
+        .collect();
+    let agent = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 16_384,
+            ..Default::default()
+        },
+        messages,
+    );
+    // The newest eight messages fit the 8028-token tail budget; the oldest
+    // message pushes the total over it, so compaction keeps that tail instead
+    // of returning None and leaving the session stuck.
+    assert_eq!(agent.effective_keep_recent_tokens(), 8_028);
+    assert_eq!(agent.compaction_start(), Some(1));
+}
+
+#[test]
+fn small_window_summary_budget_is_capped_by_window() {
+    let small = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 16_384,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    // 16k window: reserve is 2457, so the summary is capped at floor(0.8 * reserve).
+    assert_eq!(small.compaction_summary_budget(200_000), 1_965);
+
+    let limited = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 16_384,
+            max_tokens: Some(100),
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    assert_eq!(limited.compaction_summary_budget(200_000), 100);
+
+    let large = compaction_agent(
+        AgentConfig {
+            context_window_tokens: 200_000,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    assert_eq!(large.compaction_summary_budget(200_000), 8_192);
+}
+
+#[test]
 fn zero_token_budget_falls_back_to_the_message_count() {
     let config = AgentConfig {
         keep_recent: 2,

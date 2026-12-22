@@ -45,6 +45,10 @@ const SUMMARY_DISCARDED_PER_TOKEN: usize = 6;
 /// Extra output headroom for thinking modes so reasoning tokens do not
 /// truncate the summary before the configured budget is used.
 const SUMMARY_REASONING_HEADROOM: usize = 4_096;
+/// Hysteresis band under the compaction trigger (same 0.8 factor omp uses).
+/// The kept tail and summary budget are sized so the compacted context can
+/// land under this fraction of the trigger instead of re-firing at once.
+const COMPACTION_RECOVERY_BAND: f32 = 0.8;
 /// Maximum synthetic todo continuations per user run before yielding.
 const MAX_TODO_CONTINUATIONS: u32 = 5;
 /// Longest list of named todos a continuation reminder spells out.
@@ -2511,6 +2515,31 @@ impl Agent {
         self.estimate_calibration = ratio;
     }
 
+    fn compaction_recovery_band_tokens(&self) -> usize {
+        if self.config.context_window_tokens == 0 {
+            return 0;
+        }
+        ((self.compact_threshold_tokens() as f32) * COMPACTION_RECOVERY_BAND) as usize
+    }
+
+    /// Verbatim tail budget. Large windows keep the configured budget; small
+    /// windows shrink it so tail + summary can land inside the recovery band
+    /// under the trigger instead of re-compacting immediately.
+    fn effective_keep_recent_tokens(&self) -> usize {
+        let configured = self.config.keep_recent_tokens;
+        if configured == 0 || self.config.context_window_tokens == 0 {
+            return configured;
+        }
+        let band = self.compaction_recovery_band_tokens();
+        let reserve = crate::config::compact_reserve_tokens(self.config.context_window_tokens);
+        let tail_budget = if band > reserve {
+            band - reserve
+        } else {
+            band / 2
+        };
+        configured.min(tail_budget.max(1))
+    }
+
     fn compaction_summary_budget(&self, discarded_tokens: usize) -> usize {
         let configured = if self.config.compact_summary_tokens > 0 {
             self.config.compact_summary_tokens
@@ -2518,10 +2547,22 @@ impl Agent {
             (discarded_tokens / SUMMARY_DISCARDED_PER_TOKEN)
                 .clamp(SUMMARY_MIN_TOKENS, SUMMARY_MAX_TOKENS)
         };
-        match self.config.max_tokens {
-            Some(limit) => configured.min(limit as usize).max(512),
-            None => configured,
-        }
+        let window_capped = if self.config.context_window_tokens > 0 {
+            let reserve = crate::config::compact_reserve_tokens(self.config.context_window_tokens);
+            let reserve_cap = ((reserve as f32) * COMPACTION_RECOVERY_BAND) as usize;
+            let band_cap = self
+                .compaction_recovery_band_tokens()
+                .saturating_sub(self.effective_keep_recent_tokens())
+                .max(1);
+            configured.min(reserve_cap.max(1)).min(band_cap)
+        } else {
+            configured
+        };
+        let limited = match self.config.max_tokens {
+            Some(limit) => window_capped.min(limit as usize),
+            None => window_capped,
+        };
+        limited.max(1)
     }
 
     fn compact_threshold_tokens(&self) -> usize {
@@ -2578,15 +2619,23 @@ impl Agent {
             .len()
             .saturating_sub(self.config.keep_recent.max(1));
         let mut start = keep_at_least;
-        if self.config.keep_recent_tokens > 0 {
+        let tail_budget = self.effective_keep_recent_tokens();
+        if tail_budget > 0 {
             let mut tokens = 0;
             let mut index = self.messages.len();
+            let mut reached_budget = false;
             for (position, message) in self.messages.iter().enumerate().rev() {
                 tokens += Self::message_tokens(message);
                 index = position;
-                if tokens >= self.config.keep_recent_tokens {
+                if tokens >= tail_budget {
+                    reached_budget = true;
                     break;
                 }
+            }
+            // If the oldest message crosses the budget, keep the rest of the
+            // tail instead of letting start become zero and disabling compaction.
+            if reached_budget && index == 0 {
+                index = 1;
             }
             start = start.min(index);
         }
