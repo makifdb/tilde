@@ -370,6 +370,27 @@ async fn dequeue_restores_queued_prompt_and_attachments_to_composer() {
 }
 
 #[tokio::test]
+async fn undo_restores_the_last_prompt_to_the_composer() {
+    let mut app = offline_test_app().await;
+    app.run_command("/undo");
+    assert!(app.input.is_empty());
+    let attachment = tiny_attachment("shot.png");
+    app.on_event(AgentEvent::PromptRestored {
+        text: "fix the parser".to_string(),
+        attachments: vec![attachment],
+    });
+    app.commit_pending();
+    assert_eq!(app.input, "fix the parser");
+    assert_eq!(app.cursor, app.input.len());
+    assert_eq!(app.draft_attachments.len(), 1);
+    assert!(!app.restored_follow_up);
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.text.contains("restored last message")));
+}
+
+#[tokio::test]
 async fn dequeued_follow_up_submits_as_follow_up_again() {
     let mut app = offline_test_app().await;
     app.on_event(AgentEvent::RunStarted);

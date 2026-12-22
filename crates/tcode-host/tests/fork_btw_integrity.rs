@@ -158,6 +158,24 @@ async fn wait_session_reason(
     }
 }
 
+async fn wait_prompt_restored(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+) -> (String, Vec<AttachmentBlock>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(event) = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("prompt restore event timed out")
+        else {
+            panic!("event channel closed before PromptRestored");
+        };
+        if let AgentEvent::PromptRestored { text, attachments } = event {
+            return (text, attachments);
+        }
+    }
+}
+
 async fn wait_btw_saved(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     id: u64,
@@ -644,6 +662,51 @@ async fn fork_and_rotated_sessions_keep_undo_history() {
     handle.undo();
     let _undo_path = wait_session_reason(&mut events, "undo").await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "zero");
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn undo_restores_the_removed_prompt() {
+    let dir = temp_dir("undo-prompt");
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let context = ToolContext::new_with_blob_dir(&workspace, &[], dir.join("blobs")).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![text_script("done")]));
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        context,
+        None,
+        Vec::new(),
+    );
+
+    handle.prompt("rename the widget");
+    assert_eq!(wait_run_finished(&mut events).await, RunEnd::Completed);
+    handle.undo();
+    let (text, attachments) = wait_prompt_restored(&mut events).await;
+    assert_eq!(text, "rename the widget");
+    assert!(attachments.is_empty());
+
+    handle.undo();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(event) = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("notice event timed out")
+        else {
+            panic!("event channel closed before notice");
+        };
+        match event {
+            AgentEvent::Notice { message } if message == "nothing to undo" => break,
+            AgentEvent::PromptRestored { .. } => panic!("prompt restored with nothing to undo"),
+            _ => {}
+        }
+    }
 
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

@@ -280,6 +280,9 @@ impl App {
             } => {
                 self.on_prompt_dequeued(submission_id, kind, text, attachments);
             }
+            AgentEvent::PromptRestored { text, attachments } => {
+                self.on_prompt_restored(text, attachments);
+            }
             AgentEvent::QueueCleared { submission_ids } => {
                 self.on_queue_cleared(&submission_ids);
             }

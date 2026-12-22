@@ -1269,6 +1269,7 @@ impl App {
             | AgentEvent::SessionAttached { .. }
             | AgentEvent::UserPromptDelivered { .. }
             | AgentEvent::PromptDequeued { .. }
+            | AgentEvent::PromptRestored { .. }
             | AgentEvent::QueueCleared { .. }
             | AgentEvent::Idle => {}
         }

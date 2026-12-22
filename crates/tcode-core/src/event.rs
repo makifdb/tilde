@@ -121,6 +121,13 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentBlock>,
     },
+    /// Emitted after `/undo` removed the last user turn; the UI restores the
+    /// dropped prompt to the composer so it can be edited and resubmitted.
+    PromptRestored {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentBlock>,
+    },
     /// Emitted after `/queue clear` removed queued user submissions.
     QueueCleared {
         #[serde(default)]

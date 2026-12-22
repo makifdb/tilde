@@ -90,7 +90,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/undo",
         category: CommandCategory::Session,
-        summary: "Restore files from the last turn and remove it",
+        summary: "Undo the last turn; restore its message to the input",
         subcommands: &[],
         hidden: false,
     },

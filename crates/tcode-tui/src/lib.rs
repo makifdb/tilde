@@ -1117,6 +1117,27 @@ impl App {
         self.dirty = true;
     }
 
+    /// Puts a prompt removed by `/undo` back into the composer so it can be
+    /// edited and resubmitted.
+    fn on_prompt_restored(&mut self, text: String, attachments: Vec<AttachmentBlock>) {
+        let mut restored = text;
+        if !self.input.is_empty() {
+            if !restored.is_empty() {
+                restored.push_str("\n\n");
+            }
+            restored.push_str(&self.input);
+        }
+        self.input = restored;
+        self.cursor = self.input.len();
+        self.composer_scroll = 0;
+        let mut combined = attachments;
+        combined.extend(std::mem::take(&mut self.draft_attachments));
+        self.draft_attachments = combined;
+        self.restored_follow_up = false;
+        self.show_toast("restored last message".to_string());
+        self.dirty = true;
+    }
+
     fn on_queue_cleared(&mut self, submission_ids: &[u64]) {
         let before = self.pending_inputs.len();
         self.pending_inputs

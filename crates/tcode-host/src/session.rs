@@ -280,6 +280,7 @@ pub(crate) fn handle_undo(
     events: &mpsc::UnboundedSender<AgentEvent>,
     hook: Option<&SessionSwitchHook>,
 ) {
+    let prompt = agent.last_user_prompt();
     if !agent.undo_last_turn() {
         emit_notice(events, "nothing to undo");
         return;
@@ -304,6 +305,12 @@ pub(crate) fn handle_undo(
         );
     }
     emit_session_changed(agent, events, "undo");
+    if let Some(prompt) = prompt {
+        let _ = events.send(AgentEvent::PromptRestored {
+            text: prompt.text,
+            attachments: prompt.attachments,
+        });
+    }
 }
 
 pub(crate) fn handle_leaf(
