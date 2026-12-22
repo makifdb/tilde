@@ -49,6 +49,9 @@ const SUMMARY_REASONING_HEADROOM: usize = 4_096;
 /// The kept tail and summary budget are sized so the compacted context can
 /// land under this fraction of the trigger instead of re-firing at once.
 const COMPACTION_RECOVERY_BAND: f32 = 0.8;
+/// Maximum tokens of recent user messages re-inserted verbatim after
+/// compaction (same budget Codex uses for its retained user messages).
+const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 /// Maximum synthetic todo continuations per user run before yielding.
 const MAX_TODO_CONTINUATIONS: u32 = 5;
 /// Longest list of named todos a continuation reminder spells out.
@@ -2540,6 +2543,58 @@ impl Agent {
         configured.min(tail_budget.max(1))
     }
 
+    fn retained_user_message_budget(&self, discarded_tokens: usize) -> usize {
+        if self.config.context_window_tokens == 0 {
+            return COMPACT_USER_MESSAGE_MAX_TOKENS;
+        }
+        let band = self.compaction_recovery_band_tokens();
+        let tail = self.effective_keep_recent_tokens();
+        let summary = self.compaction_summary_budget(discarded_tokens);
+        band.saturating_sub(tail.saturating_add(summary))
+            .min(COMPACT_USER_MESSAGE_MAX_TOKENS)
+    }
+
+    /// Indices of recent user-authored messages before `cut` to re-insert
+    /// verbatim after compaction, newest first within `budget`, deduplicated
+    /// against the kept tail, returned in chronological order.
+    fn retained_user_message_indices(&self, cut: usize, budget: usize) -> Vec<usize> {
+        if budget == 0 || cut == 0 {
+            return Vec::new();
+        }
+        let mut seen: HashSet<String> = self.messages[cut..]
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.text())
+            .collect();
+        let mut picked = Vec::new();
+        let mut used = 0usize;
+        for index in (0..cut).rev() {
+            let message = &self.messages[index];
+            if message.role != Role::User || message.kind.is_some() {
+                continue;
+            }
+            let text = message.text();
+            if text.starts_with(COMPACTED_SUMMARY_PREFIX) {
+                continue;
+            }
+            if text.trim().is_empty() && message.attachments().next().is_none() {
+                continue;
+            }
+            if seen.contains(&text) {
+                continue;
+            }
+            let tokens = Self::message_tokens(message);
+            if used.saturating_add(tokens) > budget {
+                continue;
+            }
+            used += tokens;
+            seen.insert(text);
+            picked.push(index);
+        }
+        picked.reverse();
+        picked
+    }
+
     fn compaction_summary_budget(&self, discarded_tokens: usize) -> usize {
         let configured = if self.config.compact_summary_tokens > 0 {
             self.config.compact_summary_tokens
@@ -2869,8 +2924,16 @@ impl Agent {
             }
         };
         let summary_message = format!("{COMPACTED_SUMMARY_PREFIX}{summary}");
+        let retained_budget = self.retained_user_message_budget(discarded_tokens);
+        let retained_indices = self.retained_user_message_indices(start, retained_budget);
+        let retained_messages: Vec<Message> = retained_indices
+            .iter()
+            .map(|&index| old[index].clone())
+            .collect();
         if let Some(session) = self.session.as_mut() {
-            if let Err(error) = session.checkpoint(&summary_message, kept_count) {
+            if let Err(error) =
+                session.checkpoint_with_retained(&summary_message, kept_count, &retained_indices)
+            {
                 let notice = format!(
                     "session checkpoint append failed ({}): {error}",
                     session.path().display()
@@ -2885,6 +2948,7 @@ impl Agent {
             MessageKind::CompactionSummary,
             summary_message,
         ));
+        self.messages.extend(retained_messages);
         self.messages.extend(kept);
         // Compaction rewrote history, so the next request starts a new prefix:
         // re-pin the system prompt to the current sections instead of resending

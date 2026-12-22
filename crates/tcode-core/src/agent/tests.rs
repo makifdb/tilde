@@ -1082,6 +1082,46 @@ async fn emergency_compaction_uses_visible_deterministic_fallback() {
         .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })));
 }
 
+#[tokio::test]
+async fn compaction_retains_recent_user_messages_verbatim() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        Arc::new(SummaryBudgetProvider {
+            requests,
+            stop: StopReason::Stop,
+        }),
+        AgentConfig {
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user("first request: keep the API stable"),
+        Message::assistant("working", Default::default(), StopReason::Stop),
+        Message::user("second request: add tests"),
+        Message::assistant("done", Default::default(), StopReason::Stop),
+        Message::user("recent"),
+    ]);
+    assert!(agent.compact_now(&CancellationToken::new()).await);
+    let texts: Vec<String> = agent
+        .messages()
+        .iter()
+        .map(|message| message.text())
+        .collect();
+    assert!(texts[0].starts_with(COMPACTED_SUMMARY_PREFIX), "{texts:?}");
+    assert_eq!(texts[1], "first request: keep the API stable");
+    assert_eq!(texts[2], "second request: add tests");
+    assert_eq!(texts[3], "recent");
+    assert_eq!(agent.messages()[1].role, Role::User);
+    assert_eq!(agent.messages()[1].kind, None);
+}
+
 #[test]
 fn compaction_prompts_guard_untrusted_history() {
     for prompt in [COMPACTION_SYSTEM_PROMPT, COMPACTION_UPDATE_SYSTEM_PROMPT] {
@@ -1409,7 +1449,7 @@ async fn compaction_replays_the_cached_session_prefix() {
         assert_eq!(compact.system, normal.system);
         assert_eq!(compact.tools, normal.tools);
         let history_len = compact.messages.len() - 1;
-        assert_eq!(history_len, 3);
+        assert_eq!(history_len, 5);
         assert_eq!(
             serde_json::to_value(&compact.messages[..history_len]).unwrap(),
             serde_json::to_value(&normal.messages[..history_len]).unwrap()

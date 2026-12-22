@@ -95,6 +95,8 @@ enum SessionRecord {
         summary_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_from: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained_ids: Vec<u64>,
         compacted_len: usize,
     },
     /// Goal snapshot anchored to the active message leaf. `goal: None` clears
@@ -137,11 +139,13 @@ struct EntryMeta {
     line_len: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckpointMeta {
     summary_id: u64,
     #[serde(default)]
     kept_from: Option<u64>,
+    #[serde(default)]
+    retained_ids: Vec<u64>,
     compacted_len: usize,
 }
 
@@ -209,6 +213,9 @@ enum IndexRecord {
         summary_id: u64,
         #[serde(default)]
         kept_from: Option<u64>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        retained_ids: Vec<u64>,
         compacted_len: usize,
     },
     Goal {
@@ -257,7 +264,7 @@ struct TornTail {
     bytes: u64,
 }
 
-const SIDECAR_VERSION: u32 = 8;
+const SIDECAR_VERSION: u32 = 9;
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -845,10 +852,12 @@ fn apply_index_record(
         IndexRecord::Checkpoint {
             summary_id,
             kept_from,
+            retained_ids,
             compacted_len,
         } => scan.checkpoints.push(CheckpointMeta {
             summary_id,
             kept_from,
+            retained_ids,
             compacted_len,
         }),
         IndexRecord::Goal { anchor, goal } => scan.goals.push(GoalMeta { anchor, goal }),
@@ -1802,6 +1811,18 @@ impl Session {
     /// view starts at the summary and keeps the tail beginning at `kept_from`.
     /// The kept entries and the old branch stay untouched in the log.
     pub fn checkpoint(&mut self, summary: &str, kept_len: usize) -> std::io::Result<u64> {
+        self.checkpoint_with_retained(summary, kept_len, &[])
+    }
+
+    /// Like [`Session::checkpoint`], additionally keeping selected messages from
+    /// the summarized prefix verbatim between the summary and the kept tail.
+    /// `retained_indices` are positions in the active branch before compaction.
+    pub fn checkpoint_with_retained(
+        &mut self,
+        summary: &str,
+        kept_len: usize,
+        retained_indices: &[usize],
+    ) -> std::io::Result<u64> {
         let active_ids = match self.leaf {
             Some(leaf) => resolve_branch(leaf, &self.index, &self.checkpoints)
                 .map(|(ids, _)| ids)
@@ -1822,8 +1843,34 @@ impl Session {
                 ),
             ));
         }
+        let kept_start = active_ids.len() - kept_len;
+        let mut retained_ids = Vec::new();
+        for &index in retained_indices {
+            if index >= kept_start {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "retained message index {index} is not before the kept tail (start {kept_start})"
+                    ),
+                ));
+            }
+            let id = active_ids[index];
+            if self
+                .checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.summary_id == id)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot retain a summary message",
+                ));
+            }
+            if !retained_ids.contains(&id) {
+                retained_ids.push(id);
+            }
+        }
         let kept_from = if kept_len > 0 {
-            let id = active_ids[active_ids.len() - kept_len];
+            let id = active_ids[kept_start];
             if self
                 .checkpoints
                 .iter()
@@ -1843,10 +1890,11 @@ impl Session {
             &Message::synthetic_user(MessageKind::CompactionSummary, summary),
             None,
         )?;
-        let compacted_len = kept_len + 1;
+        let compacted_len = kept_len + retained_ids.len() + 1;
         self.append_record(&SessionRecord::Checkpoint {
             summary_id,
             kept_from,
+            retained_ids: retained_ids.clone(),
             compacted_len,
         })?;
         if kept_from.is_none() {
@@ -1856,6 +1904,7 @@ impl Session {
         self.checkpoints.push(CheckpointMeta {
             summary_id,
             kept_from,
+            retained_ids,
             compacted_len,
         });
         self.compaction_boundary = Some(compacted_len);
@@ -2352,8 +2401,11 @@ fn apply_checkpoints(
     for checkpoint in checkpoints.iter().rev() {
         if let Some(kept_from) = checkpoint.kept_from {
             if let Some(position) = physical.iter().position(|id| *id == kept_from) {
-                let mut ids = Vec::with_capacity(physical.len() - position + 1);
+                let mut ids = Vec::with_capacity(
+                    physical.len() - position + 1 + checkpoint.retained_ids.len(),
+                );
                 ids.push(checkpoint.summary_id);
+                ids.extend(checkpoint.retained_ids.iter().copied());
                 ids.extend_from_slice(&physical[position..]);
                 return (ids, Some(checkpoint.compacted_len));
             }
@@ -2361,7 +2413,11 @@ fn apply_checkpoints(
     }
     for checkpoint in checkpoints.iter().rev() {
         if checkpoint.kept_from.is_none() && physical.first() == Some(&checkpoint.summary_id) {
-            return (physical.to_vec(), Some(checkpoint.compacted_len));
+            let mut ids = Vec::with_capacity(physical.len() + checkpoint.retained_ids.len());
+            ids.push(checkpoint.summary_id);
+            ids.extend(checkpoint.retained_ids.iter().copied());
+            ids.extend_from_slice(&physical[1..]);
+            return (ids, Some(checkpoint.compacted_len));
         }
     }
     (physical.to_vec(), None)
@@ -3356,6 +3412,57 @@ mod tests {
         let (_, old_branch) = Session::open_at(&path, 2).unwrap();
         assert_eq!(old_branch.len(), 2);
         assert_eq!(old_branch[0].text(), "one");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn checkpoint_with_retained_messages_survives_reopen_and_resume() {
+        let path = std::env::temp_dir().join(format!(
+            "tcode-session-checkpoint-retained-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(sidecar_path(&path));
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.append(&Message::user("first request")).unwrap();
+        session
+            .append(&Message::assistant(
+                "a1",
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        session.append(&Message::user("second request")).unwrap();
+        session
+            .append(&Message::assistant(
+                "a2",
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        session.append(&Message::user("recent")).unwrap();
+        // Active branch is 0..5; keep the last message (index 4) and retain
+        // the two real user requests from the summarized prefix (0 and 2).
+        session
+            .checkpoint_with_retained("summary", 1, &[0, 2])
+            .unwrap();
+        session.append(&Message::user("after")).unwrap();
+        drop(session);
+
+        let (reopened, messages) = Session::open(&path).unwrap();
+        let texts: Vec<String> = messages.iter().map(|message| message.text()).collect();
+        assert_eq!(
+            texts,
+            [
+                "summary",
+                "first request",
+                "second request",
+                "recent",
+                "after"
+            ]
+        );
+        assert_eq!(reopened.compaction_boundary(), Some(4));
+        drop(reopened);
         let _ = std::fs::remove_file(path);
     }
 
