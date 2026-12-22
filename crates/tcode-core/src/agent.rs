@@ -3068,7 +3068,7 @@ impl Agent {
             self.emit(AgentEvent::ToolStarted {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
-                preview: truncate(&review.summary, 200),
+                preview: tool_preview(&review.summary),
             });
 
             let pre_hook = run_hooks(
@@ -3524,6 +3524,42 @@ fn fill_cancelled(outcomes: &mut [Option<CallOutcome>], calls: &[ToolCall]) {
 
 fn preview_tool_call(_name: &str, args: &serde_json::Value) -> String {
     truncate(&args.to_string(), 160)
+}
+
+const TOOL_PREVIEW_LIMIT: usize = 200;
+const TOOL_PREVIEW_VALUE_LIMIT: usize = 64;
+
+/// Bounds the `ToolStarted` preview. JSON argument summaries are compacted
+/// instead of hard-truncated so UIs can still parse short fields like `path`;
+/// plain-text summaries keep the previous truncation.
+fn tool_preview(summary: &str) -> String {
+    if summary.len() <= TOOL_PREVIEW_LIMIT {
+        return summary.to_string();
+    }
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(summary) else {
+        return truncate(summary, TOOL_PREVIEW_LIMIT);
+    };
+    let mut preview = String::from("{");
+    for (key, value) in object {
+        let value = match value {
+            serde_json::Value::String(text) => {
+                serde_json::Value::String(truncate(&text, TOOL_PREVIEW_VALUE_LIMIT))
+            }
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => continue,
+            value => value,
+        };
+        let entry = format!("{}:{}", serde_json::Value::String(key), value);
+        let separator = usize::from(preview.len() > 1);
+        if preview.len() + separator + entry.len() + 1 > TOOL_PREVIEW_LIMIT {
+            continue;
+        }
+        if separator == 1 {
+            preview.push(',');
+        }
+        preview.push_str(&entry);
+    }
+    preview.push('}');
+    preview
 }
 
 mod summary;

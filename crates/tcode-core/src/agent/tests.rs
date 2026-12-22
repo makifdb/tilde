@@ -4126,6 +4126,49 @@ async fn budget_limited_wrap_up_still_accounts_tokens() {
     assert!(saw_twenty);
 }
 
+#[test]
+fn tool_preview_keeps_json_path_for_large_arguments() {
+    for (name, summary) in [
+        (
+            "edit",
+            json!({
+                "edits": [{"oldText": "old ".repeat(200), "newText": "new ".repeat(200)}],
+                "path": "crates/tcode-tools/src/edit.rs"
+            }),
+        ),
+        (
+            "write",
+            json!({
+                "content": "line\n".repeat(200),
+                "path": "src/main.rs"
+            }),
+        ),
+    ] {
+        let summary = summary.to_string();
+        assert!(summary.len() > TOOL_PREVIEW_LIMIT, "{name}");
+        let preview = tool_preview(&summary);
+        assert!(preview.len() <= TOOL_PREVIEW_LIMIT, "{name}: {preview}");
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert!(value["path"].is_string(), "{name}: {preview}");
+        if name == "edit" {
+            assert!(value.get("edits").is_none(), "{name}: {preview}");
+        } else {
+            let content = value["content"].as_str().unwrap_or_default();
+            assert!(content.ends_with('…'), "{name}: {preview}");
+        }
+    }
+}
+
+#[test]
+fn tool_preview_truncates_plain_text_and_keeps_small_json() {
+    let small = r#"{"path":"src/lib.rs"}"#;
+    assert_eq!(tool_preview(small), small);
+    let command = format!("bash: {}", "echo x && ".repeat(40));
+    let preview = tool_preview(&command);
+    assert!(preview.starts_with("bash: "), "{preview}");
+    assert!(preview.ends_with('…'), "{preview}");
+}
+
 #[tokio::test]
 async fn completed_todos_do_not_trigger_auto_continuation() {
     let calls = Arc::new(AtomicUsize::new(0));
