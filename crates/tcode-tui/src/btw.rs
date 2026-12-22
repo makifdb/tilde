@@ -1119,6 +1119,14 @@ impl App {
                     wrap: false,
                 });
             }
+            AgentEvent::CompactionFailed { reason, message } => {
+                modal.ensure_blank();
+                modal.cells.push(TranscriptCell::Notice {
+                    text: format!("side context compaction failed ({reason}): {message}"),
+                    style: theme::warn(),
+                    wrap: true,
+                });
+            }
             AgentEvent::Usage(usage) | AgentEvent::SubagentUsage(usage) => {
                 modal.usage = add_usage(modal.usage, usage);
             }

@@ -2802,12 +2802,40 @@ impl Agent {
         if cancel.is_cancelled() {
             return false;
         }
-        let summary = match summary_result {
+        let (summary, summary_failure) = match summary_result {
             Ok(Some(summary)) if !summary.trim().is_empty() => {
                 let clean = parse_file_lists(&summary).0;
-                format!("{}{file_lists}", clean.trim_end())
+                (Some(format!("{}{file_lists}", clean.trim_end())), None)
             }
-            _ => fallback,
+            Ok(Some(_)) => (None, Some("compaction summary was empty".to_string())),
+            Ok(None) => (
+                None,
+                Some("compaction summary was truncated or unusable".to_string()),
+            ),
+            Err(error) => (None, Some(format!("compaction summary failed: {error}"))),
+        };
+        let (summary, fallback_used) = match summary {
+            Some(summary) => (summary, false),
+            None => {
+                let failure =
+                    summary_failure.unwrap_or_else(|| "compaction summary failed".to_string());
+                // A failed summary must not silently discard history unless
+                // context pressure makes compaction mandatory. This mirrors
+                // pi and jcode, which keep the original messages when the
+                // summarizer fails outside emergency recovery.
+                if !matches!(reason, "critical" | "overflow") {
+                    let message = format!("{failure}; conversation left unchanged");
+                    self.emit(AgentEvent::CompactionFailed {
+                        reason: reason.to_string(),
+                        message,
+                    });
+                    return false;
+                }
+                self.emit(AgentEvent::Notice {
+                    message: format!("{failure}; using deterministic fallback checkpoint"),
+                });
+                (fallback, true)
+            }
         };
         let summary_message = format!("{COMPACTED_SUMMARY_PREFIX}{summary}");
         let kept_count = self.messages.len().saturating_sub(start);
@@ -2842,9 +2870,13 @@ impl Agent {
         self.publish_messages();
         let tokens_after = self.estimate_tokens();
         if let Some(session) = self.session.as_mut() {
-            if let Err(error) =
-                session.append_compaction(reason, tokens_before, tokens_after, kept_count)
-            {
+            if let Err(error) = session.append_compaction(
+                reason,
+                tokens_before,
+                tokens_after,
+                kept_count,
+                fallback_used,
+            ) {
                 let notice = format!(
                     "session compaction record failed ({}): {error}",
                     session.path().display()

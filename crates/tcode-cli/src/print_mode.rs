@@ -224,6 +224,13 @@ pub(crate) async fn print_mode(
             AgentEvent::CompactionFinished { before, after } if !json => {
                 eprintln!("context compacted: {before} → {after} messages");
             }
+            AgentEvent::CompactionFailed { reason, message } if !json => {
+                eprintln!(
+                    "compaction failed ({}): {}",
+                    sanitize_terminal_text(reason),
+                    sanitize_terminal_text(message)
+                );
+            }
             AgentEvent::BudgetExceeded { message } if !json => {
                 eprintln!("budget: {}", sanitize_terminal_text(message));
             }

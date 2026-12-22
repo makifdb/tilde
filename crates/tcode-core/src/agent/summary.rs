@@ -432,11 +432,30 @@ pub(super) fn deterministic_summary(messages: &[Message]) -> String {
             }
         })
         .unwrap_or_default();
-    format!(
-        "Earlier conversation ({} messages) was compacted. Last recorded user intent: {}",
+    let mut summary = format!(
+        "Earlier conversation ({} messages) was compacted without a model summary. Last recorded user intent: {}",
         messages.len(),
         last_user
-    )
+    );
+    let recent: Vec<String> = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role != Role::System)
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| truncate(render_message(message).trim(), 400))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !recent.is_empty() {
+        summary.push_str("\nRecent messages before compaction:\n");
+        for line in recent {
+            summary.push_str(&line);
+            summary.push('\n');
+        }
+    }
+    summary
 }
 
 pub(super) const TITLE_SYSTEM: &str = "You name coding sessions. Return only a concise 3-6 word title, without quotes, punctuation, or explanation, at most 60 characters. Use the first user message to infer the task and write the title in the same language as that message.";

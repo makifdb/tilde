@@ -403,6 +403,17 @@ impl App {
                 self.state = "running";
                 self.dirty = true;
             }
+            AgentEvent::CompactionFailed { reason, message } => {
+                self.flush_tool_entries(true);
+                self.ensure_blank();
+                self.pending.push(TranscriptCell::Notice {
+                    text: format!("compaction failed ({reason}): {message}"),
+                    style: theme::error(),
+                    wrap: false,
+                });
+                self.state = "ready";
+                self.dirty = true;
+            }
             AgentEvent::Usage(usage) => {
                 self.usage = usage;
                 self.session_usage = add_usage(self.session_usage, usage);

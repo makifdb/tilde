@@ -978,11 +978,10 @@ async fn checkpoint_failure_aborts_in_memory_compaction_and_notices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn truncated_compaction_summary_falls_back_to_deterministic_summary() {
+fn failing_compaction_agent() -> (Agent, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let mut agent = Agent::new(
+    let (tx, rx) = mpsc::unbounded_channel();
+    let agent = Agent::new(
         Arc::new(SummaryBudgetProvider {
             requests,
             stop: StopReason::Length,
@@ -1002,10 +1001,85 @@ async fn truncated_compaction_summary_falls_back_to_deterministic_summary() {
         Message::assistant("old reply", Default::default(), StopReason::Stop),
         Message::user("recent"),
     ]);
-    assert!(agent.compact_now(&CancellationToken::new()).await);
+    (agent, rx)
+}
+
+#[tokio::test]
+async fn failed_manual_compaction_keeps_history_and_reports_failure() {
+    let (mut agent, mut rx) = failing_compaction_agent();
+    assert!(!agent.compact_now(&CancellationToken::new()).await);
+    assert_eq!(agent.messages().len(), 3);
+    assert_eq!(agent.messages()[0].text(), "old work");
+    assert_ne!(
+        agent.messages()[0].kind,
+        Some(MessageKind::CompactionSummary)
+    );
+    assert_eq!(agent.compaction_count(), 0);
+    let mut failure = None;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::CompactionFailed { reason, message } = event {
+            failure = Some((reason, message));
+        }
+    }
+    let (reason, message) = failure.expect("compaction failure event");
+    assert_eq!(reason, "manual");
+    assert!(message.contains("truncated or unusable"), "{message}");
+    assert!(message.contains("conversation left unchanged"), "{message}");
+}
+
+#[tokio::test]
+async fn failed_threshold_compaction_keeps_history_and_reports_failure() {
+    let (mut agent, mut rx) = failing_compaction_agent();
+    assert!(
+        !agent
+            .compact("threshold", None, &CancellationToken::new())
+            .await
+    );
+    assert_eq!(agent.messages().len(), 3);
+    assert_eq!(agent.messages()[0].text(), "old work");
+    let failure = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+        AgentEvent::CompactionFailed { reason, message } => Some((reason, message)),
+        _ => None,
+    });
+    let (reason, message) = failure.expect("compaction failure event");
+    assert_eq!(reason, "threshold");
+    assert!(message.contains("conversation left unchanged"), "{message}");
+}
+
+#[tokio::test]
+async fn emergency_compaction_uses_visible_deterministic_fallback() {
+    let (mut agent, mut rx) = failing_compaction_agent();
+    assert!(
+        agent
+            .compact("critical", None, &CancellationToken::new())
+            .await
+    );
+    assert_eq!(agent.compaction_count(), 1);
     let summary = agent.messages()[0].text();
-    assert!(summary.starts_with(COMPACTED_SUMMARY_PREFIX));
-    assert!(!summary.contains("## Goal\nsummary"), "{summary}");
+    assert!(summary.starts_with(COMPACTED_SUMMARY_PREFIX), "{summary}");
+    assert!(summary.contains("old work"), "{summary}");
+    assert!(
+        summary.contains("Recent messages before compaction"),
+        "{summary}"
+    );
+    assert!(summary.contains("old reply"), "{summary}");
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice { message } if message.contains("deterministic fallback checkpoint")
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::CompactionFailed { .. })),
+        "emergency fallback should complete, not fail"
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })));
 }
 
 #[test]

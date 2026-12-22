@@ -502,6 +502,9 @@ async fn btw_promote_keeps_unpruned_history_blobs_and_usage() {
     let config = AgentConfig {
         context_window_tokens: 2_000,
         compact_threshold: 0.8,
+        // Keep compaction off (7 messages fit the message-count tail) so the
+        // tiny window exercises pruning, which is what this test covers.
+        keep_recent: 6,
         ..AgentConfig::default()
     };
     let provider = Arc::new(ScriptedProvider::new(vec![text_script("side answer")]));

@@ -81,6 +81,12 @@ pub enum AgentEvent {
         before: usize,
         after: usize,
     },
+    /// Compaction did not rewrite history because summarization failed or was
+    /// unusable; the conversation was left unchanged.
+    CompactionFailed {
+        reason: String,
+        message: String,
+    },
     Usage(Usage),
     /// Child-agent usage counted into the session total when a background
     /// report is delivered automatically (not part of the last-turn usage).

@@ -23,6 +23,10 @@ fn write_record<W: std::io::Write>(file: &mut W, record: &impl Serialize) -> std
     file.flush()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SessionRecord {
@@ -84,6 +88,8 @@ enum SessionRecord {
         tokens_after: usize,
         kept: usize,
         ts_ms: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        fallback: bool,
     },
     Checkpoint {
         summary_id: u64,
@@ -195,6 +201,9 @@ enum IndexRecord {
         kept: usize,
         #[allow(dead_code)]
         ts_ms: u64,
+        #[serde(default)]
+        #[allow(dead_code)]
+        fallback: bool,
     },
     Checkpoint {
         summary_id: u64,
@@ -1869,6 +1878,7 @@ impl Session {
         tokens_before: usize,
         tokens_after: usize,
         kept: usize,
+        fallback: bool,
     ) -> std::io::Result<()> {
         let record = SessionRecord::Compaction {
             reason: reason.to_string(),
@@ -1876,6 +1886,7 @@ impl Session {
             tokens_after,
             kept,
             ts_ms: now_ms(),
+            fallback,
         };
         self.append_record(&record)?;
         self.persist_sidecar()?;
@@ -3361,7 +3372,7 @@ mod tests {
             .unwrap();
         session.checkpoint("[compacted summary]", 0).unwrap();
         session
-            .append_compaction("threshold", 150_000, 40_000, 19)
+            .append_compaction("threshold", 150_000, 40_000, 19, false)
             .unwrap();
         session.append(&Message::user("after")).unwrap();
         drop(session);
@@ -3394,12 +3405,41 @@ mod tests {
         assert_eq!(compaction["tokens_before"], 150_000);
         assert_eq!(compaction["tokens_after"], 40_000);
         assert_eq!(compaction["kept"], 19);
+        assert!(compaction.get("fallback").is_none());
 
         let (reopened, branch) = Session::open(&path).unwrap();
         assert_eq!(branch.len(), 2);
         assert_eq!(branch[1].text(), "after");
         assert_eq!(reopened.message_count, 2);
         drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fallback_compaction_record_serializes_flag() {
+        let path = std::env::temp_dir().join(format!(
+            "tcode-session-compaction-fallback-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(sidecar_path(&path));
+        let (mut session, _) = Session::open(&path).unwrap();
+        session
+            .append_compaction("critical", 10_000, 2_000, 1, true)
+            .unwrap();
+        drop(session);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let compaction = records
+            .iter()
+            .find(|record| record["type"] == "compaction")
+            .expect("compaction record");
+        assert_eq!(compaction["reason"], "critical");
+        assert_eq!(compaction["fallback"], true);
         let _ = std::fs::remove_file(path);
     }
 
