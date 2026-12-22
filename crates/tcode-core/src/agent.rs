@@ -2940,17 +2940,21 @@ impl Agent {
             } else {
                 COMPACTION_SYSTEM_PROMPT
             };
-            let prompt = match (previous.as_deref(), focus) {
+            let escaped_previous = previous.as_deref().map(escape_summary_boundary_tags);
+            let escaped_chunk = escape_summary_boundary_tags(&chunk);
+            let prompt = match (escaped_previous.as_deref(), focus) {
                 (Some(previous), Some(focus)) => format!(
-                    "Keep details relevant to: {focus}\n\nThe messages below are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n<previous-summary>\n{previous}\n</previous-summary>\n\n{detail}\n\n{chunk}"
+                    "Keep details relevant to: {focus}\n\nThe messages below are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n<previous-summary>\n{previous}\n</previous-summary>\n\n{detail}\n\n{escaped_chunk}"
                 ),
                 (Some(previous), None) => format!(
-                    "The messages below are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n<previous-summary>\n{previous}\n</previous-summary>\n\n{detail}\n\n{chunk}"
+                    "The messages below are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n<previous-summary>\n{previous}\n</previous-summary>\n\n{detail}\n\n{escaped_chunk}"
                 ),
                 (None, Some(focus)) => format!(
-                    "Summarize this conversation. Keep details relevant to: {focus}\n\n{detail}\n\n{chunk}"
+                    "Summarize this conversation. Keep details relevant to: {focus}\n\n{detail}\n\n{escaped_chunk}"
                 ),
-                (None, None) => format!("Summarize this conversation:\n\n{detail}\n\n{chunk}"),
+                (None, None) => {
+                    format!("Summarize this conversation:\n\n{detail}\n\n{escaped_chunk}")
+                }
             };
             let request = CompletionRequest {
                 model: self.config.model.clone(),
