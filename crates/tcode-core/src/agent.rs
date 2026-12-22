@@ -2756,6 +2756,37 @@ impl Agent {
             return true;
         }
         let tokens_before = self.estimate_tokens();
+        let kept_count = self.messages.len().saturating_sub(start);
+        let trigger = if reason == "manual" { "manual" } else { "auto" };
+        let session_path = self
+            .session
+            .as_ref()
+            .map(|session| session.path().display().to_string());
+        let pre_hook = run_hooks(
+            &self.config.hooks,
+            HookEvent::PreCompact,
+            serde_json::json!({
+                "reason": reason,
+                "trigger": trigger,
+                "model": self.config.model.as_str(),
+                "tokens_before": tokens_before,
+                "messages": self.messages.len(),
+                "kept": kept_count,
+                "session_path": session_path.as_deref(),
+            }),
+            self.tool_context.cwd(),
+            cancel,
+        )
+        .await;
+        self.emit_hook_outcome(&pre_hook);
+        if let Some(deny_reason) = pre_hook.denied {
+            let message = format!("compaction cancelled by pre_compact hook: {deny_reason}");
+            self.emit(AgentEvent::CompactionFailed {
+                reason: reason.to_string(),
+                message,
+            });
+            return false;
+        }
         self.emit(AgentEvent::CompactionStarted {
             reason: reason.to_string(),
         });
@@ -2838,7 +2869,6 @@ impl Agent {
             }
         };
         let summary_message = format!("{COMPACTED_SUMMARY_PREFIX}{summary}");
-        let kept_count = self.messages.len().saturating_sub(start);
         if let Some(session) = self.session.as_mut() {
             if let Err(error) = session.checkpoint(&summary_message, kept_count) {
                 let notice = format!(
@@ -2888,6 +2918,24 @@ impl Agent {
             before: tokens_before,
             after: tokens_after,
         });
+        let post_hook = run_hooks(
+            &self.config.hooks,
+            HookEvent::PostCompact,
+            serde_json::json!({
+                "reason": reason,
+                "trigger": trigger,
+                "model": self.config.model.as_str(),
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "kept": kept_count,
+                "fallback": fallback_used,
+                "session_path": session_path.as_deref(),
+            }),
+            self.tool_context.cwd(),
+            cancel,
+        )
+        .await;
+        self.emit_hook_outcome(&post_hook);
         true
     }
 

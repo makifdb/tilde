@@ -1149,6 +1149,114 @@ async fn chunked_compaction_escapes_forged_summary_boundaries() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn compaction_hooks_receive_payloads() {
+    let log =
+        std::env::temp_dir().join(format!("tcode-compaction-hooks-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let command = format!("cat >> '{}'", log.display());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        Arc::new(SummaryBudgetProvider {
+            requests,
+            stop: StopReason::Stop,
+        }),
+        AgentConfig {
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            hooks: crate::hooks::HooksConfig {
+                pre_compact: vec![command.clone()],
+                post_compact: vec![command],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user("old work"),
+        Message::assistant("old reply", Default::default(), StopReason::Stop),
+        Message::user("recent"),
+    ]);
+    assert!(agent.compact_now(&CancellationToken::new()).await);
+    let raw = std::fs::read_to_string(&log).unwrap();
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{raw}");
+    assert_eq!(records[0]["event"], "pre_compact");
+    assert_eq!(records[0]["payload"]["reason"], "manual");
+    assert_eq!(records[0]["payload"]["trigger"], "manual");
+    assert_eq!(records[0]["payload"]["model"], "mock-model");
+    assert_eq!(records[0]["payload"]["messages"], 3);
+    assert_eq!(records[0]["payload"]["kept"], 1);
+    assert!(records[0]["payload"]["tokens_before"].as_u64().unwrap() > 0);
+    assert_eq!(records[1]["event"], "post_compact");
+    assert_eq!(records[1]["payload"]["reason"], "manual");
+    assert_eq!(records[1]["payload"]["kept"], 1);
+    assert_eq!(records[1]["payload"]["fallback"], false);
+    assert!(records[1]["payload"]["tokens_after"].as_u64().unwrap() > 0);
+    let _ = std::fs::remove_file(&log);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_compact_hook_denial_cancels_compaction() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        Arc::new(SummaryBudgetProvider {
+            requests: requests.clone(),
+            stop: StopReason::Stop,
+        }),
+        AgentConfig {
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            hooks: crate::hooks::HooksConfig {
+                pre_compact: vec![
+                    r#"printf '{"decision":"deny","reason":"freeze context"}'"#.to_string()
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user("old work"),
+        Message::assistant("old reply", Default::default(), StopReason::Stop),
+        Message::user("recent"),
+    ]);
+    assert!(!agent.compact_now(&CancellationToken::new()).await);
+    assert_eq!(agent.messages().len(), 3);
+    assert_eq!(agent.messages()[0].text(), "old work");
+    assert_eq!(agent.compaction_count(), 0);
+    assert!(requests.lock().unwrap().is_empty());
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionFailed { reason, message }
+            if reason == "manual"
+                && message.contains("pre_compact hook")
+                && message.contains("freeze context")
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::CompactionStarted { .. })));
+}
+
 #[test]
 fn render_transcript_keeps_the_most_recent_messages_when_truncated() {
     let messages: Vec<Message> = (0..60)

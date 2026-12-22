@@ -26,6 +26,8 @@ pub struct HooksConfig {
     pub user_prompt_submit: Vec<String>,
     pub pre_tool_use: Vec<String>,
     pub post_tool_use: Vec<String>,
+    pub pre_compact: Vec<String>,
+    pub post_compact: Vec<String>,
     pub run_end: Vec<String>,
 }
 
@@ -35,6 +37,8 @@ impl HooksConfig {
             && self.user_prompt_submit.is_empty()
             && self.pre_tool_use.is_empty()
             && self.post_tool_use.is_empty()
+            && self.pre_compact.is_empty()
+            && self.post_compact.is_empty()
             && self.run_end.is_empty()
     }
 
@@ -46,6 +50,8 @@ impl HooksConfig {
         self.pre_tool_use.extend(other.pre_tool_use.iter().cloned());
         self.post_tool_use
             .extend(other.post_tool_use.iter().cloned());
+        self.pre_compact.extend(other.pre_compact.iter().cloned());
+        self.post_compact.extend(other.post_compact.iter().cloned());
         self.run_end.extend(other.run_end.iter().cloned());
     }
 
@@ -55,6 +61,8 @@ impl HooksConfig {
             HookEvent::UserPromptSubmit => &self.user_prompt_submit,
             HookEvent::PreToolUse => &self.pre_tool_use,
             HookEvent::PostToolUse => &self.post_tool_use,
+            HookEvent::PreCompact => &self.pre_compact,
+            HookEvent::PostCompact => &self.post_compact,
             HookEvent::RunEnd => &self.run_end,
         }
     }
@@ -67,6 +75,8 @@ pub enum HookEvent {
     UserPromptSubmit,
     PreToolUse,
     PostToolUse,
+    PreCompact,
+    PostCompact,
     RunEnd,
 }
 
@@ -77,6 +87,8 @@ impl HookEvent {
             Self::UserPromptSubmit => "user_prompt_submit",
             Self::PreToolUse => "pre_tool_use",
             Self::PostToolUse => "post_tool_use",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
             Self::RunEnd => "run_end",
         }
     }
@@ -369,6 +381,23 @@ mod tests {
         assert_eq!(parsed.message.as_deref(), Some("ok"));
         let parsed = parse_hook_output("plain text");
         assert_eq!(parsed.message.as_deref(), Some("plain text"));
+    }
+
+    #[test]
+    fn compaction_hooks_are_configured_and_merged() {
+        let mut config = HooksConfig {
+            pre_compact: vec!["echo pre".to_string()],
+            ..HooksConfig::default()
+        };
+        assert!(!config.is_empty());
+        config.merge(&HooksConfig {
+            post_compact: vec!["echo post".to_string()],
+            ..HooksConfig::default()
+        });
+        assert_eq!(config.commands(HookEvent::PreCompact), ["echo pre"]);
+        assert_eq!(config.commands(HookEvent::PostCompact), ["echo post"]);
+        assert_eq!(HookEvent::PreCompact.label(), "pre_compact");
+        assert_eq!(HookEvent::PostCompact.label(), "post_compact");
     }
 
     #[tokio::test]

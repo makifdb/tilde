@@ -56,6 +56,8 @@ session_start = ["echo session started >> .tcode/hooks.log"]
 user_prompt_submit = [".tcode/hooks/check-prompt.sh"]
 pre_tool_use = [".tcode/hooks/guard-tools.sh"]
 post_tool_use = ["echo $TCODE_HOOK_EVENT >> .tcode/hooks.log"]
+pre_compact = [".tcode/hooks/before-compact.sh"]
+post_compact = [".tcode/hooks/after-compact.sh"]
 run_end = [".tcode/hooks/notify.sh"]
 
 [lsp.rust]
@@ -117,7 +119,13 @@ Output is optional. Print a JSON object (or plain text as a notice):
 A JSON `"decision": "deny"`/`"block"` or exit status 2 blocks the action.
 Other non-zero exits produce a warning notice and continue. Supported events:
 `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`,
-`run_end`.
+`pre_compact`, `post_compact`, `run_end`.
+
+`pre_compact` runs before summarization with `reason`, `trigger`
+(`manual`/`auto`), `model`, `tokens_before`, `messages`, `kept` and
+`session_path`; denying cancels compaction and leaves history unchanged.
+`post_compact` runs after a successful checkpoint with the same fields plus
+`tokens_after` and `fallback`, and only reports notices.
 
 ## LSP diagnostics
 
