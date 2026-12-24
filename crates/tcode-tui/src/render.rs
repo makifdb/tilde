@@ -766,12 +766,13 @@ impl App {
             if let Some(modal) = &self.auth_modal {
                 render_auth_modal(frame, transcript_area, modal, spinner);
             }
-        } else if let Some(pending) = self.pending_approvals.front() {
+        } else if let Some(pending) = self.pending_approvals.front_mut() {
             render_permission_modal(
                 frame,
                 transcript_area,
                 &pending.prompt.request,
                 pending.selected,
+                &mut pending.scroll,
             );
         } else if let Some(modal) = self.plan_modal.clone() {
             render_plan_modal(frame, transcript_area, &modal);
@@ -929,13 +930,18 @@ impl App {
         if self.auth_modal.is_some() {
             self.render_auth_footer(frame, composer_area);
         } else if !self.pending_approvals.is_empty() {
-            render_modal_footer(
-                frame,
-                composer_area,
-                " permission modal — Esc denies and cancels the run",
-            );
+            let footer = if self.typing_guard_until.is_some() {
+                " typing goes to your draft · pause to answer · Esc denies and cancels the run"
+            } else {
+                " permission modal — Esc denies and cancels the run"
+            };
+            render_modal_footer(frame, composer_area, footer);
         } else if let Some(modal) = &self.plan_modal {
-            let footer = plan_modal_footer(modal);
+            let footer = if self.typing_guard_until.is_some() {
+                " typing goes to your draft · pause to review the plan · Esc close ".to_string()
+            } else {
+                plan_modal_footer(modal)
+            };
             render_modal_footer(frame, composer_area, &footer);
         } else if let Some(modal) = &self.tasks_modal {
             let footer = task_modal_footer(modal);

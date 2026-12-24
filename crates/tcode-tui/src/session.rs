@@ -1746,6 +1746,8 @@ impl App {
             let path = plan_file_path();
             if path.is_file() {
                 self.open_plan_modal();
+                self.quit_armed = false;
+                self.arm_typing_guard();
                 self.push_notice(
                     "plan ready for review — Enter approve · a annotate · r refine · d discard",
                 );

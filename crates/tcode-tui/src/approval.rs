@@ -181,6 +181,8 @@ pub struct ApprovalPrompt {
 pub(crate) struct PendingApproval {
     pub(crate) prompt: ApprovalPrompt,
     pub(crate) selected: ApprovalChoice,
+    /// First visible row of the request body; clamped by the last render.
+    pub(crate) scroll: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,20 +749,60 @@ pub(crate) fn approval_action_lines(
         .collect()
 }
 
+/// Fits the request into `rows`. A body that does not fit scrolls above a row
+/// counting what is hidden, and the risk line stays visible.
+fn permission_visible_lines(
+    mut body: Vec<Line<'static>>,
+    meta: Vec<Line<'static>>,
+    rows: usize,
+    width: usize,
+    scroll: &mut usize,
+) -> Vec<Line<'static>> {
+    if body.len() + meta.len() <= rows {
+        *scroll = 0;
+        body.extend(meta);
+        return body;
+    }
+    // Body first, then the hidden-row counter, then the risk line.
+    let counter = usize::from(rows >= 2);
+    let meta_rows = meta.len().min(rows.saturating_sub(1 + counter));
+    let visible = rows - counter - meta_rows;
+    let max_scroll = body.len().saturating_sub(visible);
+    *scroll = (*scroll).min(max_scroll);
+    let above = *scroll;
+    let below = max_scroll - above;
+    let mut lines: Vec<Line<'static>> = body.into_iter().skip(above).take(visible).collect();
+    if counter > 0 {
+        let text = match (above, below) {
+            (0, 0) => String::new(),
+            (0, below) => format!(" … +{below} more lines · PgDn"),
+            (above, 0) => format!(" … {above} lines above · PgUp"),
+            (above, below) => format!(" … {above} lines above · +{below} more · PgUp/PgDn"),
+        };
+        lines.push(Line::from(Span::styled(
+            clip_line(&text, width),
+            theme::warn(),
+        )));
+    }
+    lines.extend(meta.into_iter().take(meta_rows));
+    lines
+}
+
 pub(crate) fn render_permission_modal(
     frame: &mut Frame,
     area: Rect,
     request: &ApprovalRequest,
     selected: ApprovalChoice,
+    scroll: &mut usize,
 ) {
     if area.height < 3 || area.width < 8 {
         return;
     }
     let inner_width = area.width.saturating_sub(2) as usize;
     let choices = approval_choices(request);
-    let mut detail_lines = permission_detail_lines(request, inner_width);
-    detail_lines.extend(permission_meta_lines(request, inner_width));
-    let detail_height = u16::try_from(detail_lines.len()).unwrap_or(u16::MAX);
+    let body_lines = permission_detail_lines(request, inner_width);
+    let meta_lines = permission_meta_lines(request, inner_width);
+    let detail_height = u16::try_from(body_lines.len() + meta_lines.len()).unwrap_or(u16::MAX);
     let max_inner = area.height.saturating_sub(2);
     let single_rows = choices.len() as u16;
     let grid_rows = single_rows.div_ceil(2);
@@ -809,6 +851,13 @@ pub(crate) fn render_permission_modal(
         .saturating_sub(gap_rows);
     if detail_area_height > 0 {
         let detail_area = Rect::new(inner.x, inner.y, inner.width, detail_area_height);
+        let detail_lines = permission_visible_lines(
+            body_lines,
+            meta_lines,
+            usize::from(detail_area_height),
+            inner_width,
+            scroll,
+        );
         frame.render_widget(Paragraph::new(Text::from(detail_lines)), detail_area);
     }
     let actions_area = Rect::new(
@@ -825,9 +874,14 @@ pub(crate) fn render_permission_modal(
 impl App {
     pub(crate) fn on_approval(&mut self, prompt: ApprovalPrompt) {
         self.cancel_history_search();
+        self.quit_armed = false;
+        if self.pending_approvals.is_empty() {
+            self.arm_typing_guard();
+        }
         self.pending_approvals.push_back(PendingApproval {
             prompt,
             selected: ApprovalChoice::AllowOnce,
+            scroll: 0,
         });
         self.transcript_scroll.reset();
         if self.started_at.is_none() {
@@ -852,6 +906,13 @@ impl App {
         let next = (position as isize + delta).rem_euclid(choices.len() as isize) as usize;
         pending.selected = choices[next];
         self.dirty = true;
+    }
+
+    pub(crate) fn scroll_approval(&mut self, delta: isize) {
+        if let Some(pending) = self.pending_approvals.front_mut() {
+            pending.scroll = pending.scroll.saturating_add_signed(delta);
+            self.dirty = true;
+        }
     }
 
     pub(crate) fn apply_approval_choice(&mut self, choice: ApprovalChoice) {

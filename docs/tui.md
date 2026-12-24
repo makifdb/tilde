@@ -93,7 +93,8 @@ Shift modifier) inserts a newline. Arrow keys, `Home`/`End`, `Backspace` and
 `Alt+Left/Right` move by word; `Ctrl+K` / `Ctrl+U` kill to line end/start and
 `Ctrl+Y` yanks. `Ctrl+C` aborts the active run; when idle it clears the composer
 draft (recoverable with `Ctrl+Z`), and pressing it twice on an empty composer
-quits. Multi-line paste is preserved, and ↑/↓ recall
+quits; `Esc` does the same when idle. The second press counts only while the hint
+is visible. Multi-line paste is preserved, and ↑/↓ recall
 previously sent prompts when the cursor is on the first/last composer row
 (including rows created by wrapping).
 While a run is active, `Enter` steers the current run: the message is delivered at
@@ -133,7 +134,13 @@ Manual-mode write/exec approvals and explicit `ask` rules
 use a cyan-bordered Permission modal matching the model and auth overlays. It
 shows the full command (no `...` truncation), write content, or edit previews,
 plus risk/tier metadata and a selectable action list (`Allow once` is preselected;
-↑/↓ + Enter, or `y`/`a`/`A`/`n`). While the agent is
+↑/↓ + Enter, or `y`/`a`/`A`/`n`). A request taller than the modal scrolls with
+`PageUp`/`PageDown`, `Home`/`End` or the mouse wheel, a counter shows how many
+lines are hidden, and the risk line stays visible. When the modal, or the plan
+review after a run, opens while you are typing or a draft is in the composer,
+typed keys keep going to the draft and `Enter` does nothing until you pause for
+0.7 seconds. Any such modal ignores decision keys for its first 0.4 seconds, and
+typing a letter that is not one of its shortcuts continues the draft too; `Esc` and `Ctrl+C` work immediately. While the agent is
 working, the statusline shows an animated spinner and elapsed seconds
 (`⠧ running · 2s`), plus a `⠧ working…` line when no text is streaming. Token
 and token/cache/cost totals are on demand via `/usage`, not in the statusline. The
@@ -257,7 +264,8 @@ Session commands in the TUI:
   it. With `--no-subagent` the main agent does the review in the conversation. A
   custom `review` command takes precedence.
 - `/search <query>` (or `Ctrl+F`) searches history, live and pending transcript
-  cells, including commands and recent tool output.
+  cells, including commands and recent tool output. `Ctrl+F` sets the current
+  draft aside and brings it back once the search is run or erased.
 - `/goal <objective>` starts an autonomous session goal persisted in the
   session log; the objective is free-form (including multiple lines). Running
   `/goal <objective>` again replaces the goal with a fresh one; session-level

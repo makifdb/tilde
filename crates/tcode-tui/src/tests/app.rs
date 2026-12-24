@@ -548,3 +548,61 @@ async fn empty_enter_interrupts_active_run_when_input_is_queued() {
     assert_eq!(app.state, "aborting");
     assert_eq!(app.pending_inputs.len(), 1);
 }
+
+#[tokio::test]
+async fn escape_clears_the_draft_and_needs_a_second_press_to_quit() {
+    let mut app = auth_test_app(None);
+    let esc = || Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.input = "draft prompt".to_string();
+    app.cursor = app.input.len();
+    app.on_input(esc());
+    assert!(app.input.is_empty());
+    assert!(!app.quit && !app.quit_armed);
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(app.input, "draft prompt");
+    app.on_input(esc());
+
+    app.on_input(esc());
+    assert!(!app.quit && app.quit_armed);
+    // The armed state ends with its hint.
+    app.toast.as_mut().unwrap().until = Instant::now();
+    app.expire_toast();
+    app.on_input(esc());
+    assert!(!app.quit);
+    app.on_input(esc());
+    assert!(app.quit);
+}
+
+#[tokio::test]
+async fn transcript_search_gives_the_draft_back() {
+    let mut app = auth_test_app(None);
+    let ctrl_f = || Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    app.on_input(Event::Paste("a\nb\nc\nd\ne".to_string()));
+    let draft = app.input.clone();
+    app.on_input(ctrl_f());
+    assert_eq!(app.input, "/search ");
+    app.on_input(ctrl_f());
+    assert_eq!(app.stashed_drafts.len(), 1);
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+    )));
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.input, draft);
+    assert_eq!(app.expand_pasted_texts(&app.input), "a\nb\nc\nd\ne");
+    app.on_input(Event::Paste("1\n2\n3\n4\n5".to_string()));
+    assert_eq!(
+        app.expand_pasted_texts(&app.input),
+        "a\nb\nc\nd\ne1\n2\n3\n4\n5"
+    );
+
+    app.on_input(ctrl_f());
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert!(app.input.starts_with(&draft));
+}

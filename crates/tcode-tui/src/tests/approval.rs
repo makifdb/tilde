@@ -56,11 +56,14 @@ fn session_grant_option_is_only_offered_for_grantable_commands() {
 async fn permission_modal_selection_defaults_to_allow_once_and_confirms_with_enter() {
     let mut app = auth_test_app(None);
     let (reply, decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo test"),
-        reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo test"),
+            reply,
+            source: None,
+        },
+    );
     assert_eq!(
         app.pending_approvals
             .front()
@@ -75,11 +78,14 @@ async fn permission_modal_selection_defaults_to_allow_once_and_confirms_with_ent
     assert!(app.pending_approvals.is_empty());
 
     let (reply, decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo test"),
-        reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo test"),
+            reply,
+            source: None,
+        },
+    );
     app.on_input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
     assert_eq!(
         app.pending_approvals
@@ -95,11 +101,14 @@ async fn permission_modal_selection_defaults_to_allow_once_and_confirms_with_ent
     assert!(app.pending_approvals.is_empty());
 
     let (reply, decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo test"),
-        reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo test"),
+            reply,
+            source: None,
+        },
+    );
     app.on_input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     assert_eq!(
         app.pending_approvals
@@ -183,11 +192,14 @@ async fn mode_cycle_while_approval_pending_revokes_the_card() {
     app.mode_editable = true;
     app.active = true;
     let (reply, decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: request(ToolTier::Write),
-        reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: request(ToolTier::Write),
+            reply,
+            source: None,
+        },
+    );
     assert_eq!(app.state, "approval");
     app.on_input(Event::Key(KeyEvent::new(
         KeyCode::BackTab,
@@ -540,17 +552,23 @@ async fn slow_review_allows_without_showing_a_prompt() {
 async fn approval_queue_keeps_side_fork_prompts_when_main_run_finishes() {
     let mut app = auth_test_app(None);
     let (main_reply, main_decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo test"),
-        reply: main_reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo test"),
+            reply: main_reply,
+            source: None,
+        },
+    );
     let (btw_reply, btw_decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo build"),
-        reply: btw_reply,
-        source: Some("btw".to_string()),
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo build"),
+            reply: btw_reply,
+            source: Some("btw".to_string()),
+        },
+    );
     assert_eq!(app.pending_approvals.len(), 2);
     app.on_event(AgentEvent::RunFinished {
         reason: RunEnd::Completed,
@@ -605,4 +623,143 @@ async fn mode_and_reasoning_visibility_persist_to_user_config() {
     assert!(text.contains("show_reasoning = true"), "{text}");
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    app.on_input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        key(app, KeyCode::Char(ch));
+    }
+}
+
+fn end_typing_guard(app: &mut App) {
+    assert!(app.typing_guard_until.is_some());
+    app.typing_guard_until = Some(Instant::now());
+    app.expire_typing_guard();
+    assert!(app.typing_guard_until.is_none());
+}
+
+#[tokio::test]
+async fn typing_when_a_permission_card_opens_does_not_answer_it() {
+    let mut app = auth_test_app(None);
+    type_text(&mut app, "m");
+    let (reply, mut decision) = oneshot::channel();
+    app.on_approval(ApprovalPrompt {
+        request: bash_request("cargo test"),
+        reply,
+        source: None,
+    });
+    type_text(&mut app, "ay An");
+    key(&mut app, KeyCode::Enter);
+    assert!(decision.try_recv().is_err());
+    assert_eq!(app.pending_approvals.len(), 1);
+    assert_eq!(app.input, "may An");
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("typing goes to your draft"), "{screen}");
+
+    end_typing_guard(&mut app);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(decision.await.unwrap(), ApprovalDecision::Allow);
+    assert_eq!(app.input, "may An");
+}
+
+#[tokio::test]
+async fn paused_draft_still_guards_a_new_permission_card() {
+    let mut app = auth_test_app(None);
+    app.input = "half a thought".to_string();
+    app.cursor = app.input.len();
+    let (reply, mut decision) = oneshot::channel();
+    app.on_approval(ApprovalPrompt {
+        request: bash_request("cargo test"),
+        reply,
+        source: None,
+    });
+    type_text(&mut app, "y");
+    assert!(decision.try_recv().is_err());
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(decision.await.unwrap(), ApprovalDecision::Deny);
+}
+
+#[tokio::test]
+async fn typing_after_sending_a_prompt_does_not_answer_the_card() {
+    let mut app = auth_test_app(None);
+    type_text(&mut app, "run");
+    key(&mut app, KeyCode::Enter);
+    let (reply, decision) = oneshot::channel();
+    app.on_approval(ApprovalPrompt {
+        request: bash_request("cargo test"),
+        reply,
+        source: None,
+    });
+    // A sentence started right after Enter belongs to the draft.
+    type_text(&mut app, "y");
+    assert_eq!(app.input, "y");
+    end_typing_guard(&mut app);
+    // So does one whose first letter is no shortcut of the card.
+    type_text(&mut app, "may");
+    assert_eq!(app.input, "ymay");
+    assert_eq!(app.pending_approvals.len(), 1);
+    end_typing_guard(&mut app);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(decision.await.unwrap(), ApprovalDecision::Allow);
+}
+
+#[tokio::test]
+async fn typing_when_the_plan_opens_neither_approves_nor_discards_it() {
+    let mut app = auth_test_app(None);
+    type_text(&mut app, "a");
+    app.plan_modal = Some(PlanModal {
+        path: PathBuf::from("plan.md"),
+        content: "1. step".to_string(),
+        scroll_back: 0,
+        comments: Vec::new(),
+        typing_comment: false,
+        comment_input: String::new(),
+    });
+    app.arm_typing_guard();
+    type_text(&mut app, "dyrx");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.plan_modal.is_some());
+    assert!(!app.active);
+    assert_eq!(app.input, "adyrx");
+    end_typing_guard(&mut app);
+    key(&mut app, KeyCode::Char('a'));
+    assert!(app.plan_modal.as_ref().unwrap().typing_comment);
+}
+
+#[tokio::test]
+async fn long_permission_body_scrolls_and_keeps_the_risk_line() {
+    let mut app = auth_test_app(None);
+    let command = (1..=40)
+        .map(|line| format!("echo row-{line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (reply, _decision) = oneshot::channel();
+    app.on_approval(ApprovalPrompt {
+        request: bash_request(&command),
+        reply,
+        source: None,
+    });
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("row-1;"), "{screen}");
+    assert!(!screen.contains("row-40;"), "{screen}");
+    assert!(screen.contains("more lines · PgDn"), "{screen}");
+    assert!(screen.contains("risk: Confirm"), "{screen}");
+
+    key(&mut app, KeyCode::PageDown);
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("… 10 lines above"), "{screen}");
+
+    key(&mut app, KeyCode::End);
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("row-40;"), "{screen}");
+    assert!(screen.contains("lines above · PgUp"), "{screen}");
+    assert!(screen.contains("risk: Confirm"), "{screen}");
+
+    key(&mut app, KeyCode::Home);
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("row-1;"), "{screen}");
 }

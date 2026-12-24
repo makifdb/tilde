@@ -134,6 +134,12 @@ const COMPOSER_PREFIX_WIDTH: usize = 2;
 /// Claude Code: more than three lines or more than 800 characters.
 const PASTE_COLLAPSE_MAX_LINES: usize = 3;
 const PASTE_COLLAPSE_MAX_CHARS: usize = 800;
+/// Quiet time after the last typed key before a card that opened mid-typing
+/// accepts decision keys.
+const TYPING_GUARD: Duration = Duration::from_millis(700);
+/// Shortest time a card that opened on its own ignores decision keys: nobody
+/// reads and answers it faster, but a sentence may be starting.
+const DECISION_GRACE: Duration = Duration::from_millis(400);
 const INPUT_HISTORY_MAX: usize = 200;
 /// Cleared drafts kept for Up-arrow recall during one session.
 const INPUT_HISTORY_DRAFT_MAX: usize = 10;
@@ -292,12 +298,13 @@ struct TasksModal {
     detail_max_top: usize,
 }
 
-/// Composer draft set aside while the user messages a task from the modal.
+/// Composer draft set aside while a prefilled command borrows the composer.
 #[derive(Debug, Clone)]
 struct StashedDraft {
     input: String,
     cursor: usize,
     pasted_texts: Vec<PastedText>,
+    paste_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +548,10 @@ struct App {
     last_spinner_frame: u128,
     quit: bool,
     quit_armed: bool,
+    /// Last key typed into a text field, cleared when Enter submits it.
+    last_typed_at: Option<Instant>,
+    /// While set, typed keys keep going to the draft under a decision card.
+    typing_guard_until: Option<Instant>,
     dirty: bool,
     width: u16,
     state: &'static str,
@@ -813,6 +824,7 @@ pub async fn run_tui(
             }
             _ = ticker.tick() => {
                 app.expire_toast();
+                app.expire_typing_guard();
                 let jobs_changed = app.sync_jobs_running();
                 let tasks_changed = app.sync_tasks_running();
                 if jobs_changed || tasks_changed {
@@ -1007,6 +1019,8 @@ impl App {
             last_spinner_frame: 0,
             quit: false,
             quit_armed: false,
+            last_typed_at: None,
+            typing_guard_until: None,
             dirty: true,
             width: 80,
             state: "ready",

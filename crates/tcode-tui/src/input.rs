@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Keys that edit text rather than trigger a shortcut.
+fn is_typing_event(event: &Event) -> bool {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+            KeyCode::Char(ch) => {
+                !ch.is_ascii_control()
+                    && (is_altgr(key.modifiers)
+                        || !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+            }
+            KeyCode::Backspace => true,
+            _ => false,
+        },
+        Event::Paste(_) => true,
+        _ => false,
+    }
+}
+
 impl App {
     pub(crate) fn show_toast(&mut self, text: String) {
         self.toast = Some(Toast {
@@ -18,8 +37,113 @@ impl App {
             .is_some_and(|toast| Instant::now() >= toast.until)
         {
             self.toast = None;
+            // Quitting takes a second press while the hint is still visible.
+            self.quit_armed = false;
             self.dirty = true;
         }
+    }
+
+    /// Protects a decision card that opens on its own from keys meant for the
+    /// draft: a letter typed mid-sentence must not approve or discard anything.
+    pub(crate) fn arm_typing_guard(&mut self) {
+        let typing = self
+            .last_typed_at
+            .is_some_and(|typed| typed.elapsed() < TYPING_GUARD);
+        let hold = if typing || !self.input.trim().is_empty() {
+            TYPING_GUARD
+        } else {
+            DECISION_GRACE
+        };
+        self.typing_guard_until = Some(Instant::now() + hold);
+    }
+
+    pub(crate) fn expire_typing_guard(&mut self) {
+        if self
+            .typing_guard_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.typing_guard_until = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Remembers when a text field last received a key.
+    fn note_typing(&mut self, event: &Event) {
+        let decision_card = !self.pending_approvals.is_empty()
+            || self
+                .plan_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.typing_comment);
+        if decision_card && self.auth_modal.is_none() {
+            return;
+        }
+        if is_typing_event(event) {
+            self.last_typed_at = Some(Instant::now());
+        } else if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter)
+        {
+            self.last_typed_at = None;
+        }
+    }
+
+    /// Sends typed keys to the text field under a guarded decision card. Enter
+    /// is swallowed: it neither answers the card nor submits the draft.
+    fn handle_guarded_typing(&mut self, event: &Event) -> bool {
+        self.expire_typing_guard();
+        let approval = !self.pending_approvals.is_empty();
+        let plan_comment = self
+            .plan_modal
+            .as_ref()
+            .is_some_and(|modal| modal.typing_comment);
+        // The card may cover another keyboard-driven modal, not a text field.
+        let covers_modal = !plan_comment
+            && (approval && self.plan_modal.is_some()
+                || self.tasks_modal.is_some()
+                || self.usage_modal.is_some());
+        if self.typing_guard_until.is_none() {
+            // A letter that is no shortcut of the card starts a sentence.
+            let shortcuts = if approval { "yYaAnN" } else { "yYaAcCrRdDxXjk" };
+            let starts_text = matches!(event, Event::Key(key)
+                if matches!(key.code, KeyCode::Char(ch) if !shortcuts.contains(ch)));
+            if !starts_text || covers_modal {
+                return false;
+            }
+        }
+        if !approval && (self.plan_modal.is_none() || plan_comment) {
+            // No card is waiting for a decision.
+            self.typing_guard_until = None;
+            return false;
+        }
+        let enter = matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter);
+        if !enter && !is_typing_event(event) {
+            return false;
+        }
+        self.typing_guard_until = Some(Instant::now() + TYPING_GUARD);
+        self.dirty = true;
+        if enter || covers_modal {
+            return true;
+        }
+        if plan_comment {
+            self.handle_plan_modal_event(event.clone());
+        } else if self.btw_modal.is_some() {
+            self.handle_btw_modal_event(event.clone());
+        } else if self.shell_modal.is_some() {
+            self.handle_shell_modal_event(event.clone());
+        } else {
+            match event {
+                Event::Key(key) if key.code == KeyCode::Backspace => self.delete_backward(),
+                Event::Key(key) => {
+                    if let KeyCode::Char(ch) = key.code {
+                        self.insert_char(ch);
+                    }
+                }
+                Event::Paste(text) => {
+                    let text = normalize_paste(text).into_owned();
+                    self.handle_pasted_text(&text);
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     pub(crate) fn pending_row_at(&self, column: u16, row: u16) -> Option<u64> {
@@ -133,12 +257,17 @@ impl App {
             return;
         }
         if let Event::Key(key) = &event {
-            if key.kind == KeyEventKind::Press && !is_ctrl_c(key) {
+            // Esc and Ctrl+C manage the armed state themselves.
+            if key.kind == KeyEventKind::Press && !is_ctrl_c(key) && key.code != KeyCode::Esc {
                 self.quit_armed = false;
             }
         }
+        self.note_typing(&event);
         if self.auth_modal.is_some() {
             self.handle_auth_modal_event(event);
+            return;
+        }
+        if self.handle_guarded_typing(&event) {
             return;
         }
         // Approvals render above the modals below, so they take input first.
@@ -230,6 +359,14 @@ impl App {
     }
 
     fn handle_pending_approval_input(&mut self, event: &Event) {
+        if let Event::Mouse(mouse) = event {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_approval(-3),
+                MouseEventKind::ScrollDown => self.scroll_approval(3),
+                _ => {}
+            }
+            return;
+        }
         if let Event::Key(key) = &event {
             if key.kind == KeyEventKind::Press {
                 if matches!(map_global_action(key), Some(GlobalAction::CycleMode)) {
@@ -250,6 +387,10 @@ impl App {
                 match key.code {
                     KeyCode::Up => self.move_approval(-1),
                     KeyCode::Down => self.move_approval(1),
+                    KeyCode::PageUp => self.scroll_approval(-10),
+                    KeyCode::PageDown => self.scroll_approval(10),
+                    KeyCode::Home => self.scroll_approval(isize::MIN),
+                    KeyCode::End => self.scroll_approval(isize::MAX),
                     KeyCode::Enter => {
                         if let Some(selected) = self
                             .pending_approvals
@@ -512,14 +653,22 @@ impl App {
                 self.dirty = true;
             }
             KeyCode::Esc => {
+                let armed = std::mem::take(&mut self.quit_armed);
                 if !self.transcript_scroll.is_latest() {
                     self.jump_to_latest();
                 } else if self.active {
                     self.handle.abort();
                     self.state = "aborting";
                     self.dirty = true;
-                } else if !self.cancel_shell() {
+                } else if self.cancel_shell() {
+                } else if !self.input.is_empty() || !self.draft_attachments.is_empty() {
+                    self.clear_draft();
+                    self.show_toast("input cleared · Ctrl+Z to undo".to_string());
+                } else if armed {
                     self.quit = true;
+                } else {
+                    self.quit_armed = true;
+                    self.show_toast("press Esc again to quit".to_string());
                 }
             }
             KeyCode::Char(ch) => {
