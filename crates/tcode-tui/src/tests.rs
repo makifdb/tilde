@@ -598,6 +598,7 @@ mod diagnostics;
 mod palette;
 mod plan;
 mod render;
+mod review;
 mod session;
 mod settings;
 mod shell;

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 tcode-core.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -13,6 +14,5 @@ tokio-util.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
-serde_json.workspace = true
 tcode-providers.workspace = true
 tcode-tools.workspace = true

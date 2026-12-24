@@ -434,6 +434,15 @@ impl App {
             self.push_local(&git_diff_text());
             return true;
         }
+        if text == "/review" || text.starts_with("/review ") {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            // A custom `review` command predates the built-in one and wins.
+            if tcode_core::find_command(&cwd, "review").is_some() {
+                return false;
+            }
+            self.start_review(&cwd, text.strip_prefix("/review").unwrap_or(""));
+            return true;
+        }
         if text == "/bg" {
             self.push_local("usage: /bg <command>");
             return true;
@@ -788,6 +797,44 @@ impl App {
                 });
             }
         }
+    }
+
+    pub(crate) fn start_review(&mut self, cwd: &Path, args: &str) {
+        if self.mode_state.get() == ApprovalMode::Plan {
+            self.push_local("/review runs git through bash; leave plan mode first");
+            return;
+        }
+        let scope = match parse_review_target(args).and_then(|target| resolve_review(cwd, &target))
+        {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.push_local(&error);
+                return;
+            }
+        };
+        let prompt = review_prompt(&scope);
+        if !self.subagents {
+            if self.active {
+                self.push_local("abort the active run first (Esc)");
+                return;
+            }
+            self.push_local(&format!("reviewing {}", scope.label));
+            self.startcode_prompt(format!(
+                "{}\n\n{prompt}",
+                tcode_core::REVIEWER_PROMPT.trim()
+            ));
+            return;
+        }
+        self.push_local(&format!("reviewing {}", scope.label));
+        self.handle.start_subagent(SubagentLaunch {
+            tool: format!("agent_{}", tcode_core::REVIEWER_AGENT),
+            prompt,
+            context: format!(
+                "The user ran /review on {}. A reviewer subagent is working on it in the background. When its report arrives, present the findings with their severity and locations. Do not edit files to fix them unless the user asks.",
+                scope.label
+            ),
+            description: scope.label,
+        });
     }
 
     pub(crate) fn handle_plan_command(&mut self, text: &str) {

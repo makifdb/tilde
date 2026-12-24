@@ -381,6 +381,39 @@ fn parse_tools(raw: &str) -> Vec<String> {
     tools
 }
 
+/// Name of the built-in review profile; a discovered profile with the same name
+/// replaces it.
+pub const REVIEWER_AGENT: &str = "reviewer";
+pub const REVIEWER_PROMPT: &str = include_str!("../prompts/reviewer.md");
+
+/// The built-in profile behind `/review`. It has `bash` to read git history but
+/// no write or edit tool.
+pub fn reviewer_agent() -> AgentProfile {
+    AgentProfile {
+        name: REVIEWER_AGENT.to_string(),
+        description: "Reviews a diff for bugs and reports findings without editing files"
+            .to_string(),
+        system: REVIEWER_PROMPT.trim().to_string(),
+        tools: ["read", "glob", "grep", "index", "bash"]
+            .map(str::to_string)
+            .to_vec(),
+        model: None,
+        variant: None,
+        thinking: None,
+        path: PathBuf::new(),
+        scope: "builtin".to_string(),
+    }
+}
+
+/// Discovered profiles plus the built-in ones they do not replace.
+pub fn available_agents(cwd: &Path) -> Vec<AgentProfile> {
+    let mut agents = discover_agents(cwd);
+    if !agents.iter().any(|agent| agent.name == REVIEWER_AGENT) {
+        agents.push(reviewer_agent());
+    }
+    agents
+}
+
 /// Discovers custom subagent profiles from Markdown files. Files without a
 /// `tools` frontmatter key default to the read-only tool set.
 pub fn discover_agents(cwd: &Path) -> Vec<AgentProfile> {
@@ -517,6 +550,29 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn project_reviewer_replaces_the_builtin_profile() {
+        let cwd = temp_dir("reviewer");
+        let agents = cwd.join(".tcode/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let builtin = reviewer_agent();
+        assert!(builtin.allows_tool("bash"));
+        assert!(!builtin.allows_tool("write") && !builtin.allows_tool("edit"));
+
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ntools: read, bash\n---\nProject rules.",
+        )
+        .unwrap();
+        let reviewers: Vec<AgentProfile> = available_agents(&cwd)
+            .into_iter()
+            .filter(|agent| agent.name == REVIEWER_AGENT)
+            .collect();
+        assert_eq!(reviewers.len(), 1);
+        assert_eq!(reviewers[0].system, "Project rules.");
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
     #[test]
     fn symlinked_skills_cannot_escape_their_root() {
         let cwd = temp_dir("symlink");

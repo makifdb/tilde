@@ -36,6 +36,7 @@ In the TUI, `/` opens the command palette. Useful first commands:
 - `/mode` — choose `manual`, `auto`, `yolo` or `plan` (`plan` is the read-only mode).
 - `/plan <task>` — produce a plan in `.tcode/plans/plan.md`; approve with `/plan approve`.
 - `/diff` — review working-tree hunks (`a` accept, `r` revert hunk).
+- `/review` — find bugs in uncommitted changes; `/review <branch>` or `/review commit <ref>` for others.
 - `/search <query>` or `Ctrl+F` — search the transcript.
 - `/doctor` — provider, auth, sandbox, catalog, logging and session diagnostics.
 - `/usage` — session tokens, cost and prompt-cache hit rate, prefix fingerprint and drift diagnostics (`/cache` opens the same report, `/cache clear` resets diagnostics).

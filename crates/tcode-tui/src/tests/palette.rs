@@ -59,6 +59,7 @@ fn command_palette_filters_and_keeps_models_single() {
             "/plan",
             "/auth",
             "/diff",
+            "/review",
             "/search",
             "/skills",
             "/commands",

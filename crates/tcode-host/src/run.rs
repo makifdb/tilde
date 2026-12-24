@@ -167,6 +167,38 @@ pub(crate) fn drain_pending_commands(
     }
 }
 
+/// Runs a subagent tool in background mode and returns the context message for
+/// the main agent, or `None` when the subagent could not be started.
+async fn start_subagent(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    launch: SubagentLaunch,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) -> Option<Message> {
+    let Some(tool) = tools.get(&launch.tool) else {
+        emit_notice(events, format!("subagent {} is not available", launch.tool));
+        return None;
+    };
+    let args = serde_json::json!({
+        "prompt": launch.prompt,
+        "description": launch.description,
+        "background": true,
+    });
+    match tool.execute(context, args, CancellationToken::new()).await {
+        Ok(output) => {
+            emit_notice(events, output.summary);
+            Some(Message::synthetic_user(
+                MessageKind::SubagentLaunch,
+                launch.context,
+            ))
+        }
+        Err(error) => {
+            emit_notice(events, format!("cannot start {}: {error}", launch.tool));
+            None
+        }
+    }
+}
+
 struct LoopState {
     agent: Agent,
     steering: Arc<Mutex<VecDeque<UserPrompt>>>,
@@ -346,6 +378,25 @@ impl LoopState {
             }),
             Some(AgentCommand::InjectContext { kind, text }) => {
                 self.agent.inject_context(kind, text);
+            }
+            Some(AgentCommand::StartSubagent(launch)) => {
+                // Attaching a session later would switch sessions and cancel
+                // the child, so the session must exist before it starts.
+                if lazy_session && self.agent.session_path().is_none() {
+                    ensure_lazy_session(
+                        &mut self.agent,
+                        event_tx,
+                        self.session_hook.as_ref(),
+                        &mut self.pending_new_session,
+                    );
+                    self.fork_source = ForkSource::capture(&self.agent);
+                }
+                let source = &self.fork_source;
+                if let Some(message) =
+                    start_subagent(&source.tools, &source.tool_context, launch, event_tx).await
+                {
+                    self.agent.inject_context_message(message);
+                }
             }
             Some(AgentCommand::Goal(command)) => {
                 handle_goal_command(&mut self.agent, event_tx, &mut self.queue, command);
@@ -659,6 +710,18 @@ pub(crate) async fn run_prompt(
                 }
                 Some(AgentCommand::InjectContext { kind, text }) => {
                     pending_context.push_back(Message::synthetic_user(kind, text));
+                }
+                Some(AgentCommand::StartSubagent(launch)) => {
+                    if let Some(message) = start_subagent(
+                        &fork_source.tools,
+                        &fork_source.tool_context,
+                        launch,
+                        events,
+                    )
+                    .await
+                    {
+                        pending_context.push_back(message);
+                    }
                 }
                 Some(AgentCommand::Goal(command)) => {
                     if matches!(command, GoalCommand::Pause | GoalCommand::Drop) {

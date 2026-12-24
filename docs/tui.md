@@ -246,6 +246,16 @@ Session commands in the TUI:
 - `/diff` opens a hunk review palette (`a`/Enter accept, `r` reverse-apply the
   hunk with `git apply --reverse`, Esc close); `/diff raw` prints the previous
   status/stat/diff text summary.
+- `/review [<branch> | commit <ref>]` starts a background reviewer subagent on
+  the uncommitted changes, on everything since the merge base with `<branch>`
+  (uncommitted changes included), or on one commit. Untracked files are part of
+  the first two. The reviewer has its own context and no write or edit tool; it
+  reads the change with git and reports bugs with severity and `path:line`. You
+  can keep working meanwhile: progress is in `/tasks`, and the report wakes the
+  main agent, which presents it without fixing anything until you ask. Typing the
+  command is the approval, so manual mode does not ask again; plan mode refuses
+  it. With `--no-subagent` the main agent does the review in the conversation. A
+  custom `review` command takes precedence.
 - `/search <query>` (or `Ctrl+F`) searches history, live and pending transcript
   cells, including commands and recent tool output.
 - `/goal <objective>` starts an autonomous session goal persisted in the

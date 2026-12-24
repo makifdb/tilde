@@ -39,7 +39,7 @@ use tcode_core::{
     ToolUsageStat, Usage, UserPrompt, UserPromptKind, AUTO_MODE_INSTRUCTION, HISTORY_PAGE_MESSAGES,
     HISTORY_SNAPSHOT_REQUEST_ID, INITIAL_HISTORY_MESSAGES, YOLO_MODE_INSTRUCTION,
 };
-use tcode_host::{AgentHandle, LoopCondition, LoopSpec};
+use tcode_host::{AgentHandle, LoopCondition, LoopSpec, SubagentLaunch};
 use tcode_providers::auth::{
     auth_spec, build_api_key_provider, open_browser, provider_statuses_configured,
     unconfigured_provider, verify_api_key, ProviderAuthSpec, ProviderStatus, VerifyOutcome,

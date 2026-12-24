@@ -217,6 +217,71 @@ pub(crate) fn git_apply_reverse(patch: &str) -> Result<(), String> {
     }
 }
 
+/// A resolved `/review` target with at least one change in it.
+#[derive(Debug)]
+pub(crate) struct ReviewScope {
+    pub(crate) label: String,
+    /// Read-only git command that prints the change.
+    pub(crate) command: String,
+    pub(crate) untracked: Vec<String>,
+}
+
+/// Resolves refs to commit ids and rejects empty changes before a model runs.
+pub(crate) fn resolve_review(cwd: &Path, target: &ReviewTarget) -> Result<ReviewScope, String> {
+    let cwd = cwd.to_string_lossy();
+    let git = |args: &[&str]| {
+        let mut full = vec!["-C", cwd.as_ref()];
+        full.extend_from_slice(args);
+        git_output(&full)
+    };
+    git(&["rev-parse", "--git-dir"])?;
+    let commit_id = |rev: &str| {
+        git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .map(|id| id.trim().to_string())
+        .map_err(|_| format!("unknown git ref: {rev}"))
+    };
+    let (label, base) = match target {
+        ReviewTarget::Commit(rev) => {
+            let id = commit_id(rev)?;
+            // `--first-parent` shows what a merge commit brought in.
+            let files = git(&["show", "--first-parent", "--name-only", "--format=", &id])?;
+            if files.trim().is_empty() {
+                return Err(format!("nothing to review in commit {rev}"));
+            }
+            return Ok(ReviewScope {
+                label: format!("commit {}", id.get(..12).unwrap_or(&id)),
+                command: format!("git show --no-ext-diff --first-parent {id}"),
+                untracked: Vec::new(),
+            });
+        }
+        ReviewTarget::Uncommitted => ("uncommitted changes".to_string(), commit_id("HEAD")?),
+        ReviewTarget::Branch(branch) => {
+            let id = commit_id(branch)?;
+            let base = git(&["merge-base", "HEAD", &id])
+                .map_err(|_| format!("no common history with {branch}"))?;
+            (format!("changes since {branch}"), base.trim().to_string())
+        }
+    };
+    let changed = git(&["diff", "--no-ext-diff", "--name-only", &base])?;
+    let untracked: Vec<String> = git(&["ls-files", "--others", "--exclude-standard", ":/"])?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if changed.trim().is_empty() && untracked.is_empty() {
+        return Err(format!("nothing to review: no {label}"));
+    }
+    Ok(ReviewScope {
+        label,
+        command: format!("git diff --no-ext-diff {base}"),
+        untracked,
+    })
+}
+
 pub(crate) fn git_diff_text() -> String {
     let status = match git_output(&["status", "--short"]) {
         Ok(status) => status,

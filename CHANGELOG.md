@@ -7,6 +7,7 @@ semantic versioning once releases begin.
 
 ### Added
 
+- **Code review** (`/review [<branch> | commit <ref>]`): a background reviewer subagent with its own context reports bugs in uncommitted changes, a branch or a commit. The built-in `reviewer` profile has no write or edit tool and can be replaced by a custom profile of the same name.
 - **Configuration and credentials**: layered `config.toml` (user + narrowing project config), `keyring`/`auto`/`file`/`ephemeral` credential backends, labeled multi-account auth, `api_key_helper`, and MCP OAuth token storage under XDG paths.
 - **Online model catalog**: models.dev v2 provider shards (DeepSeek, OpenAI, Anthropic, Google) and OpenRouter `/models` with ETag/304 revalidation, SHA-256 shard verification, TTL disk cache, local overrides, offline fallback, and bundled snapshot. `/models refresh`, `/doctor`, `/usage`, and `--list-models` report source and freshness.
 - **Providers**: Anthropic Messages API (`anthropic`), Google Gemini `streamGenerateContent` (`gemini`), and OpenAI Responses API (`openai-responses`) alongside OpenAI-compatible providers.

@@ -386,7 +386,7 @@ fn register_subagent_tools(
             .with_manager(manager.clone())
             .with_shell(shell.clone()),
     );
-    for profile in tcode_core::discover_agents(cwd) {
+    for profile in tcode_core::available_agents(cwd) {
         tools.register(
             TaskTool::custom(profile, provider.clone(), config.clone(), args.retrieval)
                 .with_permits(permits.clone())

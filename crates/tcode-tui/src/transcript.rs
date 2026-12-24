@@ -117,6 +117,7 @@ pub(crate) fn history_cells_from_messages(
                             | MessageKind::GoalBudgetLimit
                             | MessageKind::TodoContinuation
                             | MessageKind::UserShellResult
+                            | MessageKind::SubagentLaunch
                     )
                 ) {
                     continue;

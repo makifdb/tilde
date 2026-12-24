@@ -51,8 +51,9 @@ pub use context::ProjectContext;
 pub use diagnostics::{diagnostics_for, format_diagnostics, Diagnostic, LspServerConfig};
 pub use event::{AgentEvent, RunEnd, UserPromptKind};
 pub use extensions::{
-    discover_agents, discover_commands, discover_skills, expand_command, find_command, find_skill,
-    skill_prompt, skills_index, AgentProfile, CustomCommand, Skill,
+    available_agents, discover_agents, discover_commands, discover_skills, expand_command,
+    find_command, find_skill, reviewer_agent, skill_prompt, skills_index, AgentProfile,
+    CustomCommand, Skill, REVIEWER_AGENT, REVIEWER_PROMPT,
 };
 pub use goal::{
     validate_goal_budget, validate_goal_objective, validate_goal_reason, Goal, GoalCommand,

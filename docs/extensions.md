@@ -41,7 +41,8 @@ description: Fix one issue and summarize it
 Fix issue $1. Read the relevant files first. Arguments: $ARGUMENTS
 ```
 
-Use `/commands` to list them. Built-in commands take precedence; unknown
+Use `/commands` to list them. Built-in commands take precedence, except that a
+custom `review` replaces the built-in `/review`; unknown
 `/name args` invokes the matching custom command.
 
 ## Custom subagent profiles
@@ -68,6 +69,11 @@ You run the test suite and fix failures inside your scope. Report changed files.
   to safe commands).
 - `model`, `variant` and `thinking` set defaults when the tool call does not
   override them.
+
+A built-in `reviewer` profile (`read`, `glob`, `grep`, `index`, `bash`) backs
+`/review` and is available to the model as `agent_reviewer`. A profile of your
+own named `reviewer` replaces it, for example to set a different model or add
+project rules; keep `bash` in its tools so it can read the diff.
 
 The built-in `worker` also has `bash` for safe build/test/lint commands and is
 sandboxed when `--sandbox` is active. Both `task` and `worker` remain available

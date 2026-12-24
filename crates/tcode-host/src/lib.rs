@@ -81,6 +81,6 @@ mod session;
 
 use btw::*;
 use handle::*;
-pub use handle::{AgentHandle, LocalHost};
+pub use handle::{AgentHandle, LocalHost, SubagentLaunch};
 use run::*;
 use session::*;

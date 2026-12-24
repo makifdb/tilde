@@ -26,6 +26,9 @@ pub enum MessageKind {
     GoalBudgetLimit,
     /// Bounded result of a local `!` shell command explicitly shared by the user.
     UserShellResult,
+    /// Tells the model that the user started a subagent directly, and how to
+    /// treat its report.
+    SubagentLaunch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

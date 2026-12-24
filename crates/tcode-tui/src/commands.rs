@@ -358,6 +358,17 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         hidden: false,
     },
     CommandSpec {
+        name: "/review",
+        category: CommandCategory::Tools,
+        summary: "Find bugs in a change: /review [<branch> | commit <ref>]",
+        subcommands: &[SubcommandSpec {
+            name: "commit",
+            summary: "Review one commit: /review commit <ref>",
+            needs_arg: true,
+        }],
+        hidden: false,
+    },
+    CommandSpec {
         name: "/search",
         category: CommandCategory::Tools,
         summary: "Search the transcript: /search <query>",
@@ -752,6 +763,52 @@ pub(crate) fn init_prompt(target: &Path) -> String {
          Use the write tool and report the result.",
         target = target.display()
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReviewTarget {
+    Uncommitted,
+    Branch(String),
+    Commit(String),
+}
+
+pub(crate) const REVIEW_USAGE: &str = "usage: /review [<branch> | commit <ref>]";
+
+pub(crate) fn parse_review_target(rest: &str) -> Result<ReviewTarget, String> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    // A leading dash would reach git as an option.
+    if words.iter().any(|word| word.starts_with('-')) {
+        return Err(REVIEW_USAGE.to_string());
+    }
+    match words.as_slice() {
+        [] => Ok(ReviewTarget::Uncommitted),
+        ["commit", rev] => Ok(ReviewTarget::Commit(rev.to_string())),
+        ["commit"] => Err(REVIEW_USAGE.to_string()),
+        [branch] => Ok(ReviewTarget::Branch(branch.to_string())),
+        _ => Err(REVIEW_USAGE.to_string()),
+    }
+}
+
+const REVIEW_UNTRACKED_MAX: usize = 100;
+
+pub(crate) fn review_prompt(scope: &ReviewScope) -> String {
+    let mut prompt = format!(
+        "Review {}.\nGet the change with: `{}`",
+        scope.label, scope.command
+    );
+    if !scope.untracked.is_empty() {
+        prompt.push_str("\n\nUntracked files that belong to the change:");
+        for path in scope.untracked.iter().take(REVIEW_UNTRACKED_MAX) {
+            prompt.push_str(&format!("\n- {path}"));
+        }
+        if scope.untracked.len() > REVIEW_UNTRACKED_MAX {
+            prompt.push_str(&format!(
+                "\n- ... +{} more; list them with `git ls-files --others --exclude-standard`",
+                scope.untracked.len() - REVIEW_UNTRACKED_MAX
+            ));
+        }
+    }
+    prompt
 }
 
 pub(crate) fn local_command(input: &str) -> Option<String> {

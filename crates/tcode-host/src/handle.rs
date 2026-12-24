@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// A background subagent started by the user instead of by the model.
+#[derive(Debug, Clone)]
+pub struct SubagentLaunch {
+    /// Registered subagent tool, for example `agent_reviewer`.
+    pub tool: String,
+    pub prompt: String,
+    /// Short label for the task card.
+    pub description: String,
+    /// Told to the main agent once the subagent started, so it knows why the
+    /// report arrives and what to do with it.
+    pub context: String,
+}
+
 pub(crate) enum AgentCommand {
     Prompt(UserPrompt),
     Steer(UserPrompt),
@@ -17,6 +30,8 @@ pub(crate) enum AgentCommand {
         notice: String,
         usage: Option<Usage>,
     },
+    /// Starts a background subagent on the user's behalf (`/review`).
+    StartSubagent(SubagentLaunch),
     /// User-level goal lifecycle command (`/goal ...`).
     Goal(GoalCommand),
     /// Asks the host to emit `AgentEvent::Idle` once the queue is drained.
@@ -222,6 +237,14 @@ impl AgentHandle {
             notice: notice.into(),
             usage,
         });
+    }
+
+    /// Starts a background subagent directly, also while a turn is running.
+    /// The user asked for it, so no approval is requested; the subagent keeps
+    /// its own tool restrictions. Its report arrives like any other background
+    /// result.
+    pub fn start_subagent(&self, launch: SubagentLaunch) {
+        let _ = self.tx.send(AgentCommand::StartSubagent(launch));
     }
 
     /// Applies a user-level goal lifecycle command.
