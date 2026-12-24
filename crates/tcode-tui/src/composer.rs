@@ -1119,6 +1119,19 @@ impl App {
         }
     }
 
+    /// Sets the draft aside until the composer is empty again.
+    pub(crate) fn stash_draft(&mut self) {
+        if self.input.trim().is_empty() {
+            return;
+        }
+        self.stashed_drafts.push(StashedDraft {
+            input: std::mem::take(&mut self.input),
+            cursor: self.cursor,
+            pasted_texts: std::mem::take(&mut self.pasted_texts),
+            paste_seq: self.paste_seq,
+        });
+    }
+
     /// Replaces the composer with a `/tasks send` prompt for `id`; the current
     /// draft comes back once that prompt is sent or erased.
     pub(crate) fn start_task_message(&mut self, id: u64) {
@@ -1126,12 +1139,8 @@ impl App {
             .input
             .strip_prefix("/tasks send ")
             .is_some_and(|rest| rest.trim().parse::<u64>().is_ok());
-        if !self.input.trim().is_empty() && !unused_prompt {
-            self.stashed_drafts.push(StashedDraft {
-                input: std::mem::take(&mut self.input),
-                cursor: self.cursor,
-                pasted_texts: std::mem::take(&mut self.pasted_texts),
-            });
+        if !unused_prompt {
+            self.stash_draft();
         }
         let text = format!("/tasks send {id} ");
         let cursor = text.len();
@@ -1145,6 +1154,8 @@ impl App {
         }
         if let Some(draft) = self.stashed_drafts.pop() {
             self.pasted_texts = draft.pasted_texts;
+            // Keeps the next paste from reusing a restored placeholder.
+            self.paste_seq = self.paste_seq.max(draft.paste_seq);
             self.replace_input(draft.input, draft.cursor);
         }
     }

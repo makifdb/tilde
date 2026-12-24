@@ -162,6 +162,8 @@ async fn escape_cancels_running_shell_then_closes_modal_before_quitting() {
     assert!(app.shell_modal.is_none());
     assert!(!app.quit);
     app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert!(!app.quit, "the first escape only arms quitting");
+    app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     assert!(app.quit, "escape quits again once the modal is closed");
 }
 

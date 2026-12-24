@@ -61,10 +61,10 @@ impl App {
                 }
             }
             GlobalAction::SearchTranscript => {
-                self.input = "/search ".to_string();
-                self.cursor = self.input.len();
-                self.composer_scroll = 0;
-                self.dirty = true;
+                if !self.input.starts_with("/search") {
+                    self.stash_draft();
+                    self.replace_input("/search ".to_string(), usize::MAX);
+                }
             }
             GlobalAction::PasteImage => self.request_clipboard_paste(),
             GlobalAction::FollowLatest => self.jump_to_latest(),

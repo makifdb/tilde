@@ -705,11 +705,14 @@ async fn approval_over_tasks_modal_receives_the_keys() {
     let id = register_running_task(&app, "first");
     app.run_command("/tasks");
     let (reply, mut decision) = oneshot::channel();
-    app.on_approval(ApprovalPrompt {
-        request: bash_request("cargo test"),
-        reply,
-        source: None,
-    });
+    open_settled_approval(
+        &mut app,
+        ApprovalPrompt {
+            request: bash_request("cargo test"),
+            reply,
+            source: None,
+        },
+    );
     draw_screen(&mut app);
     press(&mut app, KeyCode::Char('x'));
     assert_eq!(app.tasks.get(id).unwrap().status, SubagentStatus::Running);

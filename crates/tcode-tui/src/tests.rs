@@ -27,6 +27,12 @@ fn bash_request(command: &str) -> ApprovalRequest {
     request
 }
 
+/// Opens a permission card that has been on screen long enough to answer.
+fn open_settled_approval(app: &mut App, prompt: ApprovalPrompt) {
+    app.on_approval(prompt);
+    app.typing_guard_until = None;
+}
+
 /// Draws the composer the way `render_composer` does and returns the screen rows.
 fn composer_screen(input: &str, area: Rect, scroll: usize) -> Vec<String> {
     use ratatui::backend::TestBackend;
@@ -225,7 +231,13 @@ fn permission_modal_screen(
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
         .draw(|frame| {
-            render_permission_modal(frame, Rect::new(0, 0, width, height), request, selected);
+            render_permission_modal(
+                frame,
+                Rect::new(0, 0, width, height),
+                request,
+                selected,
+                &mut 0,
+            );
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
