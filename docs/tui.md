@@ -91,7 +91,8 @@ Shift modifier) inserts a newline. Arrow keys, `Home`/`End`, `Backspace` and
 `Delete` edit the composer at the cursor. `Ctrl+Z` undoes; `Ctrl+W` and
 `Alt+Backspace` delete a word; `Ctrl+Left/Right` or
 `Alt+Left/Right` move by word; `Ctrl+K` / `Ctrl+U` kill to line end/start and
-`Ctrl+Y` yanks. `Ctrl+C` aborts the active run; when idle it clears the composer
+`Ctrl+Y` yanks. `Ctrl+A` / `Ctrl+E` move to line start/end, and `Alt+B` / `Alt+F` /
+`Alt+D` work like `Alt+Left` / `Alt+Right` / `Alt+Delete`. `Ctrl+C` aborts the active run; when idle it clears the composer
 draft (recoverable with `Ctrl+Z`), and pressing it twice on an empty composer
 quits; `Esc` does the same when idle. The second press counts only while the hint
 is visible. Multi-line paste is preserved, and ↑/↓ recall
@@ -109,7 +110,8 @@ until the agent actually admits them, then enter the transcript at that point;
 `Alt+Up` (`Shift+Up` or `Ctrl+Up`) or clicking a band row recalls a queued message
 into the editor, `/queue` lists the queue (`/queue clear` drops it), and an empty
 `Enter` (or `Esc`) aborts the active run so queued steering is sent next.
-`/keys` lists the global bindings.
+`/keys` lists the global bindings. The `/` and `@` palettes work during a run;
+commands that need an idle agent are dimmed and do not run until it ends.
 Type `@` to open the workspace file palette; Tab or Enter inserts the selected
 path. Selecting an image or PDF attaches it instead of inserting the path.
 `Ctrl+V` pastes an image from the clipboard as an attachment (or falls back to

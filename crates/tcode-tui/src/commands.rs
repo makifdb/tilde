@@ -528,6 +528,41 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// Commands that refuse to start while the agent is running. Bare commands
+/// cover their arguments; longer entries match one subcommand.
+const IDLE_COMMANDS: &[&str] = &[
+    "/new",
+    "/resume",
+    "/undo",
+    "/retry",
+    "/fork",
+    "/rename",
+    "/compact",
+    "/export",
+    "/init",
+    "/leaf",
+    "/models",
+    "/variant",
+    "/auth login",
+    "/auth logout",
+    "/auth use",
+    "/plan approve",
+    "/thinking on",
+    "/thinking off",
+    "/context files",
+];
+
+pub(crate) fn command_needs_idle(command: &str) -> bool {
+    let command = command.trim();
+    // Bare `/auth` opens the credential picker; `/auth status` always works.
+    command == "/auth"
+        || IDLE_COMMANDS.iter().any(|idle| {
+            command
+                .strip_prefix(idle)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+}
+
 pub(crate) fn command_palette_item(spec: &'static CommandSpec) -> PaletteItem {
     PaletteItem {
         label: spec.name.to_string(),

@@ -850,6 +850,7 @@ impl App {
                 paint_selection(frame, body_area, selection);
             }
         } else if let Some(palette) = self.palette.as_mut() {
+            palette.run_active = self.active;
             let preview_rows =
                 palette_preview_rows(palette.kind, transcript_area.width, transcript_area.height);
             let height =

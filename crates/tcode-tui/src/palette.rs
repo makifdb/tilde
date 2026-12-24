@@ -78,6 +78,8 @@ pub(crate) struct Palette {
     pub(crate) model_auth: BTreeMap<String, bool>,
     pub(crate) preview_texts: Vec<String>,
     pub(crate) delete_armed: Option<String>,
+    /// The agent is running, so commands that need it idle are dimmed.
+    pub(crate) run_active: bool,
 }
 
 impl Palette {
@@ -98,7 +100,13 @@ impl Palette {
             model_auth: BTreeMap::new(),
             preview_texts: Vec::new(),
             delete_armed: None,
+            run_active: false,
         }
+    }
+
+    /// True for a command the running agent blocks.
+    pub(crate) fn blocked(&self, item: &PaletteItem) -> bool {
+        self.run_active && self.kind == PaletteKind::Commands && command_needs_idle(&item.value)
     }
 
     pub(crate) fn with_subtitle(mut self, subtitle: String) -> Self {
@@ -471,6 +479,14 @@ pub(crate) fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palett
     let end = (offset + visible).min(len);
     palette.load_visible_items(offset, end);
     let hint = match palette.kind {
+        PaletteKind::Commands
+            if palette
+                .items
+                .get(palette.selected)
+                .is_some_and(|item| palette.blocked(item)) =>
+        {
+            "available when the run ends"
+        }
         PaletteKind::Commands => "Tab complete · Enter run",
         PaletteKind::Models | PaletteKind::ModelScopes => "Enter select · type filter",
         PaletteKind::Modes | PaletteKind::Variants => "Enter select",
@@ -558,6 +574,8 @@ pub(crate) fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palett
             let selected = index == palette.selected;
             let style = if selected {
                 theme::selected()
+            } else if palette.blocked(item) {
+                theme::muted()
             } else {
                 Style::default()
             };
@@ -777,7 +795,7 @@ impl App {
     }
 
     pub(crate) fn update_palette(&mut self) {
-        if self.history_search.is_some() || self.active || !self.pending_approvals.is_empty() {
+        if self.history_search.is_some() || !self.pending_approvals.is_empty() {
             self.palette = None;
             return;
         }
@@ -1416,6 +1434,16 @@ impl App {
             return;
         };
         if item.header {
+            return;
+        }
+        if self.active
+            && self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.kind == PaletteKind::Commands)
+            && command_needs_idle(&item.value)
+        {
+            self.show_toast(format!("{} needs the run to end first", item.label));
             return;
         }
         let Some(palette) = self.palette.take() else {

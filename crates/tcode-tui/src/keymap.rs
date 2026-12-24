@@ -16,6 +16,8 @@ pub(crate) enum GlobalAction {
     ToggleTools,
     DeleteWordBackward,
     DeleteWordForward,
+    LineStart,
+    LineEnd,
     WordLeft,
     WordRight,
     FollowUpSubmit,
@@ -97,17 +99,27 @@ pub(crate) const GLOBAL_ACTIONS: &[ActionSpec] = &[
     },
     ActionSpec {
         action: GlobalAction::DeleteWordForward,
-        keys: "Ctrl+Delete / Alt+Delete",
+        keys: "Ctrl+Delete / Alt+Delete / Alt+D",
         description: "Delete the next word",
     },
     ActionSpec {
+        action: GlobalAction::LineStart,
+        keys: "Ctrl+A / Home",
+        description: "Move to line start",
+    },
+    ActionSpec {
+        action: GlobalAction::LineEnd,
+        keys: "Ctrl+E / End",
+        description: "Move to line end",
+    },
+    ActionSpec {
         action: GlobalAction::WordLeft,
-        keys: "Ctrl+Left / Alt+Left",
+        keys: "Ctrl+Left / Alt+Left / Alt+B",
         description: "Move back one word",
     },
     ActionSpec {
         action: GlobalAction::WordRight,
-        keys: "Ctrl+Right / Alt+Right",
+        keys: "Ctrl+Right / Alt+Right / Alt+F",
         description: "Move forward one word",
     },
     ActionSpec {
@@ -158,6 +170,20 @@ pub(crate) fn is_ctrl_c(key: &KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'c'))
 }
 
+/// Many terminals, macOS ones above all, send Option+Left/Right/Delete as the
+/// readline chords Alt+B/F/D.
+pub(crate) fn normalize_word_chord(key: &mut KeyEvent) {
+    if key.modifiers != KeyModifiers::ALT {
+        return;
+    }
+    key.code = match key.code {
+        KeyCode::Char('b') => KeyCode::Left,
+        KeyCode::Char('f') => KeyCode::Right,
+        KeyCode::Char('d') => KeyCode::Delete,
+        code => code,
+    };
+}
+
 pub(crate) fn map_global_action(key: &KeyEvent) -> Option<GlobalAction> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -174,6 +200,8 @@ pub(crate) fn map_global_action(key: &KeyEvent) -> Option<GlobalAction> {
     }
     match (ctrl, alt, key.code) {
         (true, false, KeyCode::Char(ch)) => match ch.to_ascii_lowercase() {
+            'a' => Some(GlobalAction::LineStart),
+            'e' => Some(GlobalAction::LineEnd),
             'c' => Some(GlobalAction::Abort),
             'd' => Some(GlobalAction::Quit),
             'z' => Some(GlobalAction::Undo),

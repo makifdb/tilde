@@ -568,3 +568,48 @@ async fn model_picker_connects_missing_provider_inline_and_opens_models_after_sa
         last_notice_text(&app)
     );
 }
+
+#[tokio::test]
+async fn command_palette_opens_during_a_run_and_holds_idle_commands() {
+    let mut app = auth_test_app(None);
+    app.active = true;
+    for ch in "/new".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    let screen = render_screen(&mut app, 90, 24).join("\n");
+    assert!(screen.contains("available when the run ends"), "{screen}");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input, "/new", "a blocked command keeps the input");
+    assert!(app.palette.is_some());
+
+    app.input.clear();
+    app.cursor = 0;
+    for ch in "/tasks".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tasks_modal.is_some());
+    assert!(app.active);
+}
+
+#[tokio::test]
+async fn dimmed_commands_match_the_ones_a_run_refuses() {
+    for spec in COMMANDS {
+        let subcommands = spec.subcommands.iter().map(|sub| format!(" {}", sub.name));
+        for suffix in std::iter::once(String::new()).chain(subcommands) {
+            let command = format!("{}{suffix}", spec.name);
+            if !command_needs_idle(&command) {
+                continue;
+            }
+            let refused = [command.clone(), format!("{command} x")]
+                .iter()
+                .any(|text| {
+                    let mut app = auth_test_app(None);
+                    app.active = true;
+                    app.run_command(text);
+                    last_notice_text(&app).is_some_and(|text| text.contains("abort the active run"))
+                });
+            assert!(refused, "{command} runs while the agent is active");
+        }
+    }
+}
