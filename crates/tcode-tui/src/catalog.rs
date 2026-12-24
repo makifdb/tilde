@@ -36,12 +36,17 @@ pub(crate) fn catalog_refresh_needed(options: &CatalogOptions, snapshot: &Catalo
     if options.offline {
         return false;
     }
-    let missing_openrouter = options.openrouter_base_url.is_some()
-        && !snapshot
-            .models
-            .iter()
-            .any(|model| model.provider == "openrouter");
-    snapshot.meta.stale || missing_openrouter
+    let missing = |provider: &str, base_url: &Option<String>| {
+        base_url.is_some()
+            && !snapshot
+                .models
+                .iter()
+                .any(|model| model.provider == provider)
+    };
+    snapshot.meta.stale
+        || missing("openrouter", &options.openrouter_base_url)
+        || missing("opengateway", &options.opengateway_base_url)
+        || missing("flyrouter", &options.flyrouter_base_url)
 }
 
 pub(crate) fn spawn_catalog_refresh(

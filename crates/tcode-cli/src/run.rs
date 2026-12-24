@@ -241,7 +241,14 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         let tui_compact_threshold = setup.config.compact_threshold;
         let tui_hot_swap = matches!(
             settings.kind.as_str(),
-            "openai" | "deepseek" | "openrouter" | "anthropic" | "gemini" | "openai-responses"
+            "openai"
+                | "deepseek"
+                | "openrouter"
+                | "opengateway"
+                | "flyrouter"
+                | "anthropic"
+                | "gemini"
+                | "openai-responses"
         ) && args.replay.is_none()
             && args.record.is_none();
         let tui_auth = TuiAuthConfig {

@@ -10,8 +10,10 @@ use tcode_core::provider::{CompletionRequest, Provider, ProviderError, ProviderE
 use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::AnthropicProvider;
+use crate::flyrouter::FlyRouterProvider;
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiProvider;
+use crate::opengateway::OpenGatewayProvider;
 use crate::responses::OpenAiResponsesProvider;
 
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -24,7 +26,8 @@ pub struct ProviderAuthSpec {
     pub default_base_url: &'static str,
     pub key_url: &'static str,
     /// Path appended to the base URL for a cheap authenticated GET that
-    /// verifies the key. OpenRouter's `/models` is public, so it uses `/key`.
+    /// verifies the key. The `/models` lists of OpenRouter and
+    /// OpenGateway are public, so they use `/key` and `/credits`.
     pub verify_path: &'static str,
 }
 
@@ -52,6 +55,23 @@ pub const PROVIDER_AUTH_SPECS: &[ProviderAuthSpec] = &[
         default_base_url: "https://openrouter.ai/api/v1",
         key_url: "https://openrouter.ai/keys",
         verify_path: "/key",
+    },
+    ProviderAuthSpec {
+        id: "opengateway",
+        display_name: "OpenGateway",
+        env_var: "OPENGATEWAY_API_KEY",
+        default_base_url: "https://apis.opengateway.ai/v1",
+        key_url: "https://opengateway.ai/api-keys",
+        verify_path: "/credits",
+    },
+    // `/models` is public but still rejects an invalid key with 401.
+    ProviderAuthSpec {
+        id: "flyrouter",
+        display_name: "FlyRouter",
+        env_var: "FLYROUTER_API_KEY",
+        default_base_url: "https://api.flyrouter.ai/v1",
+        key_url: "https://flyrouter.ai/console/keys",
+        verify_path: "/models",
     },
     ProviderAuthSpec {
         id: "anthropic",
@@ -209,6 +229,12 @@ pub fn build_api_key_provider(
                 .with_assistant_after_tool_result(env_flag("TCODE_ASSISTANT_AFTER_TOOL_RESULT"));
             Ok(Arc::new(provider))
         }
+        "opengateway" => Ok(Arc::new(
+            OpenGatewayProvider::new(base_url, api_key).map_err(|error| error.to_string())?,
+        )),
+        "flyrouter" => Ok(Arc::new(
+            FlyRouterProvider::new(base_url, api_key).map_err(|error| error.to_string())?,
+        )),
         "openai-responses" => Ok(Arc::new(
             OpenAiResponsesProvider::new(base_url.to_string(), api_key.to_string())
                 .map_err(|error| error.to_string())?,
@@ -467,6 +493,8 @@ mod tests {
                 "deepseek",
                 "openai",
                 "openrouter",
+                "opengateway",
+                "flyrouter",
                 "anthropic",
                 "gemini",
                 "openai-responses"
@@ -484,7 +512,13 @@ mod tests {
 
     #[test]
     fn provider_identity_follows_the_configured_kind() {
-        for kind in ["openai", "deepseek", "openrouter"] {
+        for kind in [
+            "openai",
+            "deepseek",
+            "openrouter",
+            "opengateway",
+            "flyrouter",
+        ] {
             let provider =
                 build_api_key_provider(kind, "https://example.invalid/v1", "key").unwrap();
             assert_eq!(provider.name(), kind);
@@ -543,6 +577,20 @@ mod tests {
         assert_eq!(outcome, VerifyOutcome::Verified { status: 200 });
         let request = handle.join().unwrap();
         assert!(request.starts_with("GET /v1/key HTTP/1.1"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn verify_opengateway_uses_the_authenticated_credits_endpoint() {
+        let (base_url, handle) = mock_server("HTTP/1.1 200 OK", "", "{}");
+        let spec = auth_spec("opengateway").unwrap();
+        let outcome = verify_api_key(spec, &base_url, "og-test").await;
+        assert_eq!(outcome, VerifyOutcome::Verified { status: 200 });
+        let request = handle.join().unwrap().to_lowercase();
+        assert!(request.starts_with("get /v1/credits http/1.1"), "{request}");
+        assert!(
+            request.contains("authorization: bearer og-test"),
+            "{request}"
+        );
     }
 
     #[tokio::test]

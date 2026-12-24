@@ -1,5 +1,5 @@
-//! Online model catalog refresh (models.dev v2 shards + OpenRouter), with
-//! ETag/304 handling, hash verification, disk cache and bundled fallback.
+//! Online model catalog refresh (models.dev v2 shards, OpenRouter, OpenGateway and
+//! FlyRouter), with ETag/304 handling, hash verification, disk cache and bundled fallback.
 
 use crate::openrouter::{catalog_models, parse_models};
 use crate::retry::{parse_retry_after, RetryPolicy};
@@ -22,6 +22,9 @@ const BASE_PROVIDERS: [(&str, &str); 4] = [
     ("google", "gemini"),
 ];
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Shards that only supply metadata for FlyRouter, which reports no limits or
+/// capabilities. `alibaba` also resells others, so it goes last.
+const REFERENCE_SHARDS: [&str; 5] = ["xai", "zhipuai", "moonshotai", "minimax", "alibaba"];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Outcome of a refresh attempt, so callers stop reconstructing the state from
@@ -396,6 +399,7 @@ pub fn parse_models_dev_provider(
             source: doc.to_string(),
             updated,
             status,
+            endpoints: Vec::new(),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -457,6 +461,68 @@ async fn fetch_openrouter(
     }
 }
 
+/// The gateway sends no `ETag`, so its list is always downloaded in full.
+async fn fetch_opengateway(
+    client: &CatalogClient,
+    base_url: &str,
+    reference: &[ModelInfo],
+) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    match client.get(&url, None, MAX_BODY_BYTES).await? {
+        GetResult::NotModified => Err("unexpected 304 response".to_string()),
+        GetResult::Body { bytes, .. } => {
+            crate::opengateway::catalog_models(&bytes, base_url, reference)
+        }
+    }
+}
+
+async fn fetch_flyrouter(
+    client: &CatalogClient,
+    base_url: &str,
+    reference: &[ModelInfo],
+) -> Result<Vec<ModelInfo>, String> {
+    let url = crate::flyrouter::pricing_url(base_url);
+    match client.get(&url, None, MAX_BODY_BYTES).await? {
+        GetResult::NotModified => Err("unexpected 304 response".to_string()),
+        GetResult::Body { bytes, .. } => {
+            crate::flyrouter::catalog_models(&bytes, base_url, reference)
+        }
+    }
+}
+
+/// Downloads [`REFERENCE_SHARDS`]; their models never enter the catalog.
+async fn fetch_reference_models(
+    client: &CatalogClient,
+    base_url: &str,
+    index: &ModelsDevIndex,
+    errors: &mut Vec<String>,
+) -> Vec<ModelInfo> {
+    let fetches = REFERENCE_SHARDS.map(|shard| async move {
+        let entry = index
+            .providers
+            .get(shard)
+            .ok_or_else(|| format!("models.dev index has no {shard} provider entry"))?;
+        let url = format!("{base_url}/providers/{shard}.json");
+        match client.get(&url, None, MAX_BODY_BYTES).await {
+            Ok(GetResult::Body { bytes, .. }) => {
+                verify_shard(shard, &bytes, entry)?;
+                parse_models_dev_provider(shard, &bytes, "")
+                    .map_err(|error| format!("{shard} shard: {error}"))
+            }
+            Ok(GetResult::NotModified) => Err(format!("{shard} shard: unexpected 304 response")),
+            Err(error) => Err(format!("{shard} shard: {error}")),
+        }
+    });
+    let mut models = Vec::new();
+    for result in futures_util::future::join_all(fetches).await {
+        match result {
+            Ok(shard) => models.extend(shard),
+            Err(error) => errors.push(error),
+        }
+    }
+    models
+}
+
 /// Fetches the latest catalog but does not install it globally.
 pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshReport {
     if options.offline {
@@ -511,8 +577,12 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
             .as_ref()
             .is_some_and(|cache| cache.models.iter().any(|model| model.provider == *local))
     });
+    let cached_flyrouter = cached_models_for(cached.as_ref(), crate::flyrouter::PROVIDER_ID);
+    // The first FlyRouter refresh needs the index body to verify its shards.
+    let need_reference = options.flyrouter_base_url.is_some() && cached_flyrouter.is_empty();
+    let mut reference_index = None;
     let index_url = format!("{base_url}/index.json");
-    let index_etag_to_send = if have_cached_base {
+    let index_etag_to_send = if have_cached_base && !need_reference {
         index_etag.as_deref()
     } else {
         None
@@ -577,6 +647,7 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
                             Err(error) => errors.push(format!("{remote} shard: {error}")),
                         }
                     }
+                    reference_index = Some(index);
                 }
                 Err(error) => errors.push(format!("models.dev index: {error}")),
             }
@@ -616,8 +687,57 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
         }
     }
 
-    let remote_updated = models_dev_updated || openrouter_updated;
-    let changed = models_dev_changed || openrouter_changed;
+    let mut opengateway_changed = false;
+    let mut opengateway_updated = false;
+    if let Some(base) = &options.opengateway_base_url {
+        // Upstream shards fetched above fill metadata the gateway omits.
+        let reference = merge_provider_models(
+            &base_models(cached.as_ref()),
+            &fetched_models,
+            &fetched_providers,
+        );
+        match fetch_opengateway(&client, base, &reference).await {
+            Ok(models) => {
+                let provider = crate::opengateway::PROVIDER_ID;
+                opengateway_changed = cached_models_for(cached.as_ref(), provider) != models;
+                opengateway_updated = true;
+                fetched_providers.push(provider.to_string());
+                fetched_models.extend(models);
+            }
+            Err(error) => errors.push(format!("opengateway catalog: {error}")),
+        }
+    }
+
+    let mut flyrouter_changed = false;
+    let mut flyrouter_updated = false;
+    if let Some(base) = &options.flyrouter_base_url {
+        let provider = crate::flyrouter::PROVIDER_ID;
+        let mut reference = merge_provider_models(
+            &base_models(cached.as_ref()),
+            &fetched_models,
+            &fetched_providers,
+        );
+        reference.retain(|model| model.provider != provider);
+        if let Some(index) = &reference_index {
+            reference.extend(fetch_reference_models(&client, base_url, index, &mut errors).await);
+        }
+        // With an unchanged index the previous entries still hold the metadata.
+        reference.extend(cached_flyrouter.iter().cloned());
+        match fetch_flyrouter(&client, base, &reference).await {
+            Ok(models) => {
+                flyrouter_changed = cached_flyrouter != models;
+                flyrouter_updated = true;
+                fetched_providers.push(provider.to_string());
+                fetched_models.extend(models);
+            }
+            Err(error) => errors.push(format!("flyrouter catalog: {error}")),
+        }
+    }
+
+    let remote_updated =
+        models_dev_updated || openrouter_updated || opengateway_updated || flyrouter_updated;
+    let changed =
+        models_dev_changed || openrouter_changed || opengateway_changed || flyrouter_changed;
     if !remote_updated {
         let mut snapshot = load_catalog_snapshot(options);
         snapshot.meta.errors.extend(errors.clone());
@@ -630,20 +750,24 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
 
     let base = base_models(cached.as_ref());
     let merged = merge_provider_models(&base, &fetched_models, &fetched_providers);
-    let source = if options.openrouter_base_url.is_some()
-        || merged.iter().any(|model| model.provider == "openrouter")
-    {
-        "models.dev+openrouter"
-    } else {
-        "models.dev"
-    };
+    let mut source = "models.dev".to_string();
+    for (provider, active) in [
+        ("openrouter", options.openrouter_base_url.is_some()),
+        ("opengateway", options.opengateway_base_url.is_some()),
+        ("flyrouter", options.flyrouter_base_url.is_some()),
+    ] {
+        if active || merged.iter().any(|model| model.provider == provider) {
+            source.push('+');
+            source.push_str(provider);
+        }
+    }
     let now = now_secs();
     let cache = CatalogCache::new(
         now,
         index_etag,
         shard_etags,
         openrouter_etag,
-        source.to_string(),
+        source.clone(),
         merged.clone(),
     );
     if let Err(error) = save_catalog_cache(&options.cache_path, &cache) {
@@ -651,7 +775,7 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
     }
     let mut models = merged;
     let mut meta = CatalogMeta {
-        source: source.to_string(),
+        source,
         fetched_at: Some(now),
         offline: false,
         stale: false,
@@ -906,11 +1030,84 @@ mod tests {
         CatalogOptions {
             models_dev_url: base_url,
             openrouter_base_url: None,
+            opengateway_base_url: None,
+            flyrouter_base_url: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("models.json"),
             override_files: vec![dir.join("overrides.json")],
         }
+    }
+
+    /// Serves `requests` connections, picking each response by request path.
+    fn path_server(
+        requests: usize,
+        respond: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let (status, body) = respond(request.split(' ').nth(1).unwrap());
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn flyrouter_metadata_comes_from_reference_shards_and_survives_a_304_index() {
+        const PRICING: &str = r#"{"data": [{"model_name": "grok-4.7", "model_ratio": 1}]}"#;
+        let dir = temp_dir("flyrouter");
+        let shard = r#"{"models": {"grok-4.7": {"type": "chat", "name": "Grok 4.7",
+            "limit": {"context": 500000}, "capabilities": {"tools": {"supported": true}}}}}"#;
+        let index = serde_json::json!({"providers": {"xai": {
+            "hash": sha256_hex(shard.as_bytes()), "bytes": shard.len()
+        }}})
+        .to_string();
+        // Index, the one listed shard, then the pricing list.
+        let (base_url, handle) = path_server(3, move |path| match path {
+            "/index.json" => (200, index.clone()),
+            "/providers/xai.json" => (200, shard.to_string()),
+            "/api/pricing" => (200, PRICING.to_string()),
+            other => panic!("unexpected request {other}"),
+        });
+        let refresh = |base_url: String| {
+            let mut options = test_options(&dir, base_url.clone());
+            options.flyrouter_base_url = Some(format!("{base_url}/v1"));
+            async move { refresh_catalog_data(&options).await }
+        };
+        let grok = |report: &CatalogRefreshReport| {
+            let models = &report.snapshot.models;
+            assert!(models.iter().all(|model| model.provider != "xai"));
+            let model = models.iter().find(|model| model.provider == "flyrouter");
+            let model = model.expect("flyrouter model");
+            (model.name.clone(), model.context_window)
+        };
+        let report = refresh(base_url).await;
+        handle.join().unwrap();
+        assert_eq!(report.outcome, CatalogRefreshOutcome::Updated);
+        assert!(report.snapshot.meta.source.ends_with("+flyrouter"));
+        assert_eq!(grok(&report), ("Grok 4.7".to_string(), 500_000));
+
+        let (base_url, handle) = path_server(2, |path| match path {
+            "/index.json" => (304, String::new()),
+            "/api/pricing" => (200, PRICING.to_string()),
+            other => panic!("unexpected request {other}"),
+        });
+        let report = refresh(base_url).await;
+        handle.join().unwrap();
+        assert_eq!(grok(&report), ("Grok 4.7".to_string(), 500_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1064,6 +1261,8 @@ mod tests {
         let options = CatalogOptions {
             models_dev_url: "http://127.0.0.1:1".to_string(),
             openrouter_base_url: None,
+            opengateway_base_url: None,
+            flyrouter_base_url: None,
             ttl_secs: 60,
             offline: true,
             cache_path: dir.join("models.json"),

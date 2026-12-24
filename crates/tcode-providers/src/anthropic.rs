@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate};
+use crate::transport::{build_client, next_chunk, send_with_retry, truncate, with_session_header};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -22,6 +22,8 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    bearer_auth: bool,
+    session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
 
@@ -35,12 +37,26 @@ impl AnthropicProvider {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            bearer_auth: false,
+            session_header: None,
             retry: RetryPolicy::default(),
         })
     }
 
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry = policy;
+        self
+    }
+
+    /// Authenticates with `Authorization: Bearer` instead of `x-api-key`.
+    pub fn with_bearer_auth(mut self, enabled: bool) -> Self {
+        self.bearer_auth = enabled;
+        self
+    }
+
+    /// Sends the session's cache key in `header` for gateway attribution.
+    pub fn with_session_header(mut self, header: &'static str) -> Self {
+        self.session_header = Some(header);
         self
     }
 }
@@ -63,12 +79,20 @@ impl Provider for AnthropicProvider {
         };
         let body = build_request(&request)?;
         let response = send_with_retry(&self.retry, &cancel, || {
-            self.client
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("content-type", "application/json")
-                .json(&body)
+            let builder = self.client.post(&url);
+            let builder = if self.bearer_auth {
+                builder.bearer_auth(&self.api_key)
+            } else {
+                builder.header("x-api-key", &self.api_key)
+            };
+            with_session_header(
+                builder,
+                self.session_header,
+                request.prompt_cache_key.as_deref(),
+            )
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("content-type", "application/json")
+            .json(&body)
         })
         .await?;
 
@@ -80,6 +104,7 @@ impl Provider for AnthropicProvider {
             let mut output_tokens = 0u64;
             let mut cache_read = 0u64;
             let mut cache_write = 0u64;
+            let mut cost_usd = None;
             let mut saw_terminal = false;
 
             'stream: loop {
@@ -202,6 +227,10 @@ impl Provider for AnthropicProvider {
                             if let Some(tokens) = value.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                                 output_tokens = tokens;
                             }
+                            // Gateways add the charged amount; Anthropic omits it.
+                            if let Some(cost) = value.pointer("/usage/cost").and_then(Value::as_f64) {
+                                cost_usd = Some(cost);
+                            }
                         }
                         "message_stop" => {
                             saw_terminal = true;
@@ -222,7 +251,7 @@ impl Provider for AnthropicProvider {
                 output: output_tokens,
                 cache_read,
                 cache_write,
-                cost_usd: None,
+                cost_usd,
             });
             yield ProviderEvent::Done { stop };
         };
@@ -342,21 +371,27 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
     // Cache the growing conversation prefix through the latest user/tool-result
     // block. System and tool definitions get their own breakpoints below.
     add_message_cache_control(&mut messages);
-    let mut max_tokens = request.max_tokens.unwrap_or(8192);
-    let thinking = request
+    let adaptive = uses_adaptive_thinking(&request.model);
+    let mut max_tokens = request
+        .max_tokens
+        .unwrap_or(if adaptive { 32_000 } else { 8192 });
+    let effort = request
         .reasoning_effort
         .as_deref()
-        .filter(|effort| *effort != "off")
-        .map(|effort| {
-            let budget = match effort {
-                "low" | "minimal" => 1024u32,
-                "high" => 8192,
-                "max" => 16000,
-                _ => 4096,
-            };
-            max_tokens = max_tokens.max(budget + 4096).max(budget + 1024);
-            json!({"type": "enabled", "budget_tokens": budget})
-        });
+        .filter(|effort| *effort != "off");
+    let thinking = effort.map(|effort| {
+        if adaptive {
+            return json!({"type": "adaptive", "display": "summarized"});
+        }
+        let budget = match effort {
+            "low" | "minimal" => 1024u32,
+            "high" => 8192,
+            "max" => 16000,
+            _ => 4096,
+        };
+        max_tokens = max_tokens.max(budget + 4096).max(budget + 1024);
+        json!({"type": "enabled", "budget_tokens": budget})
+    });
     let tools: Vec<Value> = request
         .tools
         .iter()
@@ -391,10 +426,35 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
     }
     if let Some(thinking) = thinking {
         body["thinking"] = thinking;
-    } else if let Some(temperature) = request.temperature {
+        if let Some(effort) = effort.filter(|_| adaptive) {
+            let effort = if effort == "minimal" { "low" } else { effort };
+            body["output_config"] = json!({"effort": effort});
+        }
+    } else if let Some(temperature) = request.temperature.filter(|_| !adaptive) {
         body["temperature"] = json!(temperature);
     }
     Ok(body)
+}
+
+/// Claude 4.6 and later take adaptive thinking plus an effort level. Most of
+/// them reject `budget_tokens` and sampling parameters with a 400; older models
+/// only know the token budget.
+fn uses_adaptive_thinking(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return false;
+    };
+    let mut parts = rest.split('-').skip(1).map(str::parse::<u32>);
+    let Some(Ok(major)) = parts.next() else {
+        return false;
+    };
+    // A long number is a snapshot date, not a minor version.
+    let minor = match parts.next() {
+        Some(Ok(minor)) if minor < 100 => minor,
+        _ => 0,
+    };
+    // `claude-3-5-sonnet` style ids put the version first.
+    !rest.starts_with(|ch: char| ch.is_ascii_digit()) && (major, minor) >= (4, 6)
 }
 
 fn cache_control() -> Value {
@@ -470,6 +530,36 @@ fn map_stop(reason: &str) -> StopReason {
 mod tests {
     use super::*;
     use tcode_core::{Message, ToolCall};
+
+    #[test]
+    fn thinking_format_follows_the_claude_generation() {
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-fable-5-2",
+            "anthropic/claude-haiku-5-5",
+        ] {
+            assert!(uses_adaptive_thinking(model), "{model}");
+        }
+        for model in [
+            "claude-haiku-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-20250219",
+            "deepseek/deepseek-v4-pro",
+        ] {
+            assert!(!uses_adaptive_thinking(model), "{model}");
+        }
+        let body = build_request(&CompletionRequest {
+            model: "claude-opus-5-6".to_string(),
+            temperature: Some(0.0),
+            ..CompletionRequest::default()
+        })
+        .unwrap();
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("thinking").is_none());
+    }
 
     #[test]
     fn serializes_system_tools_and_anthropic_messages() {

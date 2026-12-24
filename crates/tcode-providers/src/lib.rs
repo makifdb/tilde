@@ -1,9 +1,11 @@
 pub mod anthropic;
 pub mod auth;
 pub mod catalog;
+pub mod flyrouter;
 pub mod gemini;
 pub mod mock;
 pub mod openai;
+pub mod opengateway;
 pub mod openrouter;
 pub mod recorded;
 pub mod responses;
@@ -22,9 +24,11 @@ pub use catalog::{
     parse_models_dev_provider, refresh_catalog, refresh_catalog_data, CatalogRefreshOutcome,
     CatalogRefreshReport,
 };
+pub use flyrouter::FlyRouterProvider;
 pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedProvider};
 pub use openai::OpenAiProvider;
+pub use opengateway::OpenGatewayProvider;
 pub use openrouter::{catalog_models, fetch_models, parse_models, render_catalog, RemoteModel};
 pub use recorded::{RecordedProvider, RecordingProvider};
 pub use responses::OpenAiResponsesProvider;

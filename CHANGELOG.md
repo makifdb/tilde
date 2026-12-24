@@ -10,6 +10,8 @@ semantic versioning once releases begin.
 - **Configuration and credentials**: layered `config.toml` (user + narrowing project config), `keyring`/`auto`/`file`/`ephemeral` credential backends, labeled multi-account auth, `api_key_helper`, and MCP OAuth token storage under XDG paths.
 - **Online model catalog**: models.dev v2 provider shards (DeepSeek, OpenAI, Anthropic, Google) and OpenRouter `/models` with ETag/304 revalidation, SHA-256 shard verification, TTL disk cache, local overrides, offline fallback, and bundled snapshot. `/models refresh`, `/doctor`, `/usage`, and `--list-models` report source and freshness.
 - **Providers**: Anthropic Messages API (`anthropic`), Google Gemini `streamGenerateContent` (`gemini`), and OpenAI Responses API (`openai-responses`) alongside OpenAI-compatible providers.
+- **OpenGateway provider** (`opengateway`): one key for models from many creators, routed per model to Messages, Responses or Chat Completions so Claude keeps `cache_control` breakpoints and OpenAI models keep `prompt_cache_key`. Includes `auth login` verification via `/credits`, the public model catalog, reported `usage.cost`, session attribution, and non-retried spending limits.
+- **FlyRouter provider** (`flyrouter`): Claude over Messages with `cache_control` breakpoints, GPT over Responses with `prompt_cache_key`, everything else over Chat Completions with `reasoning_content` replay where the model family expects it. The catalog combines the public pricing API with models.dev limits; promotional `<id>-free` models resolve to the listed model at no cost.
 - **Prompting and context**: built-in base system prompt with `--system` override, project/user `SYSTEM.md` and `APPEND_SYSTEM.md` files, active-tool prompt guidelines, model/provider identity section, XML project instruction and skill index blocks, and named prompt sections with prefix-preserving mid-session updates.
 - **Anthropic prompt caching**: ephemeral `cache_control` breakpoints on the system prompt, last tool definition, and last user/tool-result block, reported through `/cache` and `/usage`.
 - **Compaction checkpoints**: structured summaries that update the previous checkpoint iteratively and track cumulative `<read-files>` / `<modified-files>` lists.
@@ -26,6 +28,7 @@ semantic versioning once releases begin.
 
 ### Changed
 
+- **Claude thinking**: Claude 4.6 and later now receive adaptive thinking with `output_config.effort` and no `temperature`; they rejected the previous `budget_tokens` form with a 400. Older models keep the token budget.
 - **Rename**: binary, crates, environment variables (`TCODE_*`), XDG config/data/cache/state paths and the project state directory (`.tcode/`) now consistently use the `tcode` name; legacy `t-agent` paths are no longer read.
 - **Session recovery**: a torn, unterminated or non-UTF-8 session tail is saved to a `.jsonl.bak` backup and truncated at the last intact record instead of silently hiding later records; opening the session surfaces a recovery notice.
 - **Auto-mode fast path**: `sed`, `xargs`, git pager options (`-O`, `--open-files-in-pager`) and `cd` outside the workspace are no longer auto-approved; sensitive paths are matched after normalizing `.`/`..`, `~` and duplicate slashes, and legacy `cat ...` grants are not auto-allowed.

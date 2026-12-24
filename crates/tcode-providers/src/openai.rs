@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate};
+use crate::transport::{build_client, next_chunk, send_with_retry, truncate, with_session_header};
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -24,10 +24,14 @@ pub struct OpenAiProvider {
     include_usage: bool,
     /// DeepSeek-style `thinking` toggle plus `reasoning_content` replay.
     thinking_controls: bool,
+    /// `reasoning_content` replay without the `thinking` toggle.
+    reasoning_replay: bool,
     provider_kind: String,
     /// Insert a synthetic assistant message between tool results and a
     /// following user message (Mistral-style compat; default off).
     assistant_after_tool_result: bool,
+    max_completion_tokens: bool,
+    session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
 
@@ -43,8 +47,11 @@ impl OpenAiProvider {
             api_key: api_key.into(),
             include_usage: true,
             thinking_controls: false,
+            reasoning_replay: false,
             provider_kind: "openai".to_string(),
             assistant_after_tool_result: false,
+            max_completion_tokens: false,
+            session_header: None,
             retry: RetryPolicy::default(),
         })
     }
@@ -61,6 +68,13 @@ impl OpenAiProvider {
         self
     }
 
+    /// Replays `reasoning_content` on assistant turns for gateways that forward
+    /// to models expecting it, without sending the DeepSeek `thinking` toggle.
+    pub fn with_reasoning_replay(mut self, enabled: bool) -> Self {
+        self.reasoning_replay = enabled;
+        self
+    }
+
     /// Preset kind (`openai`, `deepseek`, `openrouter`) used for catalog
     /// capability checks such as vision support.
     pub fn with_provider_kind(mut self, kind: impl Into<String>) -> Self {
@@ -72,6 +86,19 @@ impl OpenAiProvider {
     /// a user message directly after tool results (Mistral-style wire).
     pub fn with_assistant_after_tool_result(mut self, enabled: bool) -> Self {
         self.assistant_after_tool_result = enabled;
+        self
+    }
+
+    /// Sends the output limit as `max_completion_tokens` instead of the
+    /// deprecated `max_tokens`.
+    pub fn with_max_completion_tokens(mut self, enabled: bool) -> Self {
+        self.max_completion_tokens = enabled;
+        self
+    }
+
+    /// Sends the session's cache key in `header` for gateway attribution.
+    pub fn with_session_header(mut self, header: &'static str) -> Self {
+        self.session_header = Some(header);
         self
     }
 
@@ -105,9 +132,11 @@ impl Provider for OpenAiProvider {
         let options = RequestOptions {
             include_usage: self.include_usage,
             thinking_controls: self.thinking_controls,
+            reasoning_replay: self.reasoning_replay,
             supports_images: self.supports_images(&request.model),
             supports_documents: self.supports_documents(&request.model),
             assistant_after_tool_result: self.assistant_after_tool_result,
+            max_completion_tokens: self.max_completion_tokens,
         };
         let body = ChatRequest::try_new(&request, options)?;
 
@@ -115,10 +144,12 @@ impl Provider for OpenAiProvider {
         // timeouts before any byte, and retryable statuses. Once the SSE stream
         // starts flowing the agent decides whether a retry is safe.
         let response = send_with_retry(&self.retry, &cancel, || {
-            self.client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body)
+            with_session_header(
+                self.client.post(&url).bearer_auth(&self.api_key),
+                self.session_header,
+                request.prompt_cache_key.as_deref(),
+            )
+            .json(&body)
         })
         .await?;
 
@@ -257,7 +288,7 @@ fn parse_usage(value: &Value) -> Usage {
             .or_else(|| value.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
             .unwrap_or(0),
         cache_write: 0,
-        // OpenRouter reports the actual credit cost of this generation.
+        // OpenRouter and OpenGateway report the actual credit cost of this generation.
         cost_usd: value.get("cost").and_then(Value::as_f64),
     }
 }
@@ -271,6 +302,8 @@ struct ChatRequest {
     tools: Vec<ChatTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,9 +361,11 @@ struct FileData {
 struct RequestOptions {
     include_usage: bool,
     thinking_controls: bool,
+    reasoning_replay: bool,
     supports_images: bool,
     supports_documents: bool,
     assistant_after_tool_result: bool,
+    max_completion_tokens: bool,
 }
 
 impl Default for RequestOptions {
@@ -338,9 +373,11 @@ impl Default for RequestOptions {
         Self {
             include_usage: true,
             thinking_controls: false,
+            reasoning_replay: false,
             supports_images: true,
             supports_documents: true,
             assistant_after_tool_result: false,
+            max_completion_tokens: false,
         }
     }
 }
@@ -534,8 +571,9 @@ impl ChatRequest {
         // DeepSeek thinking mode requires `reasoning_content` on every
         // assistant turn; replaying it all-or-none keeps history bytes stable
         // across turns so the prefix cache stays warm.
-        let replay_reasoning =
-            options.thinking_controls && request.reasoning_effort.as_deref() != Some(VARIANT_OFF);
+        let replay_reasoning = options.reasoning_replay
+            || (options.thinking_controls
+                && request.reasoning_effort.as_deref() != Some(VARIANT_OFF));
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         if let Some(system) = &request.system {
             messages.push(text_message("system", system.clone()));
@@ -641,7 +679,10 @@ impl ChatRequest {
             messages,
             stream: true,
             tools: request.tools.iter().map(convert_tool).collect(),
-            max_tokens: request.max_tokens,
+            max_tokens: request
+                .max_tokens
+                .filter(|_| !options.max_completion_tokens),
+            max_completion_tokens: request.max_tokens.filter(|_| options.max_completion_tokens),
             temperature: request.temperature,
             reasoning_effort,
             thinking,

@@ -677,12 +677,17 @@ impl App {
                 ) {
                     self.auth_modal = None;
                 }
-                if provider == "openrouter" {
+                if matches!(provider, "openrouter" | "opengateway" | "flyrouter") {
                     let mut request_refresh = false;
                     if let Some(catalog) = self.catalog.as_mut() {
-                        if catalog.openrouter_base_url.is_none() {
-                            catalog.openrouter_base_url = auth_spec("openrouter")
-                                .map(|spec| spec.default_base_url.to_string());
+                        let base_url = match provider {
+                            "openrouter" => &mut catalog.openrouter_base_url,
+                            "opengateway" => &mut catalog.opengateway_base_url,
+                            _ => &mut catalog.flyrouter_base_url,
+                        };
+                        if base_url.is_none() {
+                            *base_url =
+                                auth_spec(provider).map(|spec| spec.default_base_url.to_string());
                         }
                         request_refresh = !catalog.offline;
                     }

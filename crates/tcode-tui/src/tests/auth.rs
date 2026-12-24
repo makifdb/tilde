@@ -337,3 +337,45 @@ async fn saving_openrouter_key_enables_catalog_refresh() {
         Some(CatalogRefreshReason::AuthSaved)
     );
 }
+
+#[tokio::test]
+async fn saving_gateway_key_enables_catalog_refresh() {
+    type BaseUrl = fn(&CatalogOptions) -> Option<&str>;
+    let cases: [(&'static str, &'static str, BaseUrl, &str); 2] = [
+        (
+            "opengateway",
+            "OpenGateway",
+            |catalog| catalog.opengateway_base_url.as_deref(),
+            "https://apis.opengateway.ai/v1",
+        ),
+        (
+            "flyrouter",
+            "FlyRouter",
+            |catalog| catalog.flyrouter_base_url.as_deref(),
+            "https://api.flyrouter.ai/v1",
+        ),
+    ];
+    for (provider, display_name, base_url, expected) in cases {
+        let mut app = auth_test_app(None);
+        app.catalog = Some(CatalogOptions {
+            offline: false,
+            cache_path: std::env::temp_dir().join("tcode-test-catalog-unused.json"),
+            ..CatalogOptions::default()
+        });
+        app.on_auth_outcome(AuthOutcome::Saved {
+            provider,
+            display_name,
+            masked: "••••1234".to_string(),
+            path: PathBuf::from("/tmp/auth.json"),
+            backend: "file".to_string(),
+            warning: None,
+            applied: false,
+        });
+        let catalog = app.catalog.as_ref().expect("catalog");
+        assert_eq!(base_url(catalog), Some(expected));
+        assert_eq!(
+            app.take_catalog_refresh_request(),
+            Some(CatalogRefreshReason::AuthSaved)
+        );
+    }
+}

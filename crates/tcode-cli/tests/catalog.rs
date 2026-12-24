@@ -134,6 +134,8 @@ fn list_models_refreshes_online_caches_and_uses_offline_overrides() {
         .env("TCODE_AUTH_STORE", "file")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENGATEWAY_API_KEY")
+        .env_remove("FLYROUTER_API_KEY")
         .output()
         .expect("spawn tcode --list-models");
     let paths = server.join().unwrap();
@@ -170,6 +172,8 @@ fn list_models_refreshes_online_caches_and_uses_offline_overrides() {
         .env("TCODE_AUTH_STORE", "file")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENGATEWAY_API_KEY")
+        .env_remove("FLYROUTER_API_KEY")
         .output()
         .expect("spawn offline list models");
     assert!(
@@ -213,6 +217,8 @@ fn list_models_refreshes_online_caches_and_uses_offline_overrides() {
         .env("TCODE_AUTH_STORE", "file")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENGATEWAY_API_KEY")
+        .env_remove("FLYROUTER_API_KEY")
         .output()
         .expect("spawn overridden list models");
     assert!(

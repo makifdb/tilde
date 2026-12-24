@@ -41,8 +41,8 @@ pub(crate) struct Args {
     )]
     pub(crate) attach: Vec<PathBuf>,
 
-    /// Provider: mock | openai | deepseek | openrouter | anthropic | gemini | openai-responses
-    /// (default: config or mock).
+    /// Provider: mock | openai | deepseek | openrouter | opengateway | flyrouter
+    /// | anthropic | gemini | openai-responses (default: config or mock).
     #[arg(long, help_heading = "Model & provider")]
     pub(crate) provider: Option<String>,
 

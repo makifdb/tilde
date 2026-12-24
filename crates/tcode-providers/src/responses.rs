@@ -14,13 +14,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate};
+use crate::transport::{build_client, next_chunk, send_with_retry, truncate, with_session_header};
 
 #[derive(Clone)]
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    /// Send effort levels unchanged instead of folding `max` into `high`.
+    native_effort: bool,
+    session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
 
@@ -34,12 +37,25 @@ impl OpenAiResponsesProvider {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            native_effort: false,
+            session_header: None,
             retry: RetryPolicy::default(),
         })
     }
 
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry = policy;
+        self
+    }
+
+    pub fn with_native_effort(mut self, enabled: bool) -> Self {
+        self.native_effort = enabled;
+        self
+    }
+
+    /// Sends the session's cache key in `header` for gateway attribution.
+    pub fn with_session_header(mut self, header: &'static str) -> Self {
+        self.session_header = Some(header);
         self
     }
 }
@@ -56,12 +72,17 @@ impl Provider for OpenAiResponsesProvider {
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
         let url = format!("{}/responses", self.base_url);
-        let body = build_request(&request);
+        let mut body = build_request(&request);
+        if self.native_effort && body.get("reasoning").is_some() {
+            body["reasoning"]["effort"] = json!(request.reasoning_effort);
+        }
         let response = send_with_retry(&self.retry, &cancel, || {
-            self.client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body)
+            with_session_header(
+                self.client.post(&url).bearer_auth(&self.api_key),
+                self.session_header,
+                request.prompt_cache_key.as_deref(),
+            )
+            .json(&body)
         })
         .await?;
 
@@ -435,7 +456,8 @@ fn parse_usage(value: &Value) -> Usage {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_write: 0,
-        cost_usd: None,
+        // OpenGateway reports the charged amount; OpenAI omits it.
+        cost_usd: value.get("cost").and_then(Value::as_f64),
     }
 }
 

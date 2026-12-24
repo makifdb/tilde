@@ -64,6 +64,9 @@ pub struct ModelInfo {
     /// Catalog lifecycle status (`alpha`, `beta`, `deprecated`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// API endpoints a gateway serves this model on; empty when not reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
 }
 
 impl ModelInfo {
@@ -135,6 +138,7 @@ pub fn bundled_models() -> Vec<ModelInfo> {
             source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
             updated: "2026-12-11".to_string(),
             status: None,
+            endpoints: Vec::new(),
         },
         ModelInfo {
             provider: "deepseek".to_string(),
@@ -160,6 +164,7 @@ pub fn bundled_models() -> Vec<ModelInfo> {
             source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
             updated: "2026-12-11".to_string(),
             status: None,
+            endpoints: Vec::new(),
         },
     ]
 }
@@ -388,6 +393,19 @@ pub fn lookup_model_in(snapshot: &CatalogSnapshot, provider: &str, id: &str) -> 
             return ModelLookup::Found(Box::new(model.clone()));
         }
     }
+    // FlyRouter serves promotional `<id>-free` models without listing them.
+    if let Some(base) = id
+        .strip_suffix("-free")
+        .filter(|_| covered && provider == "flyrouter")
+    {
+        if let ModelLookup::Found(mut model) = lookup_model_in(snapshot, provider, base) {
+            model.id = id.to_string();
+            model.name.push_str(" (free)");
+            model.off_peak = ModelPricing::default();
+            model.peak = ModelPricing::default();
+            return ModelLookup::Found(model);
+        }
+    }
     if covered {
         ModelLookup::Missing
     } else {
@@ -467,7 +485,8 @@ pub fn pricing_note() -> &'static str {
 /// Catalog hint for providers whose models are remote and not embedded.
 pub fn catalog_hint(provider: &str) -> Option<&'static str> {
     match provider {
-        "openrouter" | "openai" | "openai-responses" | "anthropic" | "gemini" => {
+        "openrouter" | "opengateway" | "flyrouter" | "openai" | "openai-responses"
+        | "anthropic" | "gemini" => {
             Some("run `tcode --list-models` or `/models refresh` to fetch the online catalog")
         }
         _ => None,
@@ -718,6 +737,7 @@ mod tests {
             source: String::new(),
             updated: String::new(),
             status: None,
+            endpoints: Vec::new(),
         };
         assert!(variant_levels(&model).is_empty());
         assert_eq!(effective_variant(&model, Some("high")), None);
@@ -764,6 +784,31 @@ mod tests {
             }),
             "in $0.15 / out $0.60 / cache $0.003"
         );
+    }
+
+    #[test]
+    fn flyrouter_free_ids_borrow_the_listed_model_at_no_cost() {
+        let mut listed = bundled_models().remove(0);
+        listed.provider = "flyrouter".to_string();
+        listed.id = "flash".to_string();
+        let mut snapshot = bundled_snapshot();
+        snapshot.models.push(listed.clone());
+        let ModelLookup::Found(free) = lookup_model_in(&snapshot, "flyrouter", "flash-free") else {
+            panic!("free id must resolve");
+        };
+        assert_eq!(free.id, "flash-free");
+        assert_eq!(free.context_window, listed.context_window);
+        assert_eq!(free.off_peak, ModelPricing::default());
+        assert_eq!(free.peak, ModelPricing::default());
+        for (provider, id) in [
+            ("flyrouter", "gone-free"),
+            ("deepseek", "deepseek-flash-free"),
+        ] {
+            assert!(matches!(
+                lookup_model_in(&snapshot, provider, id),
+                ModelLookup::Missing
+            ));
+        }
     }
 
     #[test]

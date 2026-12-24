@@ -33,7 +33,7 @@ Project `[hooks]` require `trust_project_hooks = true` in the user config or
 ## Example
 
 ```toml
-provider = "deepseek"        # mock | openai | deepseek | openrouter | anthropic | gemini | openai-responses
+provider = "deepseek"        # mock | openai | deepseek | openrouter | opengateway | flyrouter | anthropic | gemini | openai-responses
 model = "deepseek-flash"
 variant = "high"             # off | low | high | max (model dependent)
 thinking = true              # false disables model thinking for every model

@@ -33,7 +33,9 @@ fn run_with(
         .env("TCODE_AUTH_STORE", "file")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("OPENROUTER_API_KEY");
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENGATEWAY_API_KEY")
+        .env_remove("FLYROUTER_API_KEY");
     for (key, value) in extra_env {
         command.env(key, value);
     }

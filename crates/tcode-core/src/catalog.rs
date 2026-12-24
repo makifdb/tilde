@@ -22,6 +22,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CatalogOptions {
     pub models_dev_url: String,
     pub openrouter_base_url: Option<String>,
+    pub opengateway_base_url: Option<String>,
+    pub flyrouter_base_url: Option<String>,
     pub ttl_secs: u64,
     pub offline: bool,
     pub cache_path: PathBuf,
@@ -33,6 +35,8 @@ impl Default for CatalogOptions {
         Self {
             models_dev_url: crate::config::CATALOG_DEFAULT_URL.to_string(),
             openrouter_base_url: None,
+            opengateway_base_url: None,
+            flyrouter_base_url: None,
             ttl_secs: crate::config::CATALOG_DEFAULT_TTL_SECS,
             offline: false,
             cache_path: default_catalog_cache_path(),
@@ -325,6 +329,7 @@ pub fn apply_overrides(models: &mut Vec<ModelInfo>, overrides: &[ModelOverride])
                     .unwrap_or_else(|| "local override".to_string()),
                 updated: patch.updated.clone().unwrap_or_default(),
                 status: patch.status.clone(),
+                endpoints: Vec::new(),
             });
             applied += 1;
         }
@@ -498,6 +503,7 @@ mod tests {
             source: "test".to_string(),
             updated: "2026-12-15".to_string(),
             status: None,
+            endpoints: Vec::new(),
         }
     }
 
@@ -505,6 +511,8 @@ mod tests {
         CatalogOptions {
             models_dev_url: "http://127.0.0.1:1".to_string(),
             openrouter_base_url: None,
+            opengateway_base_url: None,
+            flyrouter_base_url: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("cache/models.json"),

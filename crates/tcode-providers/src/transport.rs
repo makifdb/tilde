@@ -27,6 +27,18 @@ pub(crate) fn build_client() -> Result<reqwest::Client, ProviderError> {
         .map_err(|error| ProviderError::Http(error.to_string()))
 }
 
+/// Adds the stable session key as `header` when the provider configured one.
+pub(crate) fn with_session_header(
+    request: reqwest::RequestBuilder,
+    header: Option<&'static str>,
+    session_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match (header, session_key) {
+        (Some(header), Some(key)) if !key.trim().is_empty() => request.header(header, key),
+        _ => request,
+    }
+}
+
 /// Sends a streaming request, retrying transport failures and retryable HTTP
 /// statuses according to `policy`. Cancellation interrupts both the attempt and
 /// any wait between attempts.
@@ -67,7 +79,7 @@ where
             return Ok(response);
         }
 
-        let status = response.status().as_u16();
+        let mut status = response.status().as_u16();
         let retry_after = response
             .headers()
             .get(RETRY_AFTER_HEADER)
@@ -75,6 +87,10 @@ where
             .and_then(parse_retry_after)
             .and_then(RetryAfter::from_delay);
         let message = response.text().await.unwrap_or_default();
+        if status == 429 && is_budget_exceeded(&message) {
+            // A spending limit does not clear on retry; report it as payment.
+            status = 402;
+        }
         let error = ProviderError::Status {
             status,
             message: truncate(&extract_error_message(&message), ERROR_MESSAGE_CHARS),
@@ -109,6 +125,14 @@ where
             .map_err(|error| ProviderError::Http(error.to_string())),
         None => Ok(None),
     }
+}
+
+fn is_budget_exceeded(body: &str) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|value| {
+        ["/error/code", "/error/type"]
+            .iter()
+            .any(|path| value.pointer(path).and_then(Value::as_str) == Some("budget_exceeded"))
+    })
 }
 
 pub(crate) fn extract_error_message(body: &str) -> String {
@@ -264,6 +288,34 @@ mod tests {
             "cancel should abort the 5s retry wait"
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn spending_limit_is_not_retried_as_a_rate_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 8192];
+            let _ = socket.read(&mut buffer);
+            write_response(
+                &mut socket,
+                "429 Too Many Requests",
+                "",
+                r#"{"error":{"message":"limit reached","type":"budget_exceeded","code":"budget_exceeded"}}"#,
+            );
+        });
+
+        let client = build_client().unwrap();
+        let url = format!("http://{address}/v1/chat/completions");
+        let error = send_with_retry(&policy(3, 1, 10), &CancellationToken::new(), || {
+            client.post(&url).json(&json!({"ping": true}))
+        })
+        .await
+        .expect_err("spending limit must fail");
+        server.join().unwrap();
+        assert_eq!(error.status(), Some(402));
+        assert!(!error.is_retryable());
     }
 
     #[tokio::test]

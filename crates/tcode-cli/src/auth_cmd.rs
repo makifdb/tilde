@@ -30,7 +30,7 @@ pub(crate) enum AuthCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct LoginArgs {
-    /// Provider: deepseek | openai | openrouter (prompts when omitted)
+    /// Provider: deepseek | openai | openrouter | opengateway | flyrouter | ... (prompts when omitted)
     provider: Option<String>,
     /// Read the API key from stdin instead of prompting
     #[arg(long)]
@@ -234,6 +234,8 @@ fn next_command(spec: &ProviderAuthSpec) -> String {
         "deepseek" => "tcode --provider deepseek --model deepseek-flash".to_string(),
         "openai" => "tcode --provider openai --model gpt-4o-mini".to_string(),
         "openrouter" => "tcode --provider openrouter --model <vendor/model>".to_string(),
+        "opengateway" => "tcode --provider opengateway --model <creator/model>".to_string(),
+        "flyrouter" => "tcode --provider flyrouter --model <model>".to_string(),
         other => format!("tcode --provider {other}"),
     }
 }

@@ -49,7 +49,7 @@ fn stream_status(kind: &str) -> Option<u16> {
         "authentication_error" | "invalid_api_key" | "unauthenticated" => Some(401),
         "permission_error" | "permission_denied" => Some(403),
         "not_found_error" | "not_found" => Some(404),
-        "insufficient_quota" => Some(402),
+        "insufficient_quota" | "budget_exceeded" => Some(402),
         _ => None,
     }
 }

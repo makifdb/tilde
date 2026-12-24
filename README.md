@@ -282,8 +282,8 @@ scope picker. Selecting a model from another authenticated provider switches
 the session provider in place.
 `/models refresh` fetches the online catalog on demand. The catalog combines
 models.dev v2 provider shards (`deepseek`, `openai`, `anthropic`, `gemini`),
-OpenRouter `GET /models` when OpenRouter is active or has a configured
-credential, a disk cache, local overrides and a bundled fallback.
+OpenRouter and OpenGateway `GET /models` and FlyRouter `GET /api/pricing` when
+that provider is active or has a configured credential, a disk cache, local overrides and a bundled fallback.
 `/auth` opens the provider credential list (already authenticated providers are
 grouped at the top); select a provider to paste an API key without leaving the
 session, and the next turn uses it immediately.
@@ -291,14 +291,18 @@ session, and the next turn uses it immediately.
 ### Providers
 
 `--provider` selects the wire preset: `mock`, `openai`, `openai-responses`,
-`deepseek`, `openrouter`, `anthropic`, or `gemini`. The OpenAI-compatible
+`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `anthropic`, or `gemini`. The OpenAI-compatible
 presets (`openai`, `deepseek`, `openrouter`) speak Chat Completions, so
 `--base-url` reaches any compatible endpoint; `openai-responses` speaks the
 Responses API, while `anthropic` and `gemini` use their native APIs.
+`opengateway` and `flyrouter` pick Responses, Messages or Chat Completions per
+model (see [docs/providers.md](docs/providers.md)).
 `--api-key-env` names the variable that holds the key. Defaults:
 `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`; OpenRouter defaults to `https://openrouter.ai/api/v1` and
-requires an explicit `--model`. OpenRouter reports the actual credit cost of
+`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`; OpenRouter defaults to
+`https://openrouter.ai/api/v1`, OpenGateway to `https://apis.opengateway.ai/v1`,
+FlyRouter to `https://api.flyrouter.ai/v1`, and all three require an explicit
+`--model`. OpenRouter and OpenGateway report the actual credit cost of
 every generation (`usage.cost`); that number wins over the local per-request
 catalog estimate at the peak/off-peak tier active for each call, which is
 recorded when the provider returns no cost. Both feed `/usage`, the budget
@@ -339,7 +343,7 @@ provider, auth, helper, mode, visibility and catalog URL fields in a project
 file are ignored with a warning.
 
 ```toml
-provider = "deepseek"        # mock | openai | openai-responses | deepseek | openrouter | anthropic | gemini
+provider = "deepseek"        # mock | openai | openai-responses | deepseek | openrouter | opengateway | flyrouter | anthropic | gemini
 model = "deepseek-flash"
 variant = "high"             # off | low | high | max (model-dependent)
 thinking = true              # false disables model thinking; last variant kept
@@ -391,8 +395,8 @@ Several providers are merged into one cache; a failed or missing provider keeps
 the previous/bundled models. Refresh runs in the background on TUI startup when
 the cache is stale, on `/models refresh`, and on `--list-models` unless
 `--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Catalog network access
-never sends API keys; OpenRouter models come from its public `/models` list
-when OpenRouter is active or has a configured credential.
+never sends API keys; OpenRouter, OpenGateway and FlyRouter models come from their
+public lists when that provider is active or has a configured credential.
 Override files add, patch or disable models (`disabled: true`) and can live at
 `$XDG_CONFIG_HOME/tcode/models.json`, `.tcode/models.json` in the project, or
 be passed with `--model-catalog-file`:

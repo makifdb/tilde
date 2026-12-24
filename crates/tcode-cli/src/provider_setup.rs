@@ -169,23 +169,20 @@ pub(crate) fn resolve_api_key_helper(config: &LoadedConfig) -> Option<String> {
     config.api_key_helper().map(str::to_string)
 }
 
-pub(crate) fn openrouter_configured(
+/// Base URL for a provider whose catalog is fetched from its own public list,
+/// when that provider is active or has a credential.
+fn remote_catalog_base_url(
+    provider: &str,
     settings: &ProviderSettings,
-    auth_mode: AuthStoreMode,
-    helper: Option<&str>,
-) -> bool {
-    tcode_providers::auth::provider_statuses_configured(
-        Some(&settings.kind),
-        Some(&settings.api_key_env),
-        auth_mode,
-        helper,
-    )
-    .map(|statuses| {
-        statuses
-            .iter()
-            .any(|status| status.spec.id == "openrouter" && status.is_authenticated())
-    })
-    .unwrap_or(false)
+    statuses: &[tcode_providers::ProviderStatus],
+) -> Option<String> {
+    if settings.kind == provider {
+        return Some(settings.base_url.clone());
+    }
+    statuses
+        .iter()
+        .find(|status| status.spec.id == provider && status.is_authenticated())
+        .map(|status| status.spec.default_base_url.to_string())
 }
 
 pub(crate) fn resolve_catalog_options(
@@ -218,16 +215,20 @@ pub(crate) fn resolve_catalog_options(
         args.offline || env_flag(OFFLINE_ENV) || config.catalog_offline() || deterministic;
     let mut override_files = default_override_paths(cwd);
     override_files.extend(args.model_catalog_file.iter().cloned());
-    let openrouter_base_url = if settings.kind == "openrouter" {
-        Some(settings.base_url.clone())
-    } else if openrouter_configured(settings, auth_mode, api_key_helper) {
-        tcode_providers::auth::auth_spec("openrouter").map(|spec| spec.default_base_url.to_string())
-    } else {
-        None
-    };
+    // One lookup for all gateways: each may read the system keyring.
+    let statuses = tcode_providers::auth::provider_statuses_configured(
+        Some(&settings.kind),
+        Some(&settings.api_key_env),
+        auth_mode,
+        api_key_helper,
+    )
+    .unwrap_or_default();
+    let remote_base_url = |provider| remote_catalog_base_url(provider, settings, &statuses);
     Ok(CatalogOptions {
         models_dev_url,
-        openrouter_base_url,
+        openrouter_base_url: remote_base_url("openrouter"),
+        opengateway_base_url: remote_base_url("opengateway"),
+        flyrouter_base_url: remote_base_url("flyrouter"),
         ttl_secs,
         offline,
         cache_path: default_catalog_cache_path(),
@@ -285,26 +286,25 @@ pub(crate) fn provider_settings(
                 api_key_env,
             })
         }
-        "openrouter" => {
+        "openrouter" | "opengateway" | "flyrouter" => {
             let Some(model) = model else {
                 if args.list_models {
-                    let (base_url, api_key_env) = provider_defaults(args, "openrouter");
+                    let (base_url, api_key_env) = provider_defaults(args, provider);
                     return Ok(ProviderSettings {
-                        kind: "openrouter".to_string(),
+                        kind: provider.to_string(),
                         model: "mock-model".to_string(),
                         variant,
                         base_url,
                         api_key_env,
                     });
                 }
-                return Err(
-                    "--model is required with --provider openrouter (see --list-models)"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "--model is required with --provider {provider} (see --list-models)"
+                ));
             };
-            let (base_url, api_key_env) = provider_defaults(args, "openrouter");
+            let (base_url, api_key_env) = provider_defaults(args, provider);
             Ok(ProviderSettings {
-                kind: "openrouter".to_string(),
+                kind: provider.to_string(),
                 model: model.to_string(),
                 variant,
                 base_url,
@@ -398,7 +398,8 @@ pub(crate) fn build_provider(
     } else {
         match settings.kind.as_str() {
             "mock" => Arc::new(MockProvider::new(MOCK_RESPONSE)),
-            "openai" | "deepseek" | "openrouter" | "anthropic" | "gemini" | "openai-responses" => {
+            "openai" | "deepseek" | "openrouter" | "opengateway" | "flyrouter" | "anthropic"
+            | "gemini" | "openai-responses" => {
                 match resolve_api_key_configured(
                     &settings.kind,
                     &settings.api_key_env,
