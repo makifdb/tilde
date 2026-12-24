@@ -60,7 +60,7 @@ jobs:
 
       - name: PTY smoke tests
         run: |
-          for script in scripts/pty_*_smoke.sh; do
+          for script in scripts/pty_*smoke.sh; do
             echo "== $script =="
             "./$script" target/release/tcode
           done
@@ -109,7 +109,7 @@ jobs:
 
       - name: PTY smoke tests
         run: |
-          for script in scripts/pty_*_smoke.sh; do
+          for script in scripts/pty_*smoke.sh; do
             echo "== $script =="
             "./$script" target/release/tcode
           done

@@ -23,7 +23,7 @@ cargo build --release -p tcode
 ./scripts/check_binary_size.sh target/release/tcode
 ./scripts/eval_tasks.sh deterministic
 python3 scripts/eval_report_gate.py <report.json> --min-tasks 50
-for script in scripts/pty_*_smoke.sh; do ./"$script" target/release/tcode; done
+for script in scripts/pty_*smoke.sh; do ./"$script" target/release/tcode; done
 python3 scripts/pty_latency.py target/release/tcode
 ```
 
