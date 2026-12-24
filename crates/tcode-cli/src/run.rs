@@ -246,6 +246,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
                 | "openrouter"
                 | "opengateway"
                 | "flyrouter"
+                | "opencode"
                 | "anthropic"
                 | "gemini"
                 | "openai-responses"

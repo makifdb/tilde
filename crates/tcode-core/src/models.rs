@@ -67,6 +67,12 @@ pub struct ModelInfo {
     /// API endpoints a gateway serves this model on; empty when not reported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
+    /// The model rejects sampling parameters such as `temperature`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_sampling: bool,
+    /// Chat history has to carry the model's `reasoning_content`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replays_reasoning: bool,
 }
 
 impl ModelInfo {
@@ -138,7 +144,7 @@ pub fn bundled_models() -> Vec<ModelInfo> {
             source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
             updated: "2026-12-11".to_string(),
             status: None,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         },
         ModelInfo {
             provider: "deepseek".to_string(),
@@ -164,7 +170,7 @@ pub fn bundled_models() -> Vec<ModelInfo> {
             source: "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
             updated: "2026-12-11".to_string(),
             status: None,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         },
     ]
 }
@@ -471,7 +477,7 @@ pub fn pricing_note() -> &'static str {
 /// Catalog hint for providers whose models are remote and not embedded.
 pub fn catalog_hint(provider: &str) -> Option<&'static str> {
     match provider {
-        "openrouter" | "opengateway" | "flyrouter" | "openai" | "openai-responses"
+        "openrouter" | "opengateway" | "flyrouter" | "opencode" | "openai" | "openai-responses"
         | "anthropic" | "gemini" => {
             Some("run `tcode --list-models` or `/models refresh` to fetch the online catalog")
         }
@@ -723,7 +729,7 @@ mod tests {
             source: String::new(),
             updated: String::new(),
             status: None,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         };
         assert!(variant_levels(&model).is_empty());
         assert_eq!(effective_variant(&model, Some("high")), None);

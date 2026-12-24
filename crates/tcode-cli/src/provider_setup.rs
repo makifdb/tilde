@@ -221,6 +221,7 @@ pub(crate) fn resolve_catalog_options(
         openrouter_base_url: remote_base_url("openrouter"),
         opengateway_base_url: remote_base_url("opengateway"),
         flyrouter_base_url: remote_base_url("flyrouter"),
+        opencode_base_url: remote_base_url("opencode"),
         ttl_secs,
         offline,
         cache_path: default_catalog_cache_path(),
@@ -278,7 +279,7 @@ pub(crate) fn provider_settings(
                 api_key_env,
             })
         }
-        "openrouter" | "opengateway" | "flyrouter" => {
+        "openrouter" | "opengateway" | "flyrouter" | "opencode" => {
             let Some(model) = model else {
                 if args.list_models {
                     let (base_url, api_key_env) = provider_defaults(args, provider);
@@ -390,8 +391,8 @@ pub(crate) fn build_provider(
     } else {
         match settings.kind.as_str() {
             "mock" => Arc::new(MockProvider::new(MOCK_RESPONSE)),
-            "openai" | "deepseek" | "openrouter" | "opengateway" | "flyrouter" | "anthropic"
-            | "gemini" | "openai-responses" => {
+            "openai" | "deepseek" | "openrouter" | "opengateway" | "flyrouter" | "opencode"
+            | "anthropic" | "gemini" | "openai-responses" => {
                 match resolve_api_key_configured(
                     &settings.kind,
                     &settings.api_key_env,

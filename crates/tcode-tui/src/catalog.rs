@@ -47,6 +47,7 @@ pub(crate) fn catalog_refresh_needed(options: &CatalogOptions, snapshot: &Catalo
         || missing("openrouter", &options.openrouter_base_url)
         || missing("opengateway", &options.opengateway_base_url)
         || missing("flyrouter", &options.flyrouter_base_url)
+        || missing("opencode", &options.opencode_base_url)
 }
 
 pub(crate) fn spawn_catalog_refresh(

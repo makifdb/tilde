@@ -10,6 +10,7 @@
 | `openrouter` | Chat Completions | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | `opengateway` | Responses, Messages or Chat Completions (per model) | `https://apis.opengateway.ai/v1` | `OPENGATEWAY_API_KEY` |
 | `flyrouter` | Responses, Messages or Chat Completions (per model) | `https://api.flyrouter.ai/v1` | `FLYROUTER_API_KEY` |
+| `opencode` | Responses, Messages or Chat Completions (per model) | `https://opencode.ai/inference` | `OPENCODE_API_KEY` |
 | `anthropic` | Messages API (`/messages`) | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
 | `gemini` | `streamGenerateContent` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
 | `mock` | deterministic local response | — | — |
@@ -58,6 +59,29 @@ Messages, `gpt-*` uses Responses, everything else uses Chat Completions.
 - An empty balance is a `403` and is not retried. A mistyped model id is a `503`,
   which is retried before it is reported.
 
+### OpenCode
+
+In the [Console](https://opencode.ai/console), open **API keys** in the account
+menu and create a key ("Models only" is enough), then `tcode auth login opencode`
+(verified against `/v1/models`, which rejects an invalid key). OpenCode's own
+browser sign-in is not used.
+
+One key covers both plans. `<model>` is billed to the workspace balance and
+`go/<model>` uses the Go subscription, so `kimi-k3` and `go/kimi-k3` are separate
+catalog entries.
+
+- Each model uses the API its catalog entry recommends. Gemini models go through
+  Chat Completions, which OpenCode translates. Without a cached catalog,
+  `claude-*` uses Messages, `gpt-*` Responses and the rest Chat Completions.
+- The session's cache key is sent as `x-opencode-session`, which Go requires.
+  Requests without a session share one id per process.
+- Reported `usage.cost` wins over the catalog estimate. It is zero for Go usage
+  within the plan's limits.
+- Free pay-as-you-go models answer `403` outside OpenCode, so they are left out of
+  the catalog. Go's free models are listed.
+- `off` leaves non-DeepSeek models that think by default at their own default
+  unless they list a `none` effort level.
+
 ## Prompt caching
 
 FlyRouter documents automatic prefix caching for GPT models and the Anthropic
@@ -88,8 +112,8 @@ The catalog is loaded at process start from, in priority order:
 2. Bundled DeepSeek snapshot.
 3. Online refresh: models.dev v2 `index.json` + provider shards
    (`deepseek`, `openai`, `anthropic`, `google` → local `gemini`) and
-   the public `/models` lists of OpenRouter and OpenGateway, and FlyRouter's
-   public `/api/pricing`.
+   the public `/models` lists of OpenRouter, OpenGateway and OpenCode, and
+   FlyRouter's public `/api/pricing`.
 
 Shards are verified against the index size and SHA-256 prefix. Conditional
 requests use `ETag`/`If-None-Match`; transient failures retry. The merged
@@ -128,18 +152,19 @@ so multi-turn tool calls stay valid while history bytes remain cache-stable.
 ## Provider selection and cost
 
 `--provider` selects the wire preset: `mock`, `openai`, `openai-responses`,
-`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `anthropic`, or `gemini`. The OpenAI-compatible
+`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `opencode`, `anthropic`, or `gemini`. The OpenAI-compatible
 presets (`openai`, `deepseek`, `openrouter`) speak Chat Completions, so
 `--base-url` reaches any compatible endpoint; `openai-responses` speaks the
 Responses API, while `anthropic` and `gemini` use their native APIs.
-`opengateway` and `flyrouter` pick Responses, Messages or Chat Completions per
+`opengateway`, `flyrouter` and `opencode` pick Responses, Messages or Chat Completions per
 model (see [docs/providers.md](providers.md)).
 `--api-key-env` names the variable that holds the key. Defaults:
 `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`; OpenRouter defaults to
+`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`, `OPENCODE_API_KEY`; OpenRouter defaults to
 `https://openrouter.ai/api/v1`, OpenGateway to `https://apis.opengateway.ai/v1`,
-FlyRouter to `https://api.flyrouter.ai/v1`, and all three require an explicit
-`--model`. OpenRouter and OpenGateway report the actual credit cost of
+FlyRouter to `https://api.flyrouter.ai/v1`, OpenCode to
+`https://opencode.ai/inference`, and all four require an explicit
+`--model`. OpenRouter, OpenGateway and OpenCode report the actual credit cost of
 every generation (`usage.cost`); that number wins over the local per-request
 catalog estimate at the peak/off-peak tier active for each call, which is
 recorded when the provider returns no cost. Both feed `/usage`, the budget
@@ -183,7 +208,7 @@ Several providers are merged into one cache; a failed or missing provider keeps
 the previous/bundled models. Refresh runs in the background on TUI startup when
 the cache is stale, on `/models refresh`, and on `--list-models` unless
 `--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Catalog network access
-never sends API keys; OpenRouter, OpenGateway and FlyRouter models come from their
+never sends API keys; OpenRouter, OpenGateway, FlyRouter and OpenCode models come from their
 public lists when that provider is active or has a configured credential.
 Override files add, patch or disable models (`disabled: true`) and can live at
 `$XDG_CONFIG_HOME/tcode/models.json`, `.tcode/models.json` in the project, or

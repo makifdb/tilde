@@ -387,7 +387,7 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
         let budget = match effort {
             "low" | "minimal" => 1024u32,
             "high" => 8192,
-            "max" => 16000,
+            "xhigh" | "max" => 16000,
             _ => 4096,
         };
         max_tokens = max_tokens.max(budget + 4096).max(budget + 1024);

@@ -677,13 +677,17 @@ impl App {
                 ) {
                     self.auth_modal = None;
                 }
-                if matches!(provider, "openrouter" | "opengateway" | "flyrouter") {
+                if matches!(
+                    provider,
+                    "openrouter" | "opengateway" | "flyrouter" | "opencode"
+                ) {
                     let mut request_refresh = false;
                     if let Some(catalog) = self.catalog.as_mut() {
                         let base_url = match provider {
                             "openrouter" => &mut catalog.openrouter_base_url,
                             "opengateway" => &mut catalog.opengateway_base_url,
-                            _ => &mut catalog.flyrouter_base_url,
+                            "flyrouter" => &mut catalog.flyrouter_base_url,
+                            _ => &mut catalog.opencode_base_url,
                         };
                         if base_url.is_none() {
                             *base_url =

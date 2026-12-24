@@ -164,6 +164,7 @@ impl GatewayModel {
             status: self.status.filter(|status| status != "active"),
             endpoints: self.endpoints,
             id: self.id,
+            ..ModelInfo::default()
         }
     }
 }

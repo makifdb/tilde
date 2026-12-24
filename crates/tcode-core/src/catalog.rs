@@ -24,6 +24,7 @@ pub struct CatalogOptions {
     pub openrouter_base_url: Option<String>,
     pub opengateway_base_url: Option<String>,
     pub flyrouter_base_url: Option<String>,
+    pub opencode_base_url: Option<String>,
     pub ttl_secs: u64,
     pub offline: bool,
     pub cache_path: PathBuf,
@@ -37,6 +38,7 @@ impl Default for CatalogOptions {
             openrouter_base_url: None,
             opengateway_base_url: None,
             flyrouter_base_url: None,
+            opencode_base_url: None,
             ttl_secs: crate::config::CATALOG_DEFAULT_TTL_SECS,
             offline: false,
             cache_path: default_catalog_cache_path(),
@@ -329,7 +331,7 @@ pub fn apply_overrides(models: &mut Vec<ModelInfo>, overrides: &[ModelOverride])
                     .unwrap_or_else(|| "local override".to_string()),
                 updated: patch.updated.clone().unwrap_or_default(),
                 status: patch.status.clone(),
-                endpoints: Vec::new(),
+                ..ModelInfo::default()
             });
             applied += 1;
         }
@@ -503,7 +505,7 @@ mod tests {
             source: "test".to_string(),
             updated: "2026-12-15".to_string(),
             status: None,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         }
     }
 
@@ -513,6 +515,7 @@ mod tests {
             openrouter_base_url: None,
             opengateway_base_url: None,
             flyrouter_base_url: None,
+            opencode_base_url: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("cache/models.json"),

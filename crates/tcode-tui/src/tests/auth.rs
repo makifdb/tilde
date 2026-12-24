@@ -341,7 +341,7 @@ async fn saving_openrouter_key_enables_catalog_refresh() {
 #[tokio::test]
 async fn saving_gateway_key_enables_catalog_refresh() {
     type BaseUrl = fn(&CatalogOptions) -> Option<&str>;
-    let cases: [(&'static str, &'static str, BaseUrl, &str); 2] = [
+    let cases: [(&'static str, &'static str, BaseUrl, &str); 3] = [
         (
             "opengateway",
             "OpenGateway",
@@ -353,6 +353,12 @@ async fn saving_gateway_key_enables_catalog_refresh() {
             "FlyRouter",
             |catalog| catalog.flyrouter_base_url.as_deref(),
             "https://api.flyrouter.ai/v1",
+        ),
+        (
+            "opencode",
+            "OpenCode",
+            |catalog| catalog.opencode_base_url.as_deref(),
+            "https://opencode.ai/inference",
         ),
     ];
     for (provider, display_name, base_url, expected) in cases {

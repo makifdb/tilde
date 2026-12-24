@@ -40,7 +40,7 @@ In the TUI, `/` opens the command palette, `@` inserts a workspace file,
 - **Tools**: read, write, edit, grep, glob, bash, a tree-sitter code index, web
   search and fetch, background jobs, and MCP servers over stdio or HTTP.
 - **Providers**: DeepSeek, OpenAI (Chat and Responses), Anthropic, Gemini,
-  OpenRouter, OpenGateway, FlyRouter and any OpenAI-compatible endpoint.
+  OpenRouter, OpenGateway, FlyRouter, OpenCode and any OpenAI-compatible endpoint.
 - **Approval modes**: `manual`, `auto` (safe allowlist plus a reviewer model),
   `yolo` and read-only `plan`, with allow/ask/deny rules and an optional OS
   sandbox for bash.

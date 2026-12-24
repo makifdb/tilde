@@ -60,7 +60,7 @@ Unit tests of both live in their `tests.rs`. Supporting modules:
 ### `tcode-providers`
 
 One module per wire or service. `gateway.rs` holds what the multi-protocol
-gateways (`opengateway`, `flyrouter`) share.
+gateways (`opengateway`, `flyrouter`, `opencode`) share.
 
 ### `tcode-tools`
 

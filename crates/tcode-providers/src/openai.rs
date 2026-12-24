@@ -33,6 +33,8 @@ pub struct OpenAiProvider {
     assistant_after_tool_result: bool,
     max_completion_tokens: bool,
     session_header: Option<&'static str>,
+    /// Catalog-only id prefix that is not sent to the API.
+    model_prefix: &'static str,
     retry: RetryPolicy,
 }
 
@@ -53,6 +55,7 @@ impl OpenAiProvider {
             assistant_after_tool_result: false,
             max_completion_tokens: false,
             session_header: None,
+            model_prefix: "",
             retry: RetryPolicy::default(),
         })
     }
@@ -98,6 +101,12 @@ impl OpenAiProvider {
         self
     }
 
+    /// Strips `prefix` from the model id on the wire; catalog lookups keep it.
+    pub fn with_model_prefix(mut self, prefix: &'static str) -> Self {
+        self.model_prefix = prefix;
+        self
+    }
+
     fn supports_images(&self, model: &str) -> bool {
         supports_modality(&self.provider_kind, model, Modality::Image) != Some(false)
     }
@@ -134,7 +143,10 @@ impl Provider for OpenAiProvider {
             assistant_after_tool_result: self.assistant_after_tool_result,
             max_completion_tokens: self.max_completion_tokens,
         };
-        let body = ChatRequest::try_new(&request, options)?;
+        let mut body = ChatRequest::try_new(&request, options)?;
+        if let Some(model) = body.model.strip_prefix(self.model_prefix) {
+            body.model = model.to_string();
+        }
 
         // Retry only what cannot have reached the transcript: connect errors,
         // timeouts before any byte, and retryable statuses. Once the SSE stream

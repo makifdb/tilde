@@ -42,6 +42,7 @@ mod isolated {
                 .env_remove("OPENROUTER_API_KEY")
                 .env_remove("OPENGATEWAY_API_KEY")
                 .env_remove("FLYROUTER_API_KEY")
+                .env_remove("OPENCODE_API_KEY")
                 .env_remove("ANTHROPIC_API_KEY")
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("TCODE_SEARCH_API_KEY");

@@ -1,5 +1,5 @@
-//! Online model catalog refresh (models.dev v2 shards, OpenRouter, OpenGateway and
-//! FlyRouter), with ETag/304 handling, hash verification, disk cache and bundled fallback.
+//! Online model catalog refresh (models.dev v2 shards, OpenRouter, OpenGateway,
+//! FlyRouter and OpenCode), with ETag/304 handling, hash verification, disk cache and bundled fallback.
 
 use crate::openrouter::{catalog_models, parse_models};
 use crate::retry::{parse_retry_after, RetryPolicy};
@@ -389,7 +389,7 @@ pub fn parse_models_dev_provider(
             source: doc.to_string(),
             updated,
             status,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -476,6 +476,17 @@ async fn fetch_flyrouter(
 ) -> Result<Vec<ModelInfo>, String> {
     let body = fetch_gateway_list(client, &crate::flyrouter::pricing_url(base_url)).await?;
     crate::flyrouter::catalog_models(&body, base_url, reference)
+}
+
+/// The pay-as-you-go and Go lists; a partial result would drop cached models.
+async fn fetch_opencode(client: &CatalogClient, base_url: &str) -> Result<Vec<ModelInfo>, String> {
+    let [balance_url, go_url] = crate::opencode::catalog_urls(base_url);
+    let (balance, go) = futures_util::future::try_join(
+        fetch_gateway_list(client, &balance_url),
+        fetch_gateway_list(client, &go_url),
+    )
+    .await?;
+    crate::opencode::catalog_models(&balance, &go, base_url)
 }
 
 /// Downloads [`REFERENCE_SHARDS`]; their models never enter the catalog.
@@ -717,6 +728,19 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
         }
     }
 
+    if let Some(base) = &options.opencode_base_url {
+        match fetch_opencode(&client, base).await {
+            Ok(models) => {
+                let provider = crate::opencode::PROVIDER_ID;
+                changed |= cached_models_for(cached.as_ref(), provider) != models;
+                updated = true;
+                fetched_providers.push(provider.to_string());
+                fetched_models.extend(models);
+            }
+            Err(error) => errors.push(format!("opencode catalog: {error}")),
+        }
+    }
+
     if !updated {
         let mut snapshot = load_catalog_snapshot(options);
         snapshot.meta.errors.extend(errors.clone());
@@ -734,6 +758,7 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
         ("openrouter", options.openrouter_base_url.is_some()),
         ("opengateway", options.opengateway_base_url.is_some()),
         ("flyrouter", options.flyrouter_base_url.is_some()),
+        ("opencode", options.opencode_base_url.is_some()),
     ] {
         if active || merged.iter().any(|model| model.provider == provider) {
             source.push('+');
@@ -1011,6 +1036,7 @@ mod tests {
             openrouter_base_url: None,
             opengateway_base_url: None,
             flyrouter_base_url: None,
+            opencode_base_url: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("models.json"),
@@ -1242,6 +1268,7 @@ mod tests {
             openrouter_base_url: None,
             opengateway_base_url: None,
             flyrouter_base_url: None,
+            opencode_base_url: None,
             ttl_secs: 60,
             offline: true,
             cache_path: dir.join("models.json"),

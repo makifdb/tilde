@@ -160,7 +160,7 @@ scope picker. Selecting a model from another authenticated provider switches
 the session provider in place.
 `/models refresh` fetches the online catalog on demand. The catalog combines
 models.dev v2 provider shards (`deepseek`, `openai`, `anthropic`, `gemini`),
-OpenRouter and OpenGateway `GET /models` and FlyRouter `GET /api/pricing` when
+OpenRouter, OpenGateway and OpenCode model lists and FlyRouter `GET /api/pricing` when
 that provider is active or has a configured credential, a disk cache, local overrides and a bundled fallback.
 `/auth` opens the provider credential list (already authenticated providers are
 grouped at the top); select a provider to paste an API key without leaving the

@@ -149,7 +149,7 @@ impl RemoteModel {
             source: format!("{}/models", base_url.trim_end_matches('/')),
             updated: String::new(),
             status: None,
-            endpoints: Vec::new(),
+            ..ModelInfo::default()
         }
     }
 }

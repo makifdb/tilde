@@ -169,8 +169,8 @@ impl PricedModel {
             source: pricing_url(base_url),
             updated: String::new(),
             status: None,
-            endpoints: Vec::new(),
             id: self.model_name,
+            ..ModelInfo::default()
         }
     }
 }

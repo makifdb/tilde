@@ -13,6 +13,7 @@ use crate::anthropic::AnthropicProvider;
 use crate::flyrouter::FlyRouterProvider;
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiProvider;
+use crate::opencode::OpenCodeProvider;
 use crate::opengateway::OpenGatewayProvider;
 use crate::responses::OpenAiResponsesProvider;
 
@@ -72,6 +73,15 @@ pub const PROVIDER_AUTH_SPECS: &[ProviderAuthSpec] = &[
         default_base_url: "https://api.flyrouter.ai/v1",
         key_url: "https://flyrouter.ai/console/keys",
         verify_path: "/models",
+    },
+    // `/v1/models` is public but still rejects an invalid key with 401.
+    ProviderAuthSpec {
+        id: "opencode",
+        display_name: "OpenCode",
+        env_var: "OPENCODE_API_KEY",
+        default_base_url: "https://opencode.ai/inference",
+        key_url: "https://opencode.ai/console",
+        verify_path: "/v1/models",
     },
     ProviderAuthSpec {
         id: "anthropic",
@@ -214,6 +224,9 @@ pub fn build_api_key_provider(
         )),
         "flyrouter" => Ok(Arc::new(
             FlyRouterProvider::new(base_url, api_key).map_err(|error| error.to_string())?,
+        )),
+        "opencode" => Ok(Arc::new(
+            OpenCodeProvider::new(base_url, api_key).map_err(|error| error.to_string())?,
         )),
         "openai-responses" => Ok(Arc::new(
             OpenAiResponsesProvider::new(base_url.to_string(), api_key.to_string())
@@ -455,6 +468,7 @@ mod tests {
                 "openrouter",
                 "opengateway",
                 "flyrouter",
+                "opencode",
                 "anthropic",
                 "gemini",
                 "openai-responses"
@@ -478,6 +492,7 @@ mod tests {
             "openrouter",
             "opengateway",
             "flyrouter",
+            "opencode",
         ] {
             let provider =
                 build_api_key_provider(kind, "https://example.invalid/v1", "key").unwrap();
