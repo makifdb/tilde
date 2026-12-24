@@ -31,8 +31,16 @@ direction; there are no cycles.
 
 ### `tcode-core`
 
-`agent.rs` holds the agent loop; its unit tests live in `agent/tests.rs` and
-transcript/summary helpers in `agent/summary.rs`. Supporting modules:
+`agent.rs` holds the agent loop. Its submodules are `agent/goal.rs` (goal
+lifecycle), `agent/compaction.rs` (token estimates and summarization),
+`agent/tool_calls.rs` (batch execution and approval) and `agent/summary.rs`
+(transcript helpers).
+
+`session.rs` holds `Session` itself. Under `session/`: `records` (JSONL types),
+`index` (log scan, `.idx` sidecar, tail repair), `branch` (active-path
+resolution), `catalog` (session listing cache), `cleanup`, `blobs` and `paths`.
+
+Unit tests of both live in their `tests.rs`. Supporting modules:
 `approval`, `auth`, `catalog`, `config`, `context`, `diagnostics`, `event`,
 `extensions`, `goal`, `history`, `hooks`, `logging`, `message`, `models`,
 `output`, `prompt`, `provider`, `review`, `rules`, `session`, `shell`,
@@ -59,6 +67,10 @@ gateways (`opengateway`, `flyrouter`) share.
 `subagent.rs` is the model-facing `task` tool (launches a subagent);
 `subagents.rs` is the shared `SubagentManager` registry (progress, steering,
 results, background delivery) used by the TUI `/tasks` panel and `task_result`.
+
+- `subagent/`: `run` (one child run and its report), `resume`, `worktree`.
+- `subagents/`: `persist` (on-disk task records), `activity` (timeline),
+  `result_tool` (`task_result`).
 
 ### `tcode-tui`
 
