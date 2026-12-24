@@ -242,7 +242,13 @@ impl App {
         self.restore_stashed_draft();
     }
 
-    fn dispatch_input(&mut self, event: Event) {
+    fn dispatch_input(&mut self, mut event: Event) {
+        // A running shell command gets its keys unchanged.
+        if !self.shell_busy() || self.shell_modal.is_none() {
+            if let Event::Key(key) = &mut event {
+                normalize_word_chord(key);
+            }
+        }
         if let Event::Resize(width, _) = &event {
             let width = (*width).max(1);
             self.width = width;

@@ -505,10 +505,6 @@ fn finish_task(app: &App, id: u64, content: &str) {
     );
 }
 
-fn press(app: &mut App, code: KeyCode) {
-    app.on_input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-}
-
 fn draw_screen(app: &mut App) -> String {
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     terminal.draw(|frame| app.render_frame(frame)).unwrap();

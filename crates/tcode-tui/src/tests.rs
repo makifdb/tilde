@@ -314,6 +314,10 @@ fn render_cells(cells: &[TranscriptCell], width: usize) -> String {
     ))
 }
 
+fn press(app: &mut App, code: KeyCode) {
+    app.on_input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
 fn last_notice_text(app: &App) -> Option<String> {
     fn from_cells(cells: &[TranscriptCell]) -> Option<String> {
         cells.iter().rev().find_map(|cell| match cell {

@@ -45,6 +45,8 @@ impl App {
             }
             GlobalAction::DeleteWordBackward => self.delete_word_backward(),
             GlobalAction::DeleteWordForward => self.delete_word_forward(),
+            GlobalAction::LineStart => self.move_cursor_home(),
+            GlobalAction::LineEnd => self.move_cursor_end(),
             GlobalAction::WordLeft => self.move_cursor_word(-1),
             GlobalAction::WordRight => self.move_cursor_word(1),
             GlobalAction::FollowUpSubmit => self.submit_follow_up(),

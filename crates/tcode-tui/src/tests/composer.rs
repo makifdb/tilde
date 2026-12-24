@@ -421,3 +421,41 @@ async fn ctrl_v_requests_a_clipboard_read() {
     assert!(app.take_clipboard_request());
     assert!(!app.take_clipboard_request());
 }
+
+#[test]
+fn grapheme_clusters_move_and_wrap_as_one_character() {
+    let family = "👨\u{200d}👩\u{200d}👧";
+    let flag = "🇹🇷";
+    let accented = "g\u{306}";
+    for cluster in [family, flag, accented] {
+        let text = format!("a{cluster}b");
+        let end = 1 + cluster.len();
+        assert_eq!(next_boundary(&text, 1), end, "{cluster}");
+        assert_eq!(prev_boundary(&text, end), 1, "{cluster}");
+    }
+    // The family is two columns wide, so it fits and never splits.
+    assert_eq!(composer_rows(&format!("ab{family}"), 5).len(), 1);
+    let text = format!("abc{family}d");
+    for (start, end) in composer_rows(&text, 4) {
+        assert!(start <= 3 || start >= 3 + family.len(), "{start}..{end}");
+    }
+    let text = format!("{family}x\nab");
+    assert_eq!(cursor_vertical(&text, text.len() - 1, 20, -1), 0);
+    assert_eq!(cursor_vertical(&text, text.len(), 20, -1), family.len());
+}
+
+#[tokio::test]
+async fn readline_chords_move_and_delete_in_the_composer() {
+    let mut app = auth_test_app(None);
+    app.input = "one two three".to_string();
+    app.cursor = app.input.len();
+    let mut chord = |ch, modifiers| {
+        app.on_input(Event::Key(KeyEvent::new(KeyCode::Char(ch), modifiers)));
+        (app.cursor, app.input.clone())
+    };
+    assert_eq!(chord('b', KeyModifiers::ALT).0, 8);
+    assert_eq!(chord('a', KeyModifiers::CONTROL).0, 0);
+    assert_eq!(chord('f', KeyModifiers::ALT).0, 4);
+    assert_eq!(chord('d', KeyModifiers::ALT).1, "one three");
+    assert_eq!(chord('e', KeyModifiers::CONTROL).0, 9);
+}

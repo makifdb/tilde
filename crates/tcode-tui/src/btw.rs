@@ -876,6 +876,18 @@ impl App {
                     self.save_btw();
                     return true;
                 }
+                if control && matches!(key.code, KeyCode::Char('a' | 'e')) {
+                    if let Some(modal) = self.btw_modal.as_mut() {
+                        let (start, end) = cursor_line_bounds(&modal.input, modal.cursor);
+                        modal.cursor = if key.code == KeyCode::Char('a') {
+                            start
+                        } else {
+                            end
+                        };
+                        self.dirty = true;
+                    }
+                    return true;
+                }
                 if control && key.code == KeyCode::Char('u') {
                     if let Some(modal) = self.btw_modal.as_mut() {
                         if modal.input_enabled() {

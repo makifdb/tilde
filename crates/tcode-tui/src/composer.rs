@@ -348,9 +348,9 @@ pub(crate) fn wrap_composer_line(
     let mut row_start = 0;
     let mut column = 0;
     let mut space_end: Option<usize> = None;
-    for (offset, ch) in raw.char_indices() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        let space = is_breakable_space(ch);
+    for (offset, cluster) in raw.grapheme_indices(true) {
+        let ch_width = UnicodeWidthStr::width(cluster);
+        let space = cluster.chars().all(is_breakable_space);
         // Whitespace hangs off the row end instead of wrapping on its own.
         if !space && column > 0 && column + ch_width > width {
             let break_at = space_end.filter(|end| *end > row_start).unwrap_or(offset);
@@ -360,7 +360,7 @@ pub(crate) fn wrap_composer_line(
         }
         column += ch_width;
         if space {
-            space_end = Some(offset + ch.len_utf8());
+            space_end = Some(offset + cluster.len());
         }
     }
     rows.push((base + row_start, base + raw.len()));
@@ -384,9 +384,11 @@ pub(crate) fn composer_cursor_at(input: &str, cursor: usize, width: usize) -> (u
     (row, column.min(width - 1))
 }
 
+/// Start of the grapheme cluster before `cursor`, so an emoji sequence or a
+/// letter with combining marks moves and deletes as one character.
 pub(crate) fn prev_boundary(input: &str, cursor: usize) -> usize {
     input[..cursor]
-        .char_indices()
+        .grapheme_indices(true)
         .next_back()
         .map(|(index, _)| index)
         .unwrap_or(0)
@@ -394,9 +396,9 @@ pub(crate) fn prev_boundary(input: &str, cursor: usize) -> usize {
 
 pub(crate) fn next_boundary(input: &str, cursor: usize) -> usize {
     input[cursor..]
-        .chars()
+        .graphemes(true)
         .next()
-        .map(|ch| cursor + ch.len_utf8())
+        .map(|cluster| cursor + cluster.len())
         .unwrap_or(input.len())
 }
 
@@ -462,13 +464,13 @@ pub(crate) fn cursor_vertical(input: &str, cursor: usize, width: usize, delta: i
     let (start, end) = rows[target as usize];
     let mut byte = start;
     let mut used = 0;
-    for (offset, ch) in input[start..end].char_indices() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (offset, cluster) in input[start..end].grapheme_indices(true) {
+        let ch_width = UnicodeWidthStr::width(cluster);
         if used + ch_width > column {
             break;
         }
         used += ch_width;
-        byte = start + offset + ch.len_utf8();
+        byte = start + offset + cluster.len();
     }
     byte
 }

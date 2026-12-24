@@ -28,4 +28,5 @@ tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 tokio-util.workspace = true
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
