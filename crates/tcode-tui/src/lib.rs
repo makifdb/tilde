@@ -280,10 +280,24 @@ impl StoredLine {
 #[derive(Debug, Clone)]
 struct TasksModal {
     show_all: bool,
+    /// Row to fall back to when `selected_id` leaves the list.
     selected: usize,
+    /// Highlighted task, tracked by id because rows shift as tasks finish.
+    selected_id: Option<u64>,
     detail: Option<u64>,
     detail_from_list: bool,
-    detail_scroll_back: usize,
+    /// First visible transcript line; `None` follows the newest output.
+    detail_top: Option<usize>,
+    /// Largest valid `detail_top`, measured by the last render.
+    detail_max_top: usize,
+}
+
+/// Composer draft set aside while the user messages a task from the modal.
+#[derive(Debug, Clone)]
+struct StashedDraft {
+    input: String,
+    cursor: usize,
+    pasted_texts: Vec<PastedText>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +457,7 @@ struct App {
     live_reasoning: String,
     palette: Option<Palette>,
     tasks_modal: Option<TasksModal>,
+    stashed_drafts: Vec<StashedDraft>,
     plan_modal: Option<PlanModal>,
     usage_modal: Option<UsageModal>,
     /// Subscription limits shown by `/usage`; fetched when the modal opens.
@@ -922,6 +937,7 @@ impl App {
             live_reasoning: String::new(),
             palette: None,
             tasks_modal: None,
+            stashed_drafts: Vec::new(),
             plan_modal: None,
             usage_modal: None,
             plan_usage: None,

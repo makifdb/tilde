@@ -120,6 +120,11 @@ impl App {
     }
 
     pub(crate) fn on_input(&mut self, event: Event) {
+        self.dispatch_input(event);
+        self.restore_stashed_draft();
+    }
+
+    fn dispatch_input(&mut self, event: Event) {
         if let Event::Resize(width, _) = &event {
             let width = (*width).max(1);
             self.width = width;
@@ -136,6 +141,11 @@ impl App {
             self.handle_auth_modal_event(event);
             return;
         }
+        // Approvals render above the modals below, so they take input first.
+        if !self.pending_approvals.is_empty() {
+            self.handle_pending_approval_input(&event);
+            return;
+        }
         if self.tasks_modal.is_some() {
             self.handle_tasks_modal_event(event);
             return;
@@ -146,10 +156,6 @@ impl App {
         }
         if self.usage_modal.is_some() {
             self.handle_usage_modal_event(event);
-            return;
-        }
-        if !self.pending_approvals.is_empty() {
-            self.handle_pending_approval_input(&event);
             return;
         }
 

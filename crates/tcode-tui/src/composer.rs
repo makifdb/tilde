@@ -1119,6 +1119,36 @@ impl App {
         }
     }
 
+    /// Replaces the composer with a `/tasks send` prompt for `id`; the current
+    /// draft comes back once that prompt is sent or erased.
+    pub(crate) fn start_task_message(&mut self, id: u64) {
+        let unused_prompt = self
+            .input
+            .strip_prefix("/tasks send ")
+            .is_some_and(|rest| rest.trim().parse::<u64>().is_ok());
+        if !self.input.trim().is_empty() && !unused_prompt {
+            self.stashed_drafts.push(StashedDraft {
+                input: std::mem::take(&mut self.input),
+                cursor: self.cursor,
+                pasted_texts: std::mem::take(&mut self.pasted_texts),
+            });
+        }
+        let text = format!("/tasks send {id} ");
+        let cursor = text.len();
+        self.replace_input(text, cursor);
+        self.palette = None;
+    }
+
+    pub(crate) fn restore_stashed_draft(&mut self) {
+        if !self.input.is_empty() || self.palette.is_some() || self.history_search.is_some() {
+            return;
+        }
+        if let Some(draft) = self.stashed_drafts.pop() {
+            self.pasted_texts = draft.pasted_texts;
+            self.replace_input(draft.input, draft.cursor);
+        }
+    }
+
     pub(crate) fn replace_input(&mut self, text: String, cursor: usize) {
         self.input = text;
         self.cursor = cursor.min(self.input.len());

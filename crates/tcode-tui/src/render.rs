@@ -775,18 +775,19 @@ impl App {
             );
         } else if let Some(modal) = self.plan_modal.clone() {
             render_plan_modal(frame, transcript_area, &modal);
-        } else if let Some(modal) = self.tasks_modal.clone() {
+        } else if let Some(mut modal) = self.tasks_modal.take() {
             let entries = self.tasks.list();
             let steps = modal.detail.and_then(|id| self.tasks.steps(id));
             let spinner = self.spinner_icon().to_string();
             render_tasks_modal(
                 frame,
                 transcript_area,
-                &modal,
+                &mut modal,
                 &entries,
                 steps.as_deref(),
                 &spinner,
             );
+            self.tasks_modal = Some(modal);
         } else if let Some(modal) = self.usage_modal.clone() {
             let lines =
                 self.usage_modal_lines(transcript_area.width.saturating_sub(2).max(1) as usize);

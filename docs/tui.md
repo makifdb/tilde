@@ -322,6 +322,9 @@ Session commands in the TUI:
   and result, `/tasks send <id> <message>` injects a steering
   message at the child's next turn, and `/tasks stop <id>` cancels
   only that subagent. The status bar shows `tasks: N` while N tasks are active.
+  In the task list, `Enter` opens the transcript, `←/→` there moves to the
+  previous or next listed task, and `m` starts a message to the task; an
+  unsent composer draft returns once that message is sent or erased.
 - `/usage` opens the session report: usage from assistant and
   tool-result messages including child subagents, cache hit rate and cost,
   estimated tool-output tokens per tool with truncated/spilled counts, plus

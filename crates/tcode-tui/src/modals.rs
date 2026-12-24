@@ -28,6 +28,56 @@ pub(crate) fn filtered_tasks(entries: &[SubagentEntry], all: bool) -> Vec<Subage
         .collect()
 }
 
+impl TasksModal {
+    pub(crate) fn list(show_all: bool) -> Self {
+        Self {
+            show_all,
+            selected: 0,
+            selected_id: None,
+            detail: None,
+            detail_from_list: false,
+            detail_top: None,
+            detail_max_top: 0,
+        }
+    }
+
+    pub(crate) fn detail(id: u64) -> Self {
+        Self {
+            detail: Some(id),
+            ..Self::list(false)
+        }
+    }
+
+    /// Re-resolves the highlighted row after `entries` (the visible rows)
+    /// changed, falling back to the same position when the task is gone.
+    pub(crate) fn sync_selection(&mut self, entries: &[SubagentEntry]) {
+        let row = entries
+            .iter()
+            .position(|entry| Some(entry.id) == self.selected_id)
+            .unwrap_or(self.selected);
+        self.select_row(entries, row);
+    }
+
+    fn select_row(&mut self, entries: &[SubagentEntry], row: usize) {
+        self.selected = row.min(entries.len().saturating_sub(1));
+        self.selected_id = entries.get(self.selected).map(|entry| entry.id);
+    }
+
+    pub(crate) fn scroll_detail_up(&mut self, rows: usize) {
+        let top = self.detail_top.unwrap_or(self.detail_max_top);
+        self.set_detail_top(top.saturating_sub(rows));
+    }
+
+    pub(crate) fn scroll_detail_down(&mut self, rows: usize) {
+        let top = self.detail_top.unwrap_or(self.detail_max_top);
+        self.set_detail_top(top.saturating_add(rows));
+    }
+
+    fn set_detail_top(&mut self, top: usize) {
+        self.detail_top = (top < self.detail_max_top).then_some(top);
+    }
+}
+
 pub(crate) fn task_status_icon(status: SubagentStatus, spinner: &str) -> (String, Color) {
     match status {
         SubagentStatus::Queued => ("○".to_string(), theme::MUTED),
@@ -164,8 +214,17 @@ pub(crate) fn task_detail_lines(
         Style::default(),
         width,
     ));
-    if let Some(tool) = &entry.current_tool {
-        lines.extend(modal_kv_lines("current tool", tool, theme::accent(), width));
+    // Always one row while active, so a scrolled view does not jump whenever a
+    // tool starts or ends.
+    if entry.status.is_active() {
+        let tool = entry.current_tool.as_deref().unwrap_or("none");
+        let tool = clip_line(tool, width.saturating_sub("current tool: ".len()).max(1));
+        lines.extend(modal_kv_lines(
+            "current tool",
+            &tool,
+            theme::accent(),
+            width,
+        ));
     }
     if let Some(result) = &entry.result {
         if !result.summary.trim().is_empty() {
@@ -451,7 +510,7 @@ pub(crate) fn render_plan_modal(frame: &mut Frame, area: Rect, modal: &PlanModal
 pub(crate) fn task_modal_footer(modal: &TasksModal) -> String {
     match modal.detail {
         Some(id) => {
-            format!(" task #{id} — ↑/↓ scroll · PgUp/PgDn · x stop · m message · Esc back/close ")
+            format!(" task #{id} — ↑/↓ scroll · ←/→ prev/next task · x stop · m message · Esc back/close ")
         }
         None => {
             " subagents — ↑/↓ select · Enter transcript · a all · x stop · m message · Esc close "
@@ -463,7 +522,7 @@ pub(crate) fn task_modal_footer(modal: &TasksModal) -> String {
 pub(crate) fn render_tasks_modal(
     frame: &mut Frame,
     area: Rect,
-    modal: &TasksModal,
+    modal: &mut TasksModal,
     entries: &[SubagentEntry],
     steps: Option<&[SubagentStep]>,
     spinner: &str,
@@ -499,8 +558,11 @@ pub(crate) fn render_tasks_modal(
                 None => vec![Line::from(format!("no task #{id}"))],
             };
             let visible = inner.height as usize;
-            let max_start = lines.len().saturating_sub(visible);
-            let start = max_start.saturating_sub(modal.detail_scroll_back);
+            modal.detail_max_top = lines.len().saturating_sub(visible);
+            if let Some(top) = modal.detail_top {
+                modal.set_detail_top(top);
+            }
+            let start = modal.detail_top.unwrap_or(modal.detail_max_top);
             let view: Vec<Line<'static>> = lines.into_iter().skip(start).take(visible).collect();
             frame.render_widget(Paragraph::new(Text::from(view)), inner);
         }
@@ -519,6 +581,7 @@ pub(crate) fn render_tasks_modal(
                 return;
             }
             let visible_entries = filtered_tasks(entries, modal.show_all);
+            modal.sync_selection(&visible_entries);
             let rows: Vec<Line<'static>> = if visible_entries.is_empty() {
                 let message = if entries.is_empty() {
                     "No subagents yet."
@@ -531,14 +594,13 @@ pub(crate) fn render_tasks_modal(
                     .iter()
                     .enumerate()
                     .map(|(index, entry)| {
-                        let selected = index == modal.selected.min(visible_entries.len() - 1);
-                        tasks_list_row(entry, selected, spinner, inner_width)
+                        tasks_list_row(entry, index == modal.selected, spinner, inner_width)
                     })
                     .collect()
             };
-            let selected = modal.selected.min(rows.len().saturating_sub(1));
             let visible = inner.height as usize;
-            let start = selected
+            let start = modal
+                .selected
                 .saturating_sub(visible.saturating_sub(1) / 2)
                 .min(rows.len().saturating_sub(visible));
             let view: Vec<Line<'static>> = rows.into_iter().skip(start).take(visible).collect();
@@ -779,13 +841,9 @@ impl App {
         self.palette = None;
         self.history_search = None;
         self.selection = None;
-        self.tasks_modal = Some(TasksModal {
-            show_all,
-            selected: 0,
-            detail: None,
-            detail_from_list: false,
-            detail_scroll_back: 0,
-        });
+        let mut modal = TasksModal::list(show_all);
+        modal.sync_selection(&filtered_tasks(&self.tasks.list(), show_all));
+        self.tasks_modal = Some(modal);
         self.dirty = true;
     }
 
@@ -797,36 +855,73 @@ impl App {
         self.palette = None;
         self.history_search = None;
         self.selection = None;
-        self.tasks_modal = Some(TasksModal {
-            show_all: false,
-            selected: 0,
-            detail: Some(id),
-            detail_from_list: false,
-            detail_scroll_back: 0,
-        });
+        self.tasks_modal = Some(TasksModal::detail(id));
         self.dirty = true;
     }
 
+    /// Task the modal keys act on: the one last shown as selected, even if it
+    /// has finished since, so a key press never lands on its neighbour.
     pub(crate) fn modal_task_target(&self) -> Option<u64> {
         let modal = self.tasks_modal.as_ref()?;
-        if let Some(id) = modal.detail {
-            return Some(id);
-        }
+        modal.detail.or(modal.selected_id)
+    }
+
+    fn move_task_selection(&self, modal: &mut TasksModal, delta: isize) {
         let entries = filtered_tasks(&self.tasks.list(), modal.show_all);
-        if entries.is_empty() {
-            return None;
+        modal.sync_selection(&entries);
+        let row = modal.selected.saturating_add_signed(delta);
+        modal.select_row(&entries, row);
+    }
+
+    /// Opens the previous or next listed task from the detail view. Compares ids
+    /// because the current task may have finished and left the list.
+    fn step_task_detail(&self, modal: &mut TasksModal, forward: bool) {
+        let Some(current) = modal.detail else {
+            return;
+        };
+        let entries = filtered_tasks(&self.tasks.list(), modal.show_all);
+        let target = if forward {
+            entries.iter().position(|entry| entry.id > current)
+        } else {
+            entries.iter().rposition(|entry| entry.id < current)
+        };
+        if let Some(row) = target {
+            modal.select_row(&entries, row);
+            modal.detail = modal.selected_id;
+            modal.detail_top = None;
         }
-        entries
-            .get(modal.selected.min(entries.len() - 1))
-            .map(|entry| entry.id)
+    }
+
+    fn handle_tasks_modal_mouse(&mut self, mouse: MouseEvent) {
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        let Some(mut modal) = self.tasks_modal.clone() else {
+            return;
+        };
+        match (modal.detail.is_some(), up) {
+            (true, true) => modal.scroll_detail_up(3),
+            (true, false) => modal.scroll_detail_down(3),
+            (false, true) => self.move_task_selection(&mut modal, -1),
+            (false, false) => self.move_task_selection(&mut modal, 1),
+        }
+        self.tasks_modal = Some(modal);
+        self.dirty = true;
     }
 
     pub(crate) fn handle_tasks_modal_event(&mut self, event: Event) -> bool {
         if self.tasks_modal.is_none() {
             return false;
         }
-        let Event::Key(key) = event else {
-            return true;
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Mouse(mouse) => {
+                self.handle_tasks_modal_mouse(mouse);
+                return true;
+            }
+            _ => return true,
         };
         if key.kind != KeyEventKind::Press {
             return true;
@@ -848,7 +943,6 @@ impl App {
             KeyCode::Esc => {
                 if modal.detail.is_some() && modal.detail_from_list {
                     modal.detail = None;
-                    modal.detail_scroll_back = 0;
                 } else {
                     self.tasks_modal = None;
                     self.dirty = true;
@@ -856,50 +950,49 @@ impl App {
                 }
             }
             KeyCode::Up | KeyCode::Char('k') if modal.detail.is_some() => {
-                modal.detail_scroll_back = modal.detail_scroll_back.saturating_add(1);
+                modal.scroll_detail_up(1);
             }
             KeyCode::Down | KeyCode::Char('j') if modal.detail.is_some() => {
-                modal.detail_scroll_back = modal.detail_scroll_back.saturating_sub(1);
+                modal.scroll_detail_down(1);
             }
             KeyCode::PageUp if modal.detail.is_some() => {
-                modal.detail_scroll_back = modal.detail_scroll_back.saturating_add(10);
+                modal.scroll_detail_up(10);
             }
             KeyCode::PageDown if modal.detail.is_some() => {
-                modal.detail_scroll_back = modal.detail_scroll_back.saturating_sub(10);
+                modal.scroll_detail_down(10);
             }
+            KeyCode::Left => self.step_task_detail(&mut modal, false),
+            KeyCode::Right => self.step_task_detail(&mut modal, true),
             KeyCode::Home if modal.detail.is_some() => {
-                modal.detail_scroll_back = usize::MAX / 2;
+                modal.set_detail_top(0);
             }
             KeyCode::End if modal.detail.is_some() => {
-                modal.detail_scroll_back = 0;
+                modal.detail_top = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                modal.selected = modal.selected.saturating_sub(1);
+                self.move_task_selection(&mut modal, -1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                modal.selected = modal.selected.saturating_add(1);
+                self.move_task_selection(&mut modal, 1);
             }
             KeyCode::PageUp => {
-                modal.selected = modal.selected.saturating_sub(10);
+                self.move_task_selection(&mut modal, -10);
             }
             KeyCode::PageDown => {
-                modal.selected = modal.selected.saturating_add(10);
+                self.move_task_selection(&mut modal, 10);
             }
-            KeyCode::Home => modal.selected = 0,
-            KeyCode::End => modal.selected = usize::MAX / 2,
+            KeyCode::Home => self.move_task_selection(&mut modal, isize::MIN),
+            KeyCode::End => self.move_task_selection(&mut modal, isize::MAX),
             KeyCode::Enter if modal.detail.is_none() => {
-                let entries = filtered_tasks(&self.tasks.list(), modal.show_all);
-                if let Some(entry) =
-                    entries.get(modal.selected.min(entries.len().saturating_sub(1)))
-                {
-                    modal.detail = Some(entry.id);
+                if let Some(id) = modal.selected_id {
+                    modal.detail = Some(id);
                     modal.detail_from_list = true;
-                    modal.detail_scroll_back = 0;
+                    modal.detail_top = None;
                 }
             }
             KeyCode::Char('a') | KeyCode::Char('A') if modal.detail.is_none() => {
                 modal.show_all = !modal.show_all;
-                modal.selected = 0;
+                modal.sync_selection(&filtered_tasks(&self.tasks.list(), modal.show_all));
             }
             KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('s') | KeyCode::Char('S') => {
                 if let Some(id) = self.modal_task_target() {
@@ -913,23 +1006,11 @@ impl App {
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 if let Some(id) = self.modal_task_target() {
                     self.tasks_modal = None;
-                    let text = format!("/tasks send {id} ");
-                    let cursor = text.len();
-                    self.replace_input(text, cursor);
-                    self.palette = None;
-                    self.dirty = true;
+                    self.start_task_message(id);
                     return true;
                 }
             }
             _ => {}
-        }
-        if modal.detail.is_none() {
-            let count = filtered_tasks(&self.tasks.list(), modal.show_all).len();
-            modal.selected = if count == 0 {
-                0
-            } else {
-                modal.selected.min(count - 1)
-            };
         }
         self.tasks_modal = Some(modal);
         self.dirty = true;
