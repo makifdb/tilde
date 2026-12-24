@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tcode_core::{
-    AttachmentBlock, CompletionRequest, ContentBlock, Provider, ProviderError, ProviderEvent, Role,
-    StopReason, Usage,
+    find_model, AttachmentBlock, CompletionRequest, ContentBlock, Provider, ProviderError,
+    ProviderEvent, Role, StopReason, Usage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +26,9 @@ pub struct OpenAiResponsesProvider {
     native_effort: bool,
     /// Request encrypted reasoning and send it back with the history.
     reasoning_replay: bool,
+    /// Replay for the models the catalog of this provider lists as reasoning.
+    replay_catalog: Option<&'static str>,
+    reasoning_summary: bool,
     session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
@@ -42,6 +45,8 @@ impl OpenAiResponsesProvider {
             api_key: api_key.into(),
             native_effort: false,
             reasoning_replay: false,
+            replay_catalog: None,
+            reasoning_summary: false,
             session_header: None,
             retry: RetryPolicy::default(),
         })
@@ -61,6 +66,20 @@ impl OpenAiResponsesProvider {
     /// model only sees earlier reasoning when it is sent back encrypted.
     pub fn with_reasoning_replay(mut self, enabled: bool) -> Self {
         self.reasoning_replay = enabled;
+        self
+    }
+
+    /// Turns reasoning replay on per model. Models without reasoning reject it,
+    /// so only those listed with effort levels get it.
+    pub(crate) fn with_catalog_replay(mut self, provider: &'static str) -> Self {
+        self.replay_catalog = Some(provider);
+        self
+    }
+
+    /// Asks for readable reasoning summaries. OpenAI requires a verified
+    /// organization for them.
+    pub fn with_reasoning_summary(mut self, enabled: bool) -> Self {
+        self.reasoning_summary = enabled;
         self
     }
 
@@ -87,11 +106,17 @@ impl Provider for OpenAiResponsesProvider {
         if self.native_effort && body.get("reasoning").is_some() {
             body["reasoning"]["effort"] = json!(request.reasoning_effort);
         }
-        if self.reasoning_replay {
+        let reasoning_replay = self.reasoning_replay
+            || self
+                .replay_catalog
+                .and_then(|provider| find_model(provider, &request.model))
+                .is_some_and(|info| !info.effort_levels.is_empty());
+        if reasoning_replay {
             body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        if self.reasoning_summary {
             body["reasoning"]["summary"] = json!("auto");
         }
-        let reasoning_replay = self.reasoning_replay;
         let response = send_with_retry(&self.retry, &cancel, || {
             with_session_header(
                 self.client.post(&url).bearer_auth(&self.api_key),
@@ -717,6 +742,23 @@ mod tests {
         };
         server.join().unwrap();
         assert!(error.to_string().contains("upstream failed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn catalog_replay_covers_only_reasoning_models() {
+        const SSE: &str =
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        for (model, replays) in [("deepseek-flash", true), ("unlisted-model", false)] {
+            let build = |base_url: &str| {
+                OpenAiResponsesProvider::new(base_url, "openai-key")
+                    .unwrap()
+                    .with_catalog_replay("deepseek")
+            };
+            let request = crate::gateway::tests::request(model);
+            let (_, body, _) = crate::gateway::tests::serve_once(build, request, SSE).await;
+            assert_eq!(body.get("include").is_some(), replays, "{model}");
+            assert!(body["reasoning"].get("summary").is_none());
+        }
     }
 
     #[test]

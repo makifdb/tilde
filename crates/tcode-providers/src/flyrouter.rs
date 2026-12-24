@@ -49,7 +49,9 @@ impl FlyRouterProvider {
     pub fn new(base_url: &str, api_key: &str) -> Result<Self, ProviderError> {
         Ok(Self {
             chat: OpenAiProvider::new(base_url, api_key)?.with_provider_kind(PROVIDER_ID),
-            responses: OpenAiResponsesProvider::new(base_url, api_key)?.with_native_effort(true),
+            responses: OpenAiResponsesProvider::new(base_url, api_key)?
+                .with_native_effort(true)
+                .with_catalog_replay(PROVIDER_ID),
             messages: AnthropicProvider::new(base_url, api_key)?.with_bearer_auth(true),
         })
     }

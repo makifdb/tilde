@@ -3112,7 +3112,7 @@ fn provider_messages_repair_aborted_history() {
             attachments: Vec::new(),
         }),
     ];
-    let filtered = provider_messages(&messages, "");
+    let (filtered, _) = provider_messages(&messages, "");
     assert_eq!(filtered.len(), 4);
     assert_eq!(filtered[0].role, Role::User);
     assert_eq!(filtered[1].role, Role::Assistant);
@@ -4576,7 +4576,7 @@ async fn completed_todos_do_not_trigger_auto_continuation() {
 }
 
 #[test]
-fn reasoning_items_keep_stream_order_and_stay_with_their_model() {
+fn reasoning_items_keep_stream_order() {
     let call = |id: &str| ToolCall {
         id: id.into(),
         name: "read".into(),
@@ -4607,22 +4607,162 @@ fn reasoning_items_keep_stream_order_and_stay_with_their_model() {
 
     let message = Message::assistant_blocks(blocks, Usage::default(), StopReason::Stop);
     assert_eq!(message.text(), "onetwo");
-    let stored = serde_json::to_string(&message).unwrap();
-    let mut message: Message = serde_json::from_str(&stored).unwrap();
-    message
-        .blocks
-        .retain(|block| !matches!(block, ContentBlock::ToolCall(_)));
-    let items = |origin: &str| {
-        provider_messages(std::slice::from_ref(&message), origin)[0]
-            .blocks
-            .iter()
-            .filter(|block| matches!(block, ContentBlock::ReasoningItem { .. }))
-            .count()
-    };
-    assert_eq!(items("opencode/a"), 3);
-    assert_eq!(items("opencode/b"), 0);
     // Reasoning alone is not a message.
     assert!(
         assistant_message_blocks("a", String::new(), "", vec![item(0, 0, "r1")], &[]).is_empty()
     );
+}
+
+#[test]
+fn reasoning_items_drop_out_once_their_prefix_changed() {
+    let turn = |origin: &str, data: &str, id: &str| {
+        let call = ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        };
+        let item = PlacedReasoning {
+            text_len: 0,
+            calls: 0,
+            data: data.into(),
+        };
+        let blocks = assistant_message_blocks(origin, String::new(), "", vec![item], &[call]);
+        Message::assistant_blocks(blocks, Usage::default(), StopReason::Stop)
+    };
+    let result = |id: &str, content: &str| {
+        Message::tool(ToolResult {
+            call_id: id.into(),
+            content: content.into(),
+            is_error: false,
+            usage: None,
+            attachments: Vec::new(),
+        })
+    };
+    let kept = |messages: &[Message], base: &str| -> Vec<String> {
+        provider_messages(messages, base)
+            .0
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ReasoningItem { data, .. } => Some(data.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut history = vec![Message::user("go")];
+    for (data, id) in [("r1", "c1"), ("r2", "c2"), ("r3", "c3")] {
+        let (_, origin) = provider_messages(&history, "base");
+        history.push(turn(&origin, data, id));
+        history.push(result(id, "output"));
+    }
+    // Survives a session round trip.
+    let stored = serde_json::to_string(&history).unwrap();
+    let history: Vec<Message> = serde_json::from_str(&stored).unwrap();
+    assert_eq!(kept(&history, "base"), ["r1", "r2", "r3"]);
+    // Another model, system prompt or tool set.
+    assert!(kept(&history, "other").is_empty());
+    // Pruned tool output invalidates only the reasoning after it.
+    let mut pruned = history.clone();
+    pruned[2] = result("c1", "stub");
+    assert_eq!(kept(&pruned, "base"), ["r1"]);
+    // Compaction replaces the start of the history.
+    let mut compacted = history.clone();
+    compacted.splice(..3, [Message::user("summary")]);
+    assert!(kept(&compacted, "base").is_empty());
+    // Reasoning produced after the change is valid again.
+    let (_, origin) = provider_messages(&compacted, "base");
+    compacted.push(turn(&origin, "r4", "c4"));
+    compacted.push(result("c4", "output"));
+    assert_eq!(kept(&compacted, "base"), ["r4"]);
+}
+
+struct SignedReasoningProvider {
+    requests: Arc<Mutex<Vec<CompletionRequest>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for SignedReasoningProvider {
+    fn name(&self) -> &str {
+        "signed-reasoning-test"
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(request);
+        let serial = requests.len();
+        let mut events = vec![Ok(ProviderEvent::ReasoningItem(Arc::from(
+            format!("r{serial}").as_str(),
+        )))];
+        if serial < 3 {
+            events.push(Ok(ProviderEvent::ToolCallDelta {
+                index: 0,
+                id: Some(Arc::from(format!("call_{serial}").as_str())),
+                name: Some(Arc::from("read")),
+                arguments: Arc::from(json!({"path": "note.txt"}).to_string().as_str()),
+            }));
+        } else {
+            events.push(Ok(ProviderEvent::Text(Arc::from("done"))));
+        }
+        events.push(Ok(ProviderEvent::Done {
+            stop: StopReason::Stop,
+        }));
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn signed_reasoning_is_replayed_through_the_tool_loop() {
+    let dir = std::env::temp_dir().join(format!("tcode-signed-reasoning-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "note").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut tools = ToolRegistry::new();
+    tools.register(NoopRead);
+    let mut agent = Agent::new(
+        Arc::new(SignedReasoningProvider {
+            requests: requests.clone(),
+        }),
+        AgentConfig::default(),
+        Arc::new(tools),
+        Arc::new(CaptureApprover {
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }),
+        ToolContext::new(&dir, &[]).unwrap(),
+        tx,
+    );
+    for prompt in ["first", "second"] {
+        agent
+            .run(prompt.to_string(), CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    let sent: Vec<Vec<String>> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .messages
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter_map(|block| match block {
+                    ContentBlock::ReasoningItem { data, .. } => Some(data.to_string()),
+                    ContentBlock::ToolCall(call) => Some(call.id.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(sent.len(), 4);
+    assert!(sent[0].is_empty());
+    assert_eq!(sent[1], ["r1", "call_1"]);
+    assert_eq!(sent[2], ["r1", "call_1", "r2", "call_2"]);
+    assert_eq!(sent[3], ["r1", "call_1", "r2", "call_2", "r3"]);
+    let _ = std::fs::remove_dir_all(dir);
 }

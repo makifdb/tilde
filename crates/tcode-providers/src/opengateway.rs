@@ -53,6 +53,7 @@ impl OpenGatewayProvider {
                 .with_session_header(SESSION_HEADER),
             responses: OpenAiResponsesProvider::new(base_url, api_key)?
                 .with_native_effort(true)
+                .with_catalog_replay(PROVIDER_ID)
                 .with_session_header(SESSION_HEADER),
             messages: AnthropicProvider::new(base_url, api_key)?
                 .with_bearer_auth(true)

@@ -79,14 +79,25 @@ catalog entries.
   within the plan's limits.
 - Free pay-as-you-go models answer `403` outside OpenCode, so they are left out of
   the catalog. Go's free models are listed.
-- Signed thinking (Messages) and encrypted reasoning (Responses) are stored in
-  the session and sent back to the model that produced them, so reasoning and the
-  cached prefix survive tool calls. Switching model or provider drops them.
 - Cache reads and writes come from the billed token counts in
   `usage.opencode.tokens` on every wire.
 - With a `go/` model, `/usage` also shows the 5-hour, weekly and monthly limits.
 - `off` sends an explicit switch to DeepSeek and to Messages models that have
   one, and `none` to models that list it. Other models keep their own default.
+
+## Reasoning replay
+
+Signed thinking (Messages) and encrypted reasoning (Responses) are stored in the
+session and sent back in place, so the model keeps its reasoning across tool
+calls and turns. This applies to `anthropic`, `openai-responses`, `opengateway`,
+`flyrouter` and `opencode`; on Responses only to models the catalog lists with
+effort levels.
+
+Providers bind these items to the exact request that produced them. Each item is
+stored with a digest of its provider, model, system prompt, tools and earlier
+messages, and is left out when any of them changed: after a model switch, a
+different tool set, pruned tool output or compaction. Later reasoning is replayed
+again.
 
 ## Prompt caching
 

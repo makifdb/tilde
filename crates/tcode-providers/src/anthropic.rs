@@ -22,8 +22,6 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Behavior that differs between the models gateways serve over this wire.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MessageOptions {
-    /// Send signed thinking blocks back with the history.
-    pub(crate) thinking_replay: bool,
     /// Send `off` as an explicit switch for models that think by default.
     pub(crate) explicit_off: bool,
     /// Send the effort level itself instead of a token budget.
@@ -98,7 +96,6 @@ impl Provider for AnthropicProvider {
             format!("{}/messages", self.base_url)
         };
         let body = build_request(&request, self.options)?;
-        let thinking_replay = self.options.thinking_replay;
         let response = send_with_retry(&self.retry, &cancel, || {
             let builder = self.client.post(&url);
             let builder = if self.bearer_auth {
@@ -170,8 +167,7 @@ impl Provider for AnthropicProvider {
                             let Some(block) = value.get("content_block") else {
                                 continue;
                             };
-                            if thinking_replay
-                                && matches!(
+                            if matches!(
                                     block.get("type").and_then(Value::as_str),
                                     Some("thinking" | "redacted_thinking")
                                 )
@@ -367,9 +363,7 @@ fn build_request(
                             }
                         }
                         // The API rejects thinking blocks while thinking is off.
-                        ContentBlock::ReasoningItem { data, .. }
-                            if options.thinking_replay && !off =>
-                        {
+                        ContentBlock::ReasoningItem { data, .. } if !off => {
                             if let Ok(block) = serde_json::from_str::<Value>(data) {
                                 if matches!(
                                     block["type"].as_str(),

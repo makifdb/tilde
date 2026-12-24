@@ -172,8 +172,9 @@ pub enum ContentBlock {
     /// Chain-of-thought returned by thinking models. Never rendered as the
     /// assistant answer, but replayed to providers that require it.
     Reasoning(Arc<str>),
-    /// Signed or encrypted reasoning in the provider's wire format (JSON). Only
-    /// the provider and model named by `origin` accept it back.
+    /// Signed or encrypted reasoning in the provider's wire format (JSON). It is
+    /// only valid after the exact request that produced it, which `origin`
+    /// identifies by digest.
     ReasoningItem {
         origin: Arc<str>,
         data: Arc<str>,

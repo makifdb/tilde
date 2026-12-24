@@ -230,7 +230,8 @@ pub fn build_api_key_provider(
         )),
         "openai-responses" => Ok(Arc::new(
             OpenAiResponsesProvider::new(base_url.to_string(), api_key.to_string())
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| error.to_string())?
+                .with_catalog_replay("openai-responses"),
         )),
         "anthropic" => Ok(Arc::new(
             AnthropicProvider::new(base_url.to_string(), api_key.to_string())

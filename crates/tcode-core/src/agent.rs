@@ -210,6 +210,8 @@ struct StreamedTurn {
     text: String,
     reasoning: String,
     reasoning_items: Vec<PlacedReasoning>,
+    /// Digest of the request the reasoning items are bound to.
+    reasoning_origin: String,
     usage: Usage,
     stop: StopReason,
     tool_calls: Vec<ToolCall>,
@@ -1252,6 +1254,7 @@ impl Agent {
                 text,
                 reasoning,
                 reasoning_items,
+                reasoning_origin,
                 usage,
                 stop,
                 tool_calls,
@@ -1286,7 +1289,7 @@ impl Agent {
             }
             let tool_calls = if last_turn { Vec::new() } else { tool_calls };
             let blocks = assistant_message_blocks(
-                &self.reasoning_origin(),
+                &reasoning_origin,
                 reasoning,
                 &text,
                 reasoning_items,
@@ -1495,13 +1498,14 @@ impl Agent {
             Some(baseline) => Some(baseline.render()),
             None => Some(effective_system.clone()),
         };
-        let messages = provider_messages(&self.messages, &self.reasoning_origin());
         let tools = if allow_tools {
             self.request_tool_specs()
         } else {
             Vec::new()
         };
         let fingerprint = request_prefix_fingerprint(&self.config.model, system.as_deref(), &tools);
+        let (messages, reasoning_origin) =
+            provider_messages(&self.messages, &self.reasoning_base(&fingerprint));
         let system_bytes = system.as_deref().map(str::len).unwrap_or(0);
         let tools_bytes: usize = tools
             .iter()
@@ -1649,6 +1653,7 @@ impl Agent {
             text,
             reasoning,
             reasoning_items,
+            reasoning_origin,
             usage,
             stop,
             tool_calls,
@@ -1656,9 +1661,9 @@ impl Agent {
         })
     }
 
-    /// Tags opaque reasoning items so that a model or provider switch drops them.
-    fn reasoning_origin(&self) -> String {
-        format!("{}/{}", self.provider.resolved_name(), self.config.model)
+    /// Everything ahead of the messages that signed reasoning is bound to.
+    fn reasoning_base(&self, prefix_fingerprint: &str) -> String {
+        format!("{}/{prefix_fingerprint}", self.provider.resolved_name())
     }
 
     /// Builds the ordered, named prompt sections for the current turn.

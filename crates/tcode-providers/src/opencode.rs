@@ -133,13 +133,13 @@ impl OpenCodeProvider {
                 plan.responses
                     .clone()
                     .with_reasoning_replay(reasons)
+                    .with_reasoning_summary(reasons)
                     .stream(request, cancel)
                     .await
             }
             Wire::Messages => {
                 request.model = model;
                 let options = MessageOptions {
-                    thinking_replay: true,
                     explicit_off: info.as_ref().is_some_and(|info| info.thinking_toggle),
                     // Budget-only Qwen models list none of the native levels.
                     native_effort: request.model.starts_with("qwen")

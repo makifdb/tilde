@@ -747,7 +747,10 @@ impl Agent {
         }
         prompt.push_str(detail);
         prompt.push_str("\n\nDo not call any tools; reply only with the summary text.");
-        let mut messages = provider_messages(history, &self.reasoning_origin());
+        let system = baseline.render();
+        let tools = self.request_tool_specs();
+        let fingerprint = request_prefix_fingerprint(&self.config.model, Some(&system), &tools);
+        let (mut messages, _) = provider_messages(history, &self.reasoning_base(&fingerprint));
         messages.push(Message::user(prompt));
         let max_tokens =
             if self.config.reasoning_effort.as_deref() == Some(crate::models::VARIANT_OFF) {
@@ -757,9 +760,9 @@ impl Agent {
             };
         let request = CompletionRequest {
             model: self.config.model.clone(),
-            system: Some(baseline.render()),
+            system: Some(system),
             messages,
-            tools: self.request_tool_specs(),
+            tools,
             max_tokens: Some(max_tokens as u32),
             // Keep cache-relevant request fields identical to ordinary turns;
             // only the output limit changes for the summary budget.
