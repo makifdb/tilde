@@ -89,3 +89,87 @@ checkout.
 Structured logs are opt-in (`--verbose` or `--log-level`). Records avoid
 secrets, are written to a user-only log file and can be redirected with
 `--log-file`.
+
+## Permission prompts and auto mode
+
+Permission modal keys: ↑/↓ select an action, Enter confirm the selected action
+(`Allow once` is preselected), `y` allow once, `a` allow this exact command for the
+session, `A` append an exact allow rule to the user permissions file, `n` deny
+this call, `Esc` or `Ctrl+C` deny + cancel the run.
+`Esc` also
+cancels a running turn without an approval prompt.
+Session grants are in memory only; `/permissions` lists rules, session grants and
+recent auto-review blocks; `/permissions clear` revokes session grants and blocks
+but keeps persistent rules.
+Four modes: `manual`, `auto`, `yolo`, `plan`. `plan` is the read-only mode:
+reads are allowed and the `plan` tool can write `.tcode/plans/plan.md`, while
+other writes and exec are denied. `--plan` starts in plan mode; `--yes` starts
+in `yolo` mode, which allows every tool call without prompting while deny rules
+and the catastrophic guard still block. `--tui` starts in `auto` like Claude
+Code; headless `-p` runs stay `manual` unless `--auto` is passed.
+`--auto` allows reads, normal in-workspace writes and a narrow set of dev
+commands (`cargo test`, `pytest`, `npm test`, `mkdir`, `touch`, safe read-only
+shell). Exec calls and protected-path writes the deterministic layer did not
+resolve go to a small second model call, the auto reviewer. Auto mode never
+opens a permission card: a reviewer deny becomes a tool-result denial with the
+reason, and the model is expected to try a safer path and continue. The
+reviewer requests a JSON object (`response_format: json_object`); a malformed
+reply is retried once with an explicit correction, then denied together with
+timeouts and provider errors. Explicit `--ask` rules still prompt.
+The reviewer follows Claude Code's auto-mode classifier: only recent user
+messages authorize an action (`do it`, `fix it`, and `run the tests` are
+directives; questions are not), recent tool calls are
+shown for context, and assistant prose/tool output are withheld. Read-only
+inspection anywhere, in-workspace edits, builds/tests/linters/formatters,
+dependencies declared in a manifest or lockfile, and pushes to the current
+repo's branches are allowed. Destructive resets/force pushes, credential
+handling, download-and-execute, production deploys, database migrations and
+cloud/IAM changes, shared infrastructure, and exfiltration are denied.
+Auto mode also appends a system instruction that keeps the model working
+instead of stopping to ask "shall I proceed?".
+`--no-auto-review` keeps the deterministic fast path and skips the reviewer;
+replay/record/mock runs disable it automatically, and unresolved actions are
+then denied rather than prompted. `--auto-review-model` defaults to the
+session model; `--auto-review-timeout-ms` defaults to 5000 and
+`--auto-review-max-calls` defaults to 0 (unlimited; set a positive N to cap
+reviewer calls per session). Reviewer tokens appear in `/usage` and count
+toward `--max-cost-usd`. Read-only chains (`ls`, `cat`, `find`, `grep`, `git
+status/log/diff`, `sed -n`, read-only `xargs`, `cargo ... --check`, with `cd`,
+`&&`, `;` and pipes) stay on the deterministic path even outside the
+workspace. Credential paths such as `~/.ssh` remain gated, outside
+writes/deletes are denied, and `cargo fmt` without `--check` is not
+auto-allowed. `--plan` is the read-only mode: reads plus the `plan` tool.
+Session grants apply to exact bash commands and to MCP tools
+(`tool:mcp__<server>__<tool>`); `/permissions` lists the keys.
+
+## Permission rules
+
+Permission rules use a small Claude-style syntax: `Bash(prefix:*)`,
+`Bash(git push *)`, `Read(src/*)`, `Write(src/*)`, or a tool name such as
+`mcp__echo__say`. Precedence is deny > ask > allow. User rules live in
+`$XDG_CONFIG_HOME/tcode/permissions.json` (or `~/.config/tcode/permissions.json`);
+project rules live in `.tcode/permissions.json`. Project files may only add
+`ask`/`deny`; project `allow` entries are ignored with a warning so a checked-in
+repository cannot grant itself permission.
+
+```json
+{
+  "allow": ["Bash(cargo test:*)", "Write(src/*)"],
+  "ask": ["Bash(git push *)"],
+  "deny": ["Bash(rm -rf /*)"]
+}
+```
+
+## Bash sandbox details
+
+Bash sandbox is opt-in with `--sandbox`: macOS Seatbelt, Linux bubblewrap or
+Landlock (write-confinement, ABI v3+), and Windows Job Object process
+containment. The capability probe runs a real sandboxed command; `--sandbox`
+requires the backend and fails closed without one. Without the flag, bash runs
+unsandboxed and approval is the only gate. Reads stay available and writes are
+limited to the workspace, `--add-dir` roots, temp and `/dev`. Network is denied
+by default on Seatbelt/bubblewrap; pass `--sandbox-network` to allow it.
+Landlock only restricts writes; the Windows backend bounds the process tree but
+does not confine filesystem writes or network (file tools still use the path
+jail). The statusline shows `sandbox: seatbelt (bash, network denied)`,
+`sandbox: bubblewrap (bash, network denied)`, etc.

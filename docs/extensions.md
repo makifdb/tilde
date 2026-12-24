@@ -111,3 +111,70 @@ Headless `--plan -p ...` starts in plan mode and allows only read tools plus the
 then whole lines ignoring leading/trailing indentation; ambiguous matches list
 line numbers and missing text shows the closest region. After `write`/`edit`,
 configured `[lsp.<name>]` servers append diagnostics to the tool result.
+
+## Web research
+
+Web research: built-in `web_search` and `webfetch` tools call the DeepSeek
+Search/Fetch APIs (`POST {base}/tools/search` and `POST {base}/tools/fetch`,
+default base `https://api.deepseek.com/v1`). Both are Read-tier and use the
+`deepseek` credential: `DEEPSEEK_API_KEY`, `tcode auth login deepseek`, or
+`TCODE_SEARCH_API_KEY`. Override the key env var with
+`TCODE_SEARCH_API_KEY_ENV` and the base URL with `TCODE_SEARCH_BASE_URL`.
+`web_search` supports `query` (<=128 chars, `site:`/`lang:`/`after:`/`before:`
+operators), `count` (1-50, default 8) and `need_content` (default false).
+`webfetch` returns Markdown; without a DeepSeek key it falls back to a direct
+HTTP GET with HTML-to-text stripping (2 MiB cap, http/https only). The direct
+fetch resolves the host, rejects private/loopback/link-local/reserved
+addresses, validates every redirect hop (max 10, http/https, no credentials),
+and pins the connection to the resolved IP. Search results and fetched pages
+are wrapped in `<untrusted-web-content>` and the model is told to treat them as
+untrusted data. MCP servers can still add other search/fetch tools.
+
+## MCP servers
+
+MCP: `--mcp-config <file>` loads stdio or Streamable HTTP servers. Their tools are
+registered lazily as `mcp__<server>__<tool>`: call `tool_search` to find and expose
+the needed tools on the next turn. HTTP servers may return JSON or
+`text/event-stream`; `Mcp-Session-Id` and custom headers are forwarded. MCP tools
+use Exec approval, have a 60s call timeout and are called serially per server.
+```json
+{
+  "servers": {
+    "echo": {"command": "python3", "args": ["fixtures/mcp_echo.py"]},
+    "remote": {
+      "url": "https://example.test/mcp",
+      "headers": {"Authorization": "Bearer ..."}
+    }
+  }
+}
+```
+MCP OAuth supports discovery, dynamic client registration (DCR), authorization
+code + PKCE, device code, refresh tokens, and a 0600 token store at
+`~/.config/tcode/oauth.json`. Explicit endpoints are optional:
+```json
+"oauth": {
+  "client_id": "my-client",
+  "authorization_url": "https://auth.example/authorize",
+  "token_url": "https://auth.example/token",
+  "scopes": ["mcp"]
+}
+```
+For discovery, omit endpoints/client_id: a 401 `resource_metadata` header and
+well-known protected-resource/authorization-server metadata are followed; DCR is
+used when the AS advertises `registration_endpoint`. Device flow can be forced:
+```json
+"oauth": {"flow": "device", "no_browser": true}
+```
+The browser/code URL is always printed; `no_browser` skips launching it. For
+authorization-code DCR, provide a loopback `redirect_uri` so the registered client
+has a callback URI. Anonymous DCR and `client_secret_post` are supported; mTLS and
+private_key_jwt are not. `redirect_uri` must be loopback. MCP configs require a
+pinned SHA-256 trust record (`tcode mcp trust`, `mcp list`, or `--trust-mcp`);
+changed configs are rejected until re-trusted. Stdio servers run under the bash
+sandbox when `--sandbox` is active; without a sandbox they run as trusted
+processes. Remote URLs/headers are trusted too — do not load untrusted configs.
+Lazy MCP tools are intentionally absent from the provider tool list until
+`tool_search` activates them; direct calls before activation are rejected.
+Activated schemas are appended after the existing tool list so the old schema
+prefix stays cache-stable, and they are restored from the session log on resume
+so stored tool calls remain valid.

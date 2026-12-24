@@ -36,7 +36,7 @@ transcript/summary helpers in `agent/summary.rs`. Supporting modules:
 `approval`, `auth`, `catalog`, `config`, `context`, `diagnostics`, `event`,
 `extensions`, `goal`, `history`, `hooks`, `logging`, `message`, `models`,
 `output`, `prompt`, `provider`, `review`, `rules`, `session`, `shell`,
-`storage`, `tool`, `workspace`.
+`storage`, `tool`, `util`, `workspace`.
 
 ### `tcode-host`
 
@@ -48,6 +48,11 @@ transcript/summary helpers in `agent/summary.rs`. Supporting modules:
 - `btw.rs` – side-question (`/btw`) runtime and handlers.
 - `session.rs` – session lifecycle handlers (`new`, `undo`, `leaf`, `fork`,
   `retry`, `resume`, `rename`, `export`).
+
+### `tcode-providers`
+
+One module per wire or service. `gateway.rs` holds what the multi-protocol
+gateways (`opengateway`, `flyrouter`) share.
 
 ### `tcode-tools`
 

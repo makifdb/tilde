@@ -13,7 +13,9 @@
 - Logs: `$XDG_STATE_HOME/tcode/tcode.log` or `~/.local/state/tcode/tcode.log` (only when `--verbose`/`--log-level` is set).
 
 Precedence: explicit CLI flags > environment variables > project config >
-user config > defaults.
+user config > defaults. `api_key_helper` sits between the provider's
+environment variable and stored credentials; a failing helper is reported and
+never logs its output.
 
 Prompt base precedence: `--system` > `<cwd>/.tcode/SYSTEM.md` >
 `$XDG_CONFIG_HOME/tcode/SYSTEM.md` > built-in base prompt.
@@ -39,6 +41,7 @@ variant = "high"             # off | low | high | max (model dependent)
 thinking = true              # false disables model thinking for every model
 mode = "auto"                # manual | auto | yolo | plan (TUI, saved by /mode)
 show_reasoning = true        # show dim reasoning blocks in the TUI
+interrupt_on_steer = false   # cut an in-flight model stream when a steer arrives
 notify = true                # terminal notification when a response finishes
 max_goal_token_budget = 200000  # optional cap for /goal budget
 edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline

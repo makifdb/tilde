@@ -68,10 +68,67 @@ Reports are uploaded as workflow artifacts under `bench/nightly/`.
 
 ## Benchmarks
 
-Existing artifacts live in `bench/`: deterministic phases, 1M-token session
-benchmark (`scripts/large_session_bench.sh`) and multi-agent runs. Binary size
-can be checked locally with:
+`bench/` keeps the 2026-12-14 task-eval, multi-agent and phase 3a reports.
+`scripts/large_session_bench.sh` runs the 1M-token session benchmark. Binary
+size can be checked locally with:
 
 ```sh
 ./scripts/check_binary_size.sh target/release/tcode
 ```
+
+## Running real-model evals
+
+Real-model task eval (requires an explicit API key; this spends API credits):
+
+```sh
+OPENAI_API_KEY=...     ./scripts/eval_tasks.sh openai gpt-4o-mini
+DEEPSEEK_API_KEY=...   ./scripts/eval_tasks.sh deepseek deepseek-flash
+OPENROUTER_API_KEY=... ./scripts/eval_tasks.sh openrouter openai/gpt-4o-mini
+```
+
+`eval_tasks.sh` emits an eval v2 JSON report with per-task turn count, wall
+time, tool-call counts, token usage and cost
+(`EVAL_JSON=path`, gate with `python3 scripts/eval_report_gate.py`). Nightly
+GitHub Actions runs DeepSeek/OpenRouter real-model evals, and CI enforces the
+binary-size budget (`scripts/check_binary_size.sh`, 20 MiB).
+
+Multi-agent workflow eval (real model, `--json` event metrics, no API key stored):
+
+```sh
+DEEPSEEK_API_KEY=... ./scripts/eval_multi_agent.sh deepseek deepseek-flash
+OUT=bench/multi-agent-2026-12-14.json \
+  DEEPSEEK_API_KEY=... ./scripts/eval_multi_agent.sh deepseek deepseek-flash
+```
+
+`eval/multi_agent/` covers parallel background explorer fan-out, scoped parallel
+write workers, and partial worker resume. The harness records parent runs/wake
+turns, `task`/`worker`/`task_result` calls, parent and child token usage, wall
+time, and a compact event timeline per scenario. On 2026-12-14 with
+`deepseek-flash`, all 3 scenarios passed with zero `task_result` calls (8 parent
+runs, 5 wake turns, 36,810/1,705 child input/output tokens, 17.1s total
+scenario wall time); the 50-task `eval/tasks` suite passed 50/50 in 209s. See
+`bench/multi-agent-2026-12-14.json` and `bench/deepseek-eval-2026-12-14.json`.
+
+Never commit API keys; export them in the shell for one run.
+
+For a no-credit provider check, `./scripts/openai_smoke.sh` starts a local
+OpenAI-compatible SSE server and exercises auth, model selection, streaming and
+usage parsing end to end.
+
+Each task lives under `eval/tasks/<name>/` with `task.md`, a `seed/` workspace,
+`check.sh`, and a deterministic `replay.jsonl`. CI runs the deterministic
+50-task eval on every push and pull request alongside fmt, clippy, tests and
+PTY smokes. The suite now has **50 tasks**
+across Rust, Python, JavaScript, shell, Makefile, JSON, TOML, and YAML:
+`fix-add`, `fix-multiply`, `fix-import`, `fix-rust-type`, `fix-rust-loop`,
+`fix-rust-option`, `fix-rust-match`, `fix-rust-iterator`, `fix-rust-struct`,
+`fix-rust-filter`, `fix-json`, `fix-json-nested`, `fix-json-array`,
+`fix-json-bool`, `fix-shell`, `fix-shell-quote`, `fix-shell-exit`,
+`fix-shell-loop`, `fix-shell-args`, `fix-python`, `fix-python-list`,
+`fix-python-class`, `fix-python-import`, `fix-python-regex`, `fix-python-dict`,
+`fix-python-slice`, `fix-python-args`, `fix-js`, `fix-js-array`,
+`fix-js-export`, `fix-js-async`, `fix-js-map`, `fix-js-sort`, `fix-js-json`,
+`fix-js-template`, `fix-make`, `fix-make-variable`, `fix-toml`,
+`fix-toml-nested`, `fix-toml-array`, `fix-yaml`, `add-test`, `rename-symbol`,
+`update-version`, `multi-file`, `find-port`, `find-todo`, `find-config`,
+`create-gitignore`, and `write-greeting`.

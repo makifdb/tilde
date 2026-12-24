@@ -118,3 +118,105 @@ Catalog capabilities gate attachments before a provider call
 the provider to validate. `thinking = false` (or `--thinking off`) maps to the
 `off` variant everywhere, including sessions, TUI startup and subagents, while
 the selected effort level is kept for re-enabling thinking.
+
+## DeepSeek thinking replay
+
+DeepSeek thinking mode replays `reasoning_content` on every assistant turn
+(an empty string when a turn has none) and omits it when thinking is disabled,
+so multi-turn tool calls stay valid while history bytes remain cache-stable.
+
+## Provider selection and cost
+
+`--provider` selects the wire preset: `mock`, `openai`, `openai-responses`,
+`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `anthropic`, or `gemini`. The OpenAI-compatible
+presets (`openai`, `deepseek`, `openrouter`) speak Chat Completions, so
+`--base-url` reaches any compatible endpoint; `openai-responses` speaks the
+Responses API, while `anthropic` and `gemini` use their native APIs.
+`opengateway` and `flyrouter` pick Responses, Messages or Chat Completions per
+model (see [docs/providers.md](providers.md)).
+`--api-key-env` names the variable that holds the key. Defaults:
+`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`; OpenRouter defaults to
+`https://openrouter.ai/api/v1`, OpenGateway to `https://apis.opengateway.ai/v1`,
+FlyRouter to `https://api.flyrouter.ai/v1`, and all three require an explicit
+`--model`. OpenRouter and OpenGateway report the actual credit cost of
+every generation (`usage.cost`); that number wins over the local per-request
+catalog estimate at the peak/off-peak tier active for each call, which is
+recorded when the provider returns no cost. Both feed `/usage`, the budget
+check, and `--max-cost-usd`.
+
+## Stored credentials
+
+Provider credentials can be stored once instead of exported in every shell:
+
+```bash
+tcode auth login deepseek          # opens the key page, hidden paste, verifies, saves
+tcode auth login openai --with-api-key < key.txt   # stdin, no prompt
+tcode auth login openrouter --no-browser --no-verify
+tcode auth status                  # or --json; never prints the full key
+tcode auth logout deepseek         # or --all
+```
+
+A non-empty environment variable still wins over the stored key. The credential
+backend is selected by `--auth-store`, `TCODE_AUTH_STORE`, or `auth_store` in
+config: `auto` (default) uses the OS keyring when available and falls back to
+`$XDG_CONFIG_HOME/tcode/auth.json` (falling back to
+`~/.config/tcode/auth.json`, mode 0600); `file` uses `auth.json` only;
+`keyring` requires the OS store (macOS Keychain, Linux `secret-tool`) and fails
+closed if unavailable; `ephemeral` keeps keys in memory for the process only.
+Legacy v1 `auth.json` files migrate on read. Multiple accounts per provider can
+be saved with `--label`, listed with `auth accounts`, activated with
+`auth use <provider> <label>`, and removed with `auth logout <provider> --label
+<label>`. Verification is best-effort: 401/403 rejects without saving;
+network/5xx/`--no-verify` saves with a warning. Inside the TUI, `/auth` opens the
+provider list modal (authenticated providers first), `/auth login [provider]`
+and `/auth logout [provider]` manage keys; for the active provider a saved key
+takes effect on the next turn.
+
+## Catalog refresh and overrides
+
+The online model catalog is fetched with conditional requests (`ETag`/304),
+retries transient failures, verifies each models.dev shard's size and SHA-256
+prefix, and caches the merged result under
+`$XDG_CACHE_HOME/tcode/models.json` (fallback `~/.cache/tcode/models.json`).
+Several providers are merged into one cache; a failed or missing provider keeps
+the previous/bundled models. Refresh runs in the background on TUI startup when
+the cache is stale, on `/models refresh`, and on `--list-models` unless
+`--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Catalog network access
+never sends API keys; OpenRouter, OpenGateway and FlyRouter models come from their
+public lists when that provider is active or has a configured credential.
+Override files add, patch or disable models (`disabled: true`) and can live at
+`$XDG_CONFIG_HOME/tcode/models.json`, `.tcode/models.json` in the project, or
+be passed with `--model-catalog-file`:
+
+```json
+{
+  "models": [
+    {
+      "provider": "deepseek",
+      "id": "deepseek-flash",
+      "context_window": 1048576,
+      "supports_pdf": false
+    },
+    {
+      "provider": "openrouter",
+      "id": "vendor/model",
+      "name": "Custom model",
+      "off_peak": {"input": 1.0, "cached_input": 0.1, "output": 2.0}
+    },
+    {"provider": "deepseek", "id": "old-model", "disabled": true}
+  ]
+}
+```
+
+Environment overrides: `TCODE_MODEL_CATALOG_URL`,
+`TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`,
+`TCODE_OFFLINE`. CLI flags: `--model-catalog-url`, `--model-catalog-file`,
+`--offline`, `--auth-store`. When `--max-tokens` is omitted, each request uses
+the catalog's output limit clamped to the remaining context window (models
+outside the catalog keep the provider default). `/doctor` reports the catalog
+source, fetch age, staleness, cache path, override files and warnings; `/usage`
+shows cost recorded per request (provider-reported when available, otherwise
+the catalog estimate at that call's peak/off-peak tier); older sessions without
+recorded costs still fall back to an estimate labeled with the catalog source
+and age.
