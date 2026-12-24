@@ -15,13 +15,17 @@ fi
 
 SESSION="tcode-smoke-$$"
 OUT=$(mktemp)
+# An empty profile keeps the run on the mock provider.
+PROFILE=$(mktemp -d)
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   rm -f "$OUT"
+  rm -rf "$PROFILE"
 }
 trap cleanup EXIT
 
-tmux new-session -d -s "$SESSION" -x 120 -y 40 "$BIN --tui"
+tmux new-session -d -s "$SESSION" -x 120 -y 40 \
+  "env XDG_CONFIG_HOME='$PROFILE' TCODE_SESSION_DIR='$PROFILE/sessions' '$BIN' --tui --provider mock"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'hello'
 tmux send-keys -t "$SESSION" Enter
