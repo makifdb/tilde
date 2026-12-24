@@ -564,11 +564,10 @@ impl App {
         self.pending_inputs.clear();
         self.active = false;
         self.started_at = None;
-        self.last_spinner_frame = 0;
         self.state = "ready";
         self.session_path = path;
         self.session_title = title;
-        self.files = None;
+        self.files_stale = true;
         self.tool_entries.clear();
         self.draft_attachments.clear();
     }
@@ -1012,9 +1011,29 @@ impl App {
         result
     }
 
-    pub(crate) fn open_diff_review(&mut self) {
-        match git_diff_hunks() {
-            Ok(hunks) if hunks.is_empty() => self.push_local("working tree has no unstaged diff"),
+    /// Shows a `/diff` result. The review takes over the keyboard, so it does
+    /// not open over something the user turned to while git was running.
+    pub(crate) fn on_diff_outcome(&mut self, outcome: DiffOutcome) {
+        let hunks = match outcome {
+            DiffOutcome::Raw(text) => return self.push_notice(&text),
+            DiffOutcome::Review(hunks) => hunks,
+        };
+        let busy = !self.input.is_empty()
+            || self.palette.is_some()
+            || self.history_search.is_some()
+            || !self.pending_approvals.is_empty()
+            || self.auth_modal.is_some()
+            || self.plan_modal.is_some()
+            || self.tasks_modal.is_some()
+            || self.usage_modal.is_some()
+            || self.btw_modal.is_some()
+            || self.shell_modal.is_some();
+        if busy && hunks.as_ref().is_ok_and(|hunks| !hunks.is_empty()) {
+            self.show_toast("diff not opened · run /diff again when free".to_string());
+            return;
+        }
+        match hunks {
+            Ok(hunks) if hunks.is_empty() => self.push_notice("working tree has no unstaged diff"),
             Ok(hunks) => {
                 let items: Vec<PaletteItem> = hunks
                     .iter()
@@ -1035,10 +1054,9 @@ impl App {
                     Palette::new(PaletteKind::Diff, "Diff review", items, 0)
                         .with_preview_texts(previews),
                 );
-                self.clear_input();
                 self.dirty = true;
             }
-            Err(error) => self.push_local(&format!("diff: {error}")),
+            Err(error) => self.push_notice(&format!("diff: {error}")),
         }
     }
 
@@ -1163,12 +1181,7 @@ impl App {
             self.show_toast("nothing to copy".to_string());
             return;
         }
-        let count = text.chars().count();
-        if copy_to_clipboard(&text) {
-            self.show_toast(format!("copied {count} chars"));
-        } else {
-            self.show_toast("clipboard unavailable".to_string());
-        }
+        self.pending_copy = Some(text);
     }
 
     pub(crate) fn start_new_session(&mut self) {
@@ -1705,7 +1718,7 @@ impl App {
                 style: if ok { theme::accent() } else { theme::error() },
                 wrap: true,
             });
-            self.files = None;
+            self.files_stale = true;
             self.dirty = true;
             return;
         };
@@ -1722,7 +1735,7 @@ impl App {
         if self.tool_entries.iter().all(|tool| tool.result.is_some()) {
             self.flush_tool_entries(false);
         }
-        self.files = None;
+        self.files_stale = true;
         self.dirty = true;
     }
 
@@ -1731,7 +1744,6 @@ impl App {
         self.drop_approvals(|pending| pending.prompt.source.is_some());
         self.active = false;
         self.started_at = None;
-        self.last_spinner_frame = 0;
         self.state = if reason == RunEnd::Completed {
             "ready"
         } else {
@@ -1740,7 +1752,7 @@ impl App {
         if !self.live.is_empty() || !self.live_reasoning.is_empty() {
             self.finalize_live(StopReason::Stop);
         }
-        self.files = None;
+        self.files_stale = true;
         self.tool_entries.clear();
         if self.mode_state.get() == ApprovalMode::Plan {
             let path = plan_file_path();

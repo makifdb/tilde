@@ -200,6 +200,8 @@ pub(crate) struct HistorySearch {
 pub(crate) enum ClipboardOutcome {
     Image(Result<tcode_media::NormalizedAttachment, String>),
     Text(String),
+    /// Characters copied, or `None` when no clipboard program worked.
+    Copied(Option<usize>),
     Empty,
     Failed(String),
 }
@@ -225,6 +227,13 @@ pub(crate) fn spawn_clipboard_read(tx: mpsc::UnboundedSender<ClipboardOutcome>) 
             Ok(Ok(Ok(tcode_media::ClipboardContent::Empty))) => ClipboardOutcome::Empty,
         };
         let _ = tx.send(outcome);
+    });
+}
+
+pub(crate) fn spawn_clipboard_copy(text: String, tx: mpsc::UnboundedSender<ClipboardOutcome>) {
+    tokio::task::spawn_blocking(move || {
+        let copied = copy_to_clipboard(&text).then(|| text.chars().count());
+        let _ = tx.send(ClipboardOutcome::Copied(copied));
     });
 }
 
@@ -714,6 +723,12 @@ impl App {
             ClipboardOutcome::Text(text) => {
                 let text = normalize_paste(&text).into_owned();
                 self.handle_pasted_text(&text);
+            }
+            ClipboardOutcome::Copied(Some(count)) => {
+                self.show_toast(format!("copied {count} chars"));
+            }
+            ClipboardOutcome::Copied(None) => {
+                self.show_toast("clipboard unavailable".to_string());
             }
             ClipboardOutcome::Empty => self.show_toast("clipboard has no image".to_string()),
             ClipboardOutcome::Failed(error) => {
@@ -1344,7 +1359,6 @@ impl App {
         if !self.active {
             self.active = true;
             self.started_at = Some(Instant::now());
-            self.last_spinner_frame = 0;
             self.state = "starting";
         }
         self.dirty = true;
@@ -1420,7 +1434,6 @@ impl App {
         if !self.active {
             self.active = true;
             self.started_at = Some(Instant::now());
-            self.last_spinner_frame = 0;
             self.state = "starting";
         }
         self.dirty = true;

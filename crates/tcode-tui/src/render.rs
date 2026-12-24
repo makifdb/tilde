@@ -415,9 +415,27 @@ pub(crate) fn paint_selection(frame: &mut Frame, area: Rect, selection: Option<T
 
 impl App {
     pub(crate) fn spinner_frame(&self) -> u128 {
-        self.started_at
-            .map(|started| started.elapsed().as_millis() / 100)
-            .unwrap_or(self.last_spinner_frame)
+        self.spinner_epoch.elapsed().as_millis() / 100
+    }
+
+    /// Anything on screen that shows a spinner.
+    fn animating(&self) -> bool {
+        self.active
+            || !self.pending_approvals.is_empty()
+            || self.auth_verifying()
+            || self.tasks_running > 0
+            || self.btw_busy()
+            || self.shell_busy()
+    }
+
+    /// True when a visible spinner moved to a frame that is not drawn yet.
+    pub(crate) fn advance_spinner(&mut self) -> bool {
+        let frame = self.spinner_frame();
+        let moved = self.animating() && frame != self.last_spinner_frame;
+        if moved {
+            self.last_spinner_frame = frame;
+        }
+        moved
     }
 
     pub(crate) fn spinner_icon(&self) -> &'static str {
@@ -502,15 +520,9 @@ impl App {
     }
 
     pub(crate) fn status_icon(&self) -> &'static str {
-        let animated = self.active
-            || !self.pending_approvals.is_empty()
-            || self.auth_verifying()
-            || self.tasks_running > 0
-            || self.btw_busy()
-            || self.shell_busy();
         if self.state == "error" {
             "✕"
-        } else if animated {
+        } else if self.animating() {
             self.spinner_icon()
         } else {
             "●"
@@ -544,13 +556,7 @@ impl App {
     pub(crate) fn status_icon_style(&self) -> Style {
         if self.state == "error" {
             theme::error()
-        } else if self.active
-            || !self.pending_approvals.is_empty()
-            || self.auth_verifying()
-            || self.tasks_running > 0
-            || self.btw_busy()
-            || self.shell_busy()
-        {
+        } else if self.animating() {
             theme::accent()
         } else {
             theme::muted()

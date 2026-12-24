@@ -226,13 +226,7 @@ impl App {
                 if let Some(selection) = self.selection.take() {
                     if selection.anchor != selection.focus {
                         if let Some(text) = selected_text(&self.screen_rows, area, selection) {
-                            let copied = copy_to_clipboard(&text);
-                            let count = text.chars().count();
-                            self.show_toast(if copied {
-                                format!("copied {count} chars")
-                            } else {
-                                "clipboard unavailable".to_string()
-                            });
+                            self.pending_copy = Some(text);
                         }
                     }
                     self.transcript_scroll.finish_selection();
