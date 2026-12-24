@@ -32,10 +32,6 @@ pub fn default_registry() -> ToolRegistry {
     default_registry_with_sandbox_and_search(None, false)
 }
 
-pub fn default_registry_with_sandbox(sandbox: Option<Sandbox>) -> ToolRegistry {
-    default_registry_with_sandbox_and_search(sandbox, false)
-}
-
 /// Tools available to a read-only explorer subagent. No mutation, shell,
 /// todo, or nested task tools.
 pub fn read_only_registry(search: bool) -> ToolRegistry {

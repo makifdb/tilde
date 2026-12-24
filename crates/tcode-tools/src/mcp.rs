@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,6 +11,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tcode_core::util::sha256_hex;
 use tcode_core::{
     RiskLevel, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolReview, ToolTier,
 };
@@ -666,16 +666,6 @@ pub fn default_mcp_trust_file() -> PathBuf {
     config_dir_fallback().join("mcp-trust.json")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 fn load_trust_file(path: &Path) -> Result<McpTrustFile, String> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -851,15 +841,6 @@ pub fn list_mcp_trust(trust_file: Option<&Path>) -> Result<Vec<McpTrustRecord>, 
 
 fn verify_or_trust(path: &Path, allow_new: bool, trust_file: Option<&Path>) -> Result<(), String> {
     verify_mcp_config_trust(path, allow_new, trust_file).map(|_| ())
-}
-
-/// Connects every stdio/HTTP MCP server in `path` and registers its tools.
-/// The config must already be trusted (see `trust_mcp_config`).
-pub async fn register_mcp_servers(
-    registry: &mut ToolRegistry,
-    path: &Path,
-) -> Result<usize, String> {
-    register_mcp_servers_trusted(registry, path, false, None, None).await
 }
 
 /// Trust-checked MCP registration. When `allow_new` is true, a new or changed

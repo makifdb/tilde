@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod auth;
 pub mod catalog;
 pub mod flyrouter;
+mod gateway;
 pub mod gemini;
 pub mod mock;
 pub mod openai;
@@ -16,9 +17,9 @@ mod transport;
 
 pub use anthropic::AnthropicProvider;
 pub use auth::{
-    auth_spec, build_api_key_provider, open_browser, provider_statuses,
-    provider_statuses_configured, unconfigured_provider, verify_api_key, AuthSource,
-    ProviderAuthSpec, ProviderStatus, VerifyOutcome, PROVIDER_AUTH_SPECS,
+    auth_spec, build_api_key_provider, open_browser, provider_statuses_configured,
+    unconfigured_provider, verify_api_key, AuthSource, ProviderAuthSpec, ProviderStatus,
+    VerifyOutcome, PROVIDER_AUTH_SPECS,
 };
 pub use catalog::{
     parse_models_dev_provider, refresh_catalog, refresh_catalog_data, CatalogRefreshOutcome,
@@ -29,7 +30,7 @@ pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedProvider};
 pub use openai::OpenAiProvider;
 pub use opengateway::OpenGatewayProvider;
-pub use openrouter::{catalog_models, fetch_models, parse_models, render_catalog, RemoteModel};
+pub use openrouter::{catalog_models, parse_models, render_catalog, RemoteModel};
 pub use recorded::{RecordedProvider, RecordingProvider};
 pub use responses::OpenAiResponsesProvider;
 pub use retry::{parse_retry_after, RetryOn, RetryPolicy};

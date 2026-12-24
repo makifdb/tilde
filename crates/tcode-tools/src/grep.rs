@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use tcode_core::{Tool, ToolContext, ToolError, ToolOutput, ToolTier, ToolUi};
 use tokio_util::sync::CancellationToken;
 
-use crate::helpers::{display_relative, is_binary, lossy, parse_args, truncate_chars};
+use crate::helpers::{display_relative, is_binary, lossy, parse_args};
+use tcode_core::util::truncate_bytes;
 
 const MAX_CONTEXT_LINES: usize = 20;
 const MAX_MATCHES: usize = 100;
@@ -193,7 +194,7 @@ impl Tool for GrepTool {
                         "{}:{}:{}",
                         relative,
                         hit + 1,
-                        truncate_chars(lines[hit], 500)
+                        truncate_bytes(lines[hit], 500)
                     ));
                 }
                 continue;
@@ -221,7 +222,7 @@ impl Tool for GrepTool {
                         separator,
                         index + 1,
                         separator,
-                        truncate_chars(line, 500)
+                        truncate_bytes(line, 500)
                     ));
                 }
             }

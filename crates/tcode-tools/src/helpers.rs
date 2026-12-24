@@ -165,32 +165,8 @@ pub fn format_change_diff(
     }
 }
 
-pub fn truncate_chars(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
 pub fn display_relative(ctx: &ToolContext, path: &Path) -> String {
     ctx.display_path(path)
-}
-
-pub fn ensure_within(ctx: &ToolContext, path: &Path) -> Result<PathBuf, ToolError> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|error| ToolError::PathDenied(format!("{}: {error}", path.display())))?;
-    if !ctx.roots().iter().any(|root| canonical.starts_with(root)) {
-        return Err(ToolError::PathDenied(format!(
-            "{} is outside the workspace",
-            canonical.display()
-        )));
-    }
-    Ok(canonical)
 }
 
 /// Removes built-in provider and search credentials from a model-invoked

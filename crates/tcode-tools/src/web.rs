@@ -11,7 +11,8 @@ use tcode_core::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::helpers::{lossy, parse_args, truncate_chars};
+use crate::helpers::{lossy, parse_args};
+use tcode_core::util::truncate_bytes;
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 const DEFAULT_API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
@@ -111,15 +112,15 @@ fn api_error_message(body: &str) -> String {
         for key in ["error", "message", "detail"] {
             if let Some(field) = value.get(key) {
                 if let Some(text) = field.as_str() {
-                    return truncate_chars(text, 240);
+                    return truncate_bytes(text, 240);
                 }
                 if let Some(text) = field.get("message").and_then(Value::as_str) {
-                    return truncate_chars(text, 240);
+                    return truncate_bytes(text, 240);
                 }
             }
         }
     }
-    truncate_chars(body.trim(), 240)
+    truncate_bytes(body.trim(), 240)
 }
 
 async fn post_json(
@@ -300,7 +301,7 @@ impl Tool for WebSearchTool {
     fn review(&self, args: &Value) -> Result<ToolReview, ToolError> {
         let args: SearchArgs = parse_args(args.clone())?;
         Ok(ToolReview::new(
-            format!("web_search: {}", truncate_chars(args.query.trim(), 80)),
+            format!("web_search: {}", truncate_bytes(args.query.trim(), 80)),
             RiskLevel::Low,
         ))
     }
@@ -512,7 +513,7 @@ impl Tool for WebFetchTool {
     fn review(&self, args: &Value) -> Result<ToolReview, ToolError> {
         let args: FetchArgs = parse_args(args.clone())?;
         Ok(ToolReview::new(
-            format!("webfetch: {}", truncate_chars(args.url.trim(), 120)),
+            format!("webfetch: {}", truncate_bytes(args.url.trim(), 120)),
             RiskLevel::Low,
         ))
     }

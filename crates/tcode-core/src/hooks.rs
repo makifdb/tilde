@@ -6,6 +6,7 @@
 //! the action; other failures are reported as warnings and never crash the
 //! agent. Output text is surfaced as a notice.
 
+use crate::util::{env_flag, truncate_chars};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -117,15 +118,6 @@ impl HookOutcome {
     }
 }
 
-fn hooks_disabled() -> bool {
-    std::env::var(HOOKS_DISABLE_ENV).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 /// Runs every configured command for `event` in order. Empty config returns
 /// an allowed, message-free outcome without spawning anything.
 pub async fn run_hooks(
@@ -136,7 +128,7 @@ pub async fn run_hooks(
     cancel: &CancellationToken,
 ) -> HookOutcome {
     let commands = config.commands(event);
-    if commands.is_empty() || hooks_disabled() {
+    if commands.is_empty() || env_flag(HOOKS_DISABLE_ENV) {
         return HookOutcome::default();
     }
     let mut outcome = HookOutcome::default();
@@ -174,7 +166,7 @@ pub async fn run_hooks(
                             (!text.is_empty()).then(|| text.to_string())
                         })
                         .unwrap_or_else(|| format!("{} hook denied the action", event.label()));
-                    outcome.denied = Some(truncate(&reason, 500));
+                    outcome.denied = Some(truncate_chars(&reason, 500));
                     break;
                 }
                 if let Some(message) = parsed.message {
@@ -189,7 +181,7 @@ pub async fn run_hooks(
                     };
                     outcome.push_message(format!(
                         "hook exited {status_code}: {}",
-                        truncate(&detail, 400)
+                        truncate_chars(&detail, 400)
                     ));
                 }
             }
@@ -356,16 +348,9 @@ async fn run_one(
         .unwrap_or_default();
     Ok(CommandResult {
         status: status.code(),
-        stdout: truncate(&String::from_utf8_lossy(&stdout), MAX_HOOK_OUTPUT),
-        stderr: truncate(&String::from_utf8_lossy(&stderr), MAX_HOOK_OUTPUT),
+        stdout: truncate_chars(&String::from_utf8_lossy(&stdout), MAX_HOOK_OUTPUT),
+        stderr: truncate_chars(&String::from_utf8_lossy(&stderr), MAX_HOOK_OUTPUT),
     })
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max).collect::<String>() + "…"
 }
 
 #[cfg(test)]

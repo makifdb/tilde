@@ -22,6 +22,7 @@ use crate::tool::{
     RiskLevel, TodoItem, TodoStatus, ToolCallAccumulator, ToolContext, ToolError, ToolRegistry,
     ToolReview, ToolUi,
 };
+use crate::util::truncate_bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -1296,12 +1297,6 @@ impl Agent {
         Arc::clone(&self.approver)
     }
 
-    /// Messages a fork should inherit: the normalized view sent to the
-    /// provider, without dangling or empty assistant placeholders.
-    pub fn fork_snapshot_messages(&self) -> Vec<Message> {
-        provider_messages(&self.messages)
-    }
-
     /// Records the active model and variant into the session log when the
     /// file has none yet, so resumed and forked sessions keep the selection.
     pub fn record_session_metadata(&mut self) -> std::io::Result<()> {
@@ -1435,7 +1430,7 @@ impl Agent {
                 text.push_str("[attachment attached]");
             }
             if !text.trim().is_empty() {
-                user_messages.push(truncate(&text, 4_000));
+                user_messages.push(truncate_bytes(&text, 4_000));
             }
             if user_messages.len() >= 3 {
                 break;
@@ -3403,7 +3398,7 @@ impl Agent {
                         "call_id": outcome.call.id.as_ref(),
                         "summary": outcome.summary,
                         "is_error": outcome.is_error,
-                        "content": truncate(&outcome.content, 4000),
+                        "content": truncate_bytes(&outcome.content, 4000),
                         "cwd": self.tool_context.cwd().display().to_string(),
                     }),
                     self.tool_context.cwd(),
@@ -3720,7 +3715,7 @@ fn fill_cancelled(outcomes: &mut [Option<CallOutcome>], calls: &[ToolCall]) {
 }
 
 fn preview_tool_call(_name: &str, args: &serde_json::Value) -> String {
-    truncate(&args.to_string(), 160)
+    truncate_bytes(&args.to_string(), 160)
 }
 
 const TOOL_PREVIEW_LIMIT: usize = 200;
@@ -3734,13 +3729,13 @@ fn tool_preview(summary: &str) -> String {
         return summary.to_string();
     }
     let Ok(serde_json::Value::Object(object)) = serde_json::from_str(summary) else {
-        return truncate(summary, TOOL_PREVIEW_LIMIT);
+        return truncate_bytes(summary, TOOL_PREVIEW_LIMIT);
     };
     let mut preview = String::from("{");
     for (key, value) in object {
         let value = match value {
             serde_json::Value::String(text) => {
-                serde_json::Value::String(truncate(&text, TOOL_PREVIEW_VALUE_LIMIT))
+                serde_json::Value::String(truncate_bytes(&text, TOOL_PREVIEW_VALUE_LIMIT))
             }
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => continue,
             value => value,

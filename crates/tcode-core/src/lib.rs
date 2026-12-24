@@ -22,6 +22,7 @@ pub mod session;
 pub mod shell;
 pub mod storage;
 pub mod tool;
+pub mod util;
 pub mod workspace;
 
 pub use agent::Agent;
@@ -50,8 +51,8 @@ pub use context::ProjectContext;
 pub use diagnostics::{diagnostics_for, format_diagnostics, Diagnostic, LspServerConfig};
 pub use event::{AgentEvent, RunEnd, UserPromptKind};
 pub use extensions::{
-    discover_agents, discover_commands, discover_skills, expand_command, find_agent, find_command,
-    find_skill, skill_prompt, skills_index, AgentProfile, CustomCommand, Skill,
+    discover_agents, discover_commands, discover_skills, expand_command, find_command, find_skill,
+    skill_prompt, skills_index, AgentProfile, CustomCommand, Skill,
 };
 pub use goal::{
     validate_goal_budget, validate_goal_objective, validate_goal_reason, Goal, GoalCommand,
@@ -65,9 +66,9 @@ pub use message::{
     StopReason, ToolCall, ToolResult, Usage, UserPrompt,
 };
 pub use models::{
-    all_models, bundled_models, bundled_snapshot, catalog_hint, catalog_provider, catalog_snapshot,
+    bundled_models, bundled_snapshot, catalog_hint, catalog_provider, catalog_snapshot,
     context_window_tokens, effective_variant, estimate_cost, estimate_cost_at, find_model,
-    is_peak_at, lookup_model, lookup_model_in, models_for, next_variant, pricing_at, pricing_note,
+    is_peak_at, lookup_model, lookup_model_in, next_variant, pricing_at, pricing_note,
     pricing_tier, request_max_tokens, set_catalog_snapshot, supports_modality, thinking_variant,
     token_label, variant_levels, with_estimated_cost, with_estimated_cost_at, CatalogMeta,
     CatalogSnapshot, ModelInfo, ModelLookup, ModelPricing, DEFAULT_CONTEXT_WINDOW_TOKENS,

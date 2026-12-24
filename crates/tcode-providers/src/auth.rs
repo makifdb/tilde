@@ -2,11 +2,11 @@
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tcode_core::auth::{auth_file_path, mask_key, AuthStoreMode, CredentialStore};
+use tcode_core::auth::{mask_key, AuthStoreMode, CredentialStore};
 use tcode_core::provider::{CompletionRequest, Provider, ProviderError, ProviderEvent};
+use tcode_core::util::{env_flag, truncate_chars};
 use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::AnthropicProvider;
@@ -110,17 +110,6 @@ pub enum VerifyOutcome {
     Unverified { reason: String },
 }
 
-fn truncate(text: &str, limit: usize) -> String {
-    let mut out = String::new();
-    for ch in text.chars().take(limit) {
-        out.push(ch);
-    }
-    if text.chars().count() > limit {
-        out.push('…');
-    }
-    out
-}
-
 fn error_message(body: &str, status: u16) -> String {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -130,15 +119,15 @@ fn error_message(body: &str, status: u16) -> String {
         for key in ["error", "message", "detail"] {
             if let Some(text) = value.get(key) {
                 if let Some(text) = text.as_str() {
-                    return truncate(text, 200);
+                    return truncate_chars(text, 200);
                 }
                 if let Some(text) = text.get("message").and_then(serde_json::Value::as_str) {
-                    return truncate(text, 200);
+                    return truncate_chars(text, 200);
                 }
             }
         }
     }
-    truncate(trimmed, 200)
+    truncate_chars(trimmed, 200)
 }
 
 /// Best-effort verification of an API key against the provider's base URL.
@@ -203,15 +192,6 @@ pub async fn verify_api_key(
             reason: format!("verification returned HTTP {status}"),
         }
     }
-}
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 /// Builds the runtime provider for an API-key provider kind.
@@ -422,18 +402,6 @@ fn provider_statuses_with_store(
     Ok(out)
 }
 
-fn provider_statuses_at(
-    path: Option<&Path>,
-    current_provider: Option<&str>,
-    env_override: Option<&str>,
-) -> Result<Vec<ProviderStatus>, String> {
-    let store = match path {
-        Some(path) => CredentialStore::load(path)?,
-        None => CredentialStore::load_default()?,
-    };
-    provider_statuses_with_store(&store, current_provider, env_override, None)
-}
-
 /// Status for every API-key provider, reading the configured credential store,
 /// environment and helper. `current_provider` + `env_override` reflect a
 /// session's `--api-key-env`.
@@ -445,14 +413,6 @@ pub fn provider_statuses_configured(
 ) -> Result<Vec<ProviderStatus>, String> {
     let store = CredentialStore::load_default_with(mode)?;
     provider_statuses_with_store(&store, current_provider, env_override, helper)
-}
-
-pub fn provider_statuses(
-    current_provider: Option<&str>,
-    env_override: Option<&str>,
-) -> Result<Vec<ProviderStatus>, String> {
-    let path = auth_file_path();
-    provider_statuses_at(path.as_deref(), current_provider, env_override)
 }
 
 #[cfg(test)]
@@ -675,7 +635,9 @@ mod tests {
         std::env::remove_var("OPENROUTER_API_KEY");
         std::env::set_var(&env_name, "sk-env-secret-567890");
 
-        let statuses = provider_statuses_at(Some(&path), Some("openai"), Some(&env_name)).unwrap();
+        let store = CredentialStore::load(&path).unwrap();
+        let statuses =
+            provider_statuses_with_store(&store, Some("openai"), Some(&env_name), None).unwrap();
         let deepseek = statuses.iter().find(|s| s.spec.id == "deepseek").unwrap();
         assert_eq!(deepseek.source, AuthSource::Stored);
         assert_eq!(deepseek.stored_masked.as_deref(), Some("••••1234"));

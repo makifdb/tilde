@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate, with_session_header};
+use crate::transport::{build_client, next_chunk, send_with_retry, with_session_header};
+use tcode_core::util::truncate_chars;
 
 #[derive(Clone)]
 pub struct OpenAiResponsesProvider {
@@ -102,7 +103,7 @@ impl Provider for OpenAiResponsesProvider {
                         continue;
                     }
                     let value: Value = serde_json::from_str(&data).map_err(|error| {
-                        ProviderError::Json(format!("{error}: {}", truncate(&data, 500)))
+                        ProviderError::Json(format!("{error}: {}", truncate_chars(&data, 500)))
                     })?;
                     let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
                     match event_type {

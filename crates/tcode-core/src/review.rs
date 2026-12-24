@@ -15,6 +15,7 @@
 use crate::approval::ApprovalRequest;
 use crate::message::{Message, Usage};
 use crate::provider::{collect_text, CompletionRequest, Provider};
+use crate::util::truncate_bytes;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
@@ -176,7 +177,7 @@ impl ActionReviewer for ModelReviewer {
                     if std::env::var_os("TCODE_REVIEW_DEBUG").is_some() {
                         eprintln!(
                             "tcode: auto-review unparsed reply: {}",
-                            truncate(&text, 500)
+                            truncate_bytes(&text, 500)
                         );
                     }
                     last = outcome;
@@ -267,7 +268,7 @@ fn review_prompt(request: &ApprovalRequest, context: &ReviewContext) -> String {
         context
             .user_messages
             .iter()
-            .map(|message| truncate(message, 2_000))
+            .map(|message| truncate_bytes(message, 2_000))
             .collect::<Vec<_>>()
             .join("\n---\n")
     };
@@ -277,14 +278,14 @@ fn review_prompt(request: &ApprovalRequest, context: &ReviewContext) -> String {
         context
             .recent_actions
             .iter()
-            .map(|action| truncate(action, 800))
+            .map(|action| truncate_bytes(action, 800))
             .collect::<Vec<_>>()
             .join("\n")
     };
     let project = context
         .project
         .as_deref()
-        .map(|text| truncate(text, 3_000))
+        .map(|text| truncate_bytes(text, 3_000))
         .unwrap_or_else(|| "(none)".to_string());
     format!(
         "Pending action:\ntool: {}\ntier: {:?}\nrisk: {:?}\nprotected: {}\nsummary: {}\naction: {}\nargs: {}\n\
@@ -296,25 +297,14 @@ fn review_prompt(request: &ApprovalRequest, context: &ReviewContext) -> String {
         request.tier,
         request.risk,
         request.protected,
-        truncate(&request.summary, 2_000),
-        truncate(&action, 2_000),
-        truncate(&request.args.to_string(), 2_000),
+        truncate_bytes(&request.summary, 2_000),
+        truncate_bytes(&action, 2_000),
+        truncate_bytes(&request.args.to_string(), 2_000),
         context.cwd.display(),
         user_messages,
         recent_actions,
         project
     )
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 #[derive(Debug, Deserialize)]

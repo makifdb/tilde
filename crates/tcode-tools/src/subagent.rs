@@ -17,13 +17,14 @@ use tcode_core::{
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::helpers::{parse_args, truncate_chars};
+use crate::helpers::parse_args;
 use crate::jobs::JobManager;
 use crate::sandbox::Sandbox;
 use crate::subagents::{
     BackgroundDelivery, ResumeLauncher, ResumeState, ResumeWorktree, SubagentManager,
     SubagentResult, SubagentStatus, TaskMeta,
 };
+use tcode_core::util::truncate_bytes;
 
 const CHILD_ROLE: &str = "You are a read-only explorer subagent. Use only the provided read-only tools. Never modify files, run shell commands, or ask the user questions. Inspect the workspace and return concise findings with file paths and line numbers. State assumptions when the task is ambiguous.";
 const WORKER_ROLE: &str = "You are a write-capable worker subagent sharing this workspace with the coordinator and other agents. Edit only files inside your assigned scope, and never modify protected project, build or CI files. If a workspace notice reports a peer change, check the current file before editing. You may run safe build, test and lint commands with bash, but never spawn more agents or ask the user questions. Return concise findings and list the files you changed.";
@@ -492,7 +493,7 @@ impl Tool for TaskTool {
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| self.role.label_prefix().to_string());
         Ok(ToolReview::new(
-            format!("{}: {}", prefix, truncate_chars(label, 100)),
+            format!("{}: {}", prefix, truncate_bytes(label, 100)),
             self.role.risk(),
         ))
     }
@@ -658,7 +659,7 @@ impl Tool for TaskTool {
             .map(str::trim)
             .filter(|description| !description.is_empty())
         {
-            Some(description) => format!("{base_label} ({})", truncate_chars(description, 32)),
+            Some(description) => format!("{base_label} ({})", truncate_bytes(description, 32)),
             None => base_label,
         };
         let workspace = match isolation {
@@ -847,7 +848,7 @@ fn fallback_partial_summary(messages: &[Message]) -> Option<String> {
         for result in message.tool_results() {
             let text = result.content.trim();
             if !text.is_empty() {
-                parts.push(truncate_chars(text, 600));
+                parts.push(truncate_bytes(text, 600));
                 if parts.len() == 2 {
                     break;
                 }
@@ -1259,7 +1260,7 @@ async fn run_child(
                     collector_manager.set_tool_for(
                         id,
                         run_token,
-                        Some(format!("{name}: {}", truncate_chars(&preview, 60))),
+                        Some(format!("{name}: {}", truncate_bytes(&preview, 60))),
                     );
                 }
                 AgentEvent::ToolOutput { call_id, content } => {

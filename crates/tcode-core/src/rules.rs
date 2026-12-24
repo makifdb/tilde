@@ -663,10 +663,6 @@ impl RuleStore {
         fs::write(path, format!("{json}\n")).map_err(|error| error.to_string())?;
         Ok(raw)
     }
-
-    pub fn can_persist(&self) -> bool {
-        self.user_path.is_some()
-    }
 }
 
 fn rules_from_file(file: RuleFile, project: bool) -> RuleSet {

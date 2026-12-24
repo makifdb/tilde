@@ -183,31 +183,6 @@ pub fn parse_models(body: &str) -> Result<Vec<RemoteModel>, String> {
     Ok(models)
 }
 
-/// Fetches the catalog from an OpenRouter-compatible base URL.
-pub async fn fetch_models(
-    base_url: &str,
-    api_key: Option<&str>,
-) -> Result<Vec<RemoteModel>, String> {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("tcode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let mut request = client.get(&url);
-    if let Some(key) = api_key {
-        request = request.bearer_auth(key);
-    }
-    let response = request.send().await.map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "{}: model catalog request failed",
-            response.status()
-        ));
-    }
-    let body = response.text().await.map_err(|error| error.to_string())?;
-    parse_models(&body)
-}
-
 /// Renders the catalog grouped by vendor prefix (`vendor/model`).
 pub fn render_catalog(models: &[RemoteModel]) -> String {
     if models.is_empty() {

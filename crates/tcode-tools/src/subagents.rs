@@ -22,9 +22,10 @@ use tcode_core::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::helpers::{parse_args, truncate_chars};
+use crate::helpers::parse_args;
 use crate::jobs::JobManager;
 use crate::subagent::SubagentRole;
+use tcode_core::util::truncate_bytes;
 
 const MAX_FINISHED_TASKS: usize = 16;
 const MAX_ACTIVITY_STEPS: usize = 600;
@@ -232,7 +233,7 @@ impl BackgroundDelivery {
         if !report.is_empty() {
             output.push_str("report:\n");
             if report.chars().count() > 16_000 {
-                output.push_str(&truncate_chars(report, 16_000));
+                output.push_str(&truncate_bytes(report, 16_000));
                 output.push_str("\n[report truncated; call task_result for the full findings]\n");
             } else {
                 output.push_str(report);
@@ -651,7 +652,7 @@ impl SubagentManager {
             vec![SubagentStep {
                 turn: 0,
                 kind: SubagentStepKind::User {
-                    text: truncate_chars(initial_prompt.trim(), 4_000),
+                    text: truncate_bytes(initial_prompt.trim(), 4_000),
                 },
             }],
         );
@@ -775,7 +776,7 @@ impl SubagentManager {
         if trimmed.is_empty() {
             return;
         }
-        let text = truncate_chars(trimmed, 16_000);
+        let text = truncate_bytes(trimmed, 16_000);
         self.mutate_activity_for(id, token, |steps| {
             steps.push(SubagentStep {
                 turn: turn.max(1),
@@ -793,7 +794,7 @@ impl SubagentManager {
         name: String,
         preview: String,
     ) {
-        let preview = truncate_chars(preview.trim(), 500);
+        let preview = truncate_bytes(preview.trim(), 500);
         self.mutate_activity_for(id, token, |steps| {
             steps.push(SubagentStep {
                 turn: turn.max(1),
@@ -817,7 +818,7 @@ impl SubagentManager {
         call_id: &str,
         content: String,
     ) {
-        let output = truncate_chars(content.trim(), 8_000);
+        let output = truncate_bytes(content.trim(), 8_000);
         self.mutate_activity_for(id, token, |steps| {
             if let Some(step) = steps.iter_mut().rev().find(|step| {
                 matches!(
@@ -843,7 +844,7 @@ impl SubagentManager {
         summary: String,
         duration_ms: u64,
     ) {
-        let summary = truncate_chars(summary.trim(), 600);
+        let summary = truncate_bytes(summary.trim(), 600);
         self.mutate_activity_for(id, token, |steps| {
             if let Some(step) = steps.iter_mut().rev().find(|step| {
                 matches!(
@@ -880,7 +881,7 @@ impl SubagentManager {
     }
 
     pub(crate) fn record_error_for(&self, id: u64, token: u64, turn: u32, message: String) {
-        let message = truncate_chars(message.trim(), 4_000);
+        let message = truncate_bytes(message.trim(), 4_000);
         self.mutate_activity_for(id, token, |steps| {
             steps.push(SubagentStep {
                 turn: turn.max(1),
@@ -981,10 +982,6 @@ impl SubagentManager {
         inner.writer.flush();
         drop(inner);
         self.notify.notify_waiters();
-    }
-
-    pub fn mark_cancelled(&self, id: u64) {
-        self.mark_cancelled_inner(id, None);
     }
 
     pub(crate) fn mark_cancelled_for(&self, id: u64, token: u64) {
@@ -1477,7 +1474,7 @@ impl SubagentManager {
         seeded.push(SubagentStep {
             turn: 0,
             kind: SubagentStepKind::User {
-                text: truncate_chars(prompt.trim(), 4_000),
+                text: truncate_bytes(prompt.trim(), 4_000),
             },
         });
         remove_persisted_locked(&inner, id);
@@ -1773,7 +1770,7 @@ fn steps_from_messages(messages: &[Message]) -> Vec<SubagentStep> {
                     steps.push(SubagentStep {
                         turn,
                         kind: SubagentStepKind::User {
-                            text: truncate_chars(trimmed, 4_000),
+                            text: truncate_bytes(trimmed, 4_000),
                         },
                     });
                 }
@@ -1785,7 +1782,7 @@ fn steps_from_messages(messages: &[Message]) -> Vec<SubagentStep> {
                     steps.push(SubagentStep {
                         turn,
                         kind: SubagentStepKind::Assistant {
-                            text: truncate_chars(text.trim(), 16_000),
+                            text: truncate_bytes(text.trim(), 16_000),
                         },
                     });
                 }
@@ -1795,7 +1792,7 @@ fn steps_from_messages(messages: &[Message]) -> Vec<SubagentStep> {
                         kind: SubagentStepKind::Tool {
                             call_id: call.id.to_string(),
                             name: call.name.to_string(),
-                            preview: truncate_chars(call.arguments.trim(), 500),
+                            preview: truncate_bytes(call.arguments.trim(), 500),
                             output: None,
                             ok: None,
                             summary: None,
@@ -1806,7 +1803,7 @@ fn steps_from_messages(messages: &[Message]) -> Vec<SubagentStep> {
             }
             Role::Tool => {
                 for result in message.tool_results() {
-                    let content = truncate_chars(result.content.trim(), 8_000);
+                    let content = truncate_bytes(result.content.trim(), 8_000);
                     if let Some(step) = steps.iter_mut().rev().find(|step| {
                         matches!(
                             &step.kind,

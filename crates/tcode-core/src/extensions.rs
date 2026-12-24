@@ -436,13 +436,6 @@ pub fn discover_agents(cwd: &Path) -> Vec<AgentProfile> {
     found
 }
 
-pub fn find_agent(cwd: &Path, name: &str) -> Option<AgentProfile> {
-    let wanted = sanitize_name(name);
-    discover_agents(cwd)
-        .into_iter()
-        .find(|agent| agent.name == wanted)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

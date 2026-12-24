@@ -1,6 +1,7 @@
 //! Provider/model defaults, variant and reasoning resolution, auth mode, catalog options and provider construction.
 
 use super::*;
+use tcode_core::util::env_flag;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderSettings {
@@ -136,15 +137,6 @@ pub(crate) fn resolve_reasoning(
             .or_else(|| session_variant.filter(|variant| variant != tcode_core::VARIANT_OFF));
     }
     Ok(ReasoningSelection { effort, last_level })
-}
-
-pub(crate) fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 pub(crate) fn resolve_auth_mode(

@@ -217,11 +217,6 @@ pub fn minimize_command(command: &str, stdout: &str, stderr: &str) -> MinimizedO
     }
 }
 
-/// Minimizes a single combined text payload (used by the diagnostic test hook).
-pub fn minimize_text(command: &str, text: &str) -> MinimizedOutput {
-    minimize_command(command, text, "")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

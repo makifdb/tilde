@@ -213,16 +213,6 @@ pub fn catalog_provider(provider: &str) -> &str {
     }
 }
 
-pub fn models_for(provider: &str) -> Vec<ModelInfo> {
-    let provider = catalog_provider(provider);
-    catalog_snapshot()
-        .models
-        .iter()
-        .filter(|model| model.provider == provider)
-        .cloned()
-        .collect()
-}
-
 /// A thinking variant that disables reasoning.
 pub const VARIANT_OFF: &str = "off";
 
@@ -472,10 +462,6 @@ pub fn supports_modality(provider: &str, model: &str, modality: Modality) -> Opt
         Modality::Document => find_model(provider, model).map(|info| info.supports_pdf),
         _ => None,
     }
-}
-
-pub fn all_models() -> Vec<ModelInfo> {
-    catalog_snapshot().models.clone()
 }
 
 pub fn pricing_note() -> &'static str {

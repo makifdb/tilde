@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate};
+use crate::transport::{build_client, next_chunk, send_with_retry};
+use tcode_core::util::truncate_chars;
 
 #[derive(Clone)]
 pub struct GeminiProvider {
@@ -90,7 +91,7 @@ impl Provider for GeminiProvider {
                         continue;
                     }
                     let value: Value = serde_json::from_str(&data).map_err(|error| {
-                        ProviderError::Json(format!("{error}: {}", truncate(&data, 500)))
+                        ProviderError::Json(format!("{error}: {}", truncate_chars(&data, 500)))
                     })?;
                     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
                         Err(crate::stream_error::from_stream_error(

@@ -1,6 +1,6 @@
+use crate::util::now_ms;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum accepted objective length in bytes.
 pub const MAX_GOAL_OBJECTIVE_BYTES: usize = 8_192;
@@ -40,10 +40,6 @@ impl GoalStatus {
 
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Complete)
-    }
-
-    pub fn is_resumable(self) -> bool {
-        matches!(self, Self::Paused | Self::Blocked | Self::BudgetLimited)
     }
 }
 
@@ -88,11 +84,6 @@ impl Goal {
         })
     }
 
-    pub fn remaining_tokens(&self) -> Option<u64> {
-        self.token_budget
-            .map(|budget| budget.saturating_sub(self.tokens_used))
-    }
-
     pub fn budget_exhausted(&self) -> bool {
         self.token_budget
             .is_some_and(|budget| self.tokens_used >= budget)
@@ -100,11 +91,6 @@ impl Goal {
 
     pub fn is_active(&self) -> bool {
         self.status == GoalStatus::Active
-    }
-
-    /// A goal blocks creation of another goal until it reaches `complete`.
-    pub fn is_unfinished(&self) -> bool {
-        self.status != GoalStatus::Complete
     }
 
     pub fn touch(&mut self) {
@@ -115,12 +101,6 @@ impl Goal {
         self.status = status;
         self.stop_reason = reason;
         self.updated_at_ms = now_ms();
-    }
-
-    pub fn set_objective(&mut self, objective: &str) -> Result<(), String> {
-        self.objective = validate_goal_objective(objective)?;
-        self.updated_at_ms = now_ms();
-        Ok(())
     }
 
     pub fn set_token_budget(&mut self, budget: Option<u64>) -> Result<(), String> {
@@ -246,14 +226,6 @@ pub fn escape_xml_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
-use crate::transport::{build_client, next_chunk, send_with_retry, truncate, with_session_header};
+use crate::transport::{build_client, next_chunk, send_with_retry, with_session_header};
+use tcode_core::util::truncate_chars;
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -54,11 +55,6 @@ impl OpenAiProvider {
             session_header: None,
             retry: RetryPolicy::default(),
         })
-    }
-
-    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
-        self.include_usage = include_usage;
-        self
     }
 
     /// Enables DeepSeek thinking controls: `thinking` on the request and
@@ -167,7 +163,7 @@ impl Provider for OpenAiProvider {
                         break 'stream;
                     }
                     let value: Value = serde_json::from_str(&data).map_err(|error| {
-                        ProviderError::Json(format!("{error}: {}", truncate(&data, 500)))
+                        ProviderError::Json(format!("{error}: {}", truncate_chars(&data, 500)))
                     })?;
 
                     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {

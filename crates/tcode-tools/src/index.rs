@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tree_sitter::{Language, Node, Parser};
 
 use crate::helpers::{display_relative, parse_args, read_bytes};
+use tcode_core::util::truncate_bytes_with;
 
 #[derive(Debug, Deserialize)]
 struct IndexArgs {
@@ -285,7 +286,7 @@ fn collect_symbols(
         } else {
             node.child_by_field_name("parameters")
                 .and_then(|node| node.utf8_text(source.as_bytes()).ok())
-                .map(|params| truncate(params, 80))
+                .map(|params| truncate_bytes_with(params, 80, "..."))
                 .unwrap_or_default()
         };
         out.push(Symbol {
@@ -302,17 +303,6 @@ fn collect_symbols(
             return;
         }
     }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
 }
 
 #[cfg(test)]

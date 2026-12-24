@@ -230,19 +230,6 @@ impl Usage {
             .saturating_sub(self.cache_read)
             .saturating_add(self.output)
     }
-
-    /// Sum of recorded costs, if any record carries one.
-    pub fn reported_cost(records: impl IntoIterator<Item = Usage>) -> Option<f64> {
-        let mut total = 0.0;
-        let mut found = false;
-        for usage in records {
-            if let Some(cost) = usage.cost_usd.filter(|cost| cost.is_finite()) {
-                total += cost;
-                found = true;
-            }
-        }
-        found.then_some(total)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,35 +13,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use tcode_core::{
     find_model, CompletionRequest, ModelInfo, ModelPricing, Provider, ProviderError, ProviderEvent,
-    VARIANT_OFF,
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::gateway::{prepare_request, Wire};
 use crate::openrouter::{RemoteModel, RemotePricing};
 use crate::{AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider};
 
 pub const PROVIDER_ID: &str = "opengateway";
 /// Groups a session's requests in the gateway's usage records.
 const SESSION_HEADER: &str = "x-opengateway-session-id";
-const EFFORT_NONE: &str = "none";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wire {
-    Chat,
-    Responses,
-    Messages,
-}
-
-impl Wire {
-    /// Value used in the catalog's `endpoints` list.
-    fn endpoint(self) -> &'static str {
-        match self {
-            Self::Chat => "chat_completions",
-            Self::Responses => "responses",
-            Self::Messages => "messages",
-        }
-    }
-}
 
 /// Picks the most native wire the model supports. Without catalog endpoints
 /// (offline or unlisted model) the creator's preferred wire is assumed.
@@ -55,28 +36,6 @@ fn select_wire(model: &str, endpoints: &[String]) -> Wire {
         .into_iter()
         .find(|wire| endpoints.iter().any(|name| name == wire.endpoint()))
         .unwrap_or(preferred[0])
-}
-
-/// Adapts request fields whose meaning depends on the model and wire.
-pub(crate) fn prepare_request(
-    request: &mut CompletionRequest,
-    wire: Wire,
-    info: Option<&ModelInfo>,
-) {
-    if request.reasoning_effort.as_deref() == Some(VARIANT_OFF) {
-        // Omitting the effort leaves models that reason by default thinking.
-        let accepts_none = info.is_some_and(|info| {
-            info.effort_levels.iter().any(|level| level == EFFORT_NONE)
-                || (wire == Wire::Chat && info.default_effort.is_some())
-        });
-        if accepts_none && wire != Wire::Messages {
-            request.reasoning_effort = Some(EFFORT_NONE.to_string());
-        }
-    }
-    // OpenAI reasoning models do not take sampling parameters.
-    if wire == Wire::Responses && info.is_none_or(|info| !info.effort_levels.is_empty()) {
-        request.temperature = None;
-    }
 }
 
 pub struct OpenGatewayProvider {
@@ -271,13 +230,11 @@ pub(crate) fn catalog_models(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use futures_util::stream::StreamExt;
+    use crate::gateway::tests::{request, serve_once};
     use serde_json::json;
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use tcode_core::{Message, Usage};
+    use tcode_core::{Usage, VARIANT_OFF};
 
     fn names(endpoints: &[&str]) -> Vec<String> {
         endpoints.iter().map(|name| name.to_string()).collect()
@@ -410,74 +367,6 @@ pub(crate) mod tests {
         assert_eq!(models[1].default_effort.as_deref(), Some("max"));
         assert!(models[2].deprecated());
         assert!(models[2].effort_levels.is_empty());
-    }
-
-    /// Serves one SSE response to the provider built for its base URL and returns
-    /// the lowercased request head, the JSON body and the events.
-    pub(crate) async fn serve_once<P: Provider>(
-        build: impl FnOnce(&str) -> P,
-        request: CompletionRequest,
-        sse: &'static str,
-    ) -> (String, Value, Vec<ProviderEvent>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut raw = Vec::new();
-            let mut buffer = [0u8; 8192];
-            loop {
-                let read = socket.read(&mut buffer).unwrap();
-                raw.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&raw).to_string();
-                if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                    let length = head
-                        .lines()
-                        .find_map(|line| {
-                            line.to_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|value| value.parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if body.len() >= length || read == 0 {
-                        break;
-                    }
-                }
-            }
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                sse.len()
-            )
-            .unwrap();
-            String::from_utf8(raw).unwrap()
-        });
-        let provider = build(&format!("http://{address}/v1"));
-        let events = provider
-            .stream(request, CancellationToken::new())
-            .await
-            .unwrap()
-            .map(|event| event.unwrap())
-            .collect()
-            .await;
-        let raw = server.join().unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-        (
-            head.to_lowercase(),
-            serde_json::from_str(body).unwrap(),
-            events,
-        )
-    }
-
-    pub(crate) fn request(model: &str) -> CompletionRequest {
-        CompletionRequest {
-            model: model.to_string(),
-            system: Some("sys".to_string()),
-            messages: vec![Message::user("hi")],
-            max_tokens: Some(64),
-            reasoning_effort: Some("max".to_string()),
-            prompt_cache_key: Some("tcode-session".to_string()),
-            ..CompletionRequest::default()
-        }
     }
 
     async fn round_trip(model: &str, sse: &'static str) -> (String, Value, Vec<ProviderEvent>) {

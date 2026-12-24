@@ -165,14 +165,6 @@ pub fn display_width(text: &str) -> usize {
     display_width_from(text, 0)
 }
 
-/// Expands tabs to the next eight-column stop without changing other graphemes.
-pub fn expand_tabs(text: &str, start_column: usize) -> String {
-    display_cells(text, start_column)
-        .into_iter()
-        .map(|cell| cell.text)
-        .collect()
-}
-
 /// Word-wraps prose to `width` display columns. Explicit newlines and blank
 /// lines are preserved; whitespace runs collapse to a single space and leading
 /// or trailing whitespace on a line is dropped. Long words are hard-split only

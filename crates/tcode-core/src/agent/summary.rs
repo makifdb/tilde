@@ -94,7 +94,7 @@ pub(super) fn review_tool_action(call: &ToolCall) -> String {
         Err(_) => Some(call.arguments.to_string()),
     };
     match detail.filter(|detail| !detail.trim().is_empty()) {
-        Some(detail) => format!("{}({})", call.name, truncate(&detail, 600)),
+        Some(detail) => format!("{}({})", call.name, truncate_bytes(&detail, 600)),
         None => call.name.to_string(),
     }
 }
@@ -130,17 +130,6 @@ pub(super) fn append_line(out: &mut String, line: &str) {
     out.push_str(line);
 }
 
-pub(super) fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
 pub(super) const TRANSCRIPT_LIMIT_BYTES: usize = 80_000;
 #[cfg(test)]
 pub(super) const TRANSCRIPT_TRUNCATED_MARKER: &str = "[earlier transcript truncated]\n";
@@ -155,7 +144,7 @@ pub(super) fn render_message(message: &Message) -> String {
     let mut out = String::new();
     out.push_str(role);
     out.push_str(": ");
-    out.push_str(&truncate(&message.text(), 2000));
+    out.push_str(&truncate_bytes(&message.text(), 2000));
     out.push('\n');
     for (index, attachment) in message.attachments().enumerate() {
         out.push_str(&format!(
@@ -168,13 +157,13 @@ pub(super) fn render_message(message: &Message) -> String {
         out.push_str(&format!(
             "tool_call {} {}\n",
             call.name,
-            truncate(&call.arguments, 500)
+            truncate_bytes(&call.arguments, 500)
         ));
     }
     for result in message.tool_results() {
         out.push_str(&format!(
             "tool_result: {}\n",
-            truncate(&result.content, 2000)
+            truncate_bytes(&result.content, 2000)
         ));
         for (index, attachment) in result.attachments.iter().enumerate() {
             out.push_str(&format!(
@@ -464,7 +453,7 @@ pub(super) fn deterministic_summary(messages: &[Message]) -> String {
             if text.trim().is_empty() && message.attachments().next().is_some() {
                 "[attachment]".to_string()
             } else {
-                truncate(&text, 2000)
+                truncate_bytes(&text, 2000)
             }
         })
         .unwrap_or_default();
@@ -481,7 +470,7 @@ pub(super) fn deterministic_summary(messages: &[Message]) -> String {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|message| truncate(render_message(message).trim(), 400))
+        .map(|message| truncate_bytes(render_message(message).trim(), 400))
         .filter(|line| !line.is_empty())
         .collect();
     if !recent.is_empty() {

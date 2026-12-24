@@ -17,7 +17,7 @@ use tcode_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::opengateway::{prepare_request, Wire};
+use crate::gateway::{prepare_request, Wire};
 use crate::{AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider};
 
 pub const PROVIDER_ID: &str = "flyrouter";
@@ -233,7 +233,7 @@ pub(crate) fn catalog_models(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opengateway::tests::{request, serve_once};
+    use crate::gateway::tests::{request, serve_once};
     use serde_json::json;
     use std::sync::Arc;
     use tcode_core::{ContentBlock, Message, StopReason, Usage, VARIANT_OFF};

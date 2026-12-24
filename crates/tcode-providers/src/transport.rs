@@ -5,6 +5,7 @@
 //! retry policy, and reads SSE chunks under the same idle timeout.
 
 use std::time::Duration;
+use tcode_core::util::truncate_chars;
 
 use futures_util::stream::StreamExt;
 use serde_json::Value;
@@ -93,7 +94,7 @@ where
         }
         let error = ProviderError::Status {
             status,
-            message: truncate(&extract_error_message(&message), ERROR_MESSAGE_CHARS),
+            message: truncate_chars(&extract_error_message(&message), ERROR_MESSAGE_CHARS),
             retry_after,
         };
         if attempt < policy.max_attempts && policy.retry_status(status) {
@@ -146,13 +147,6 @@ pub(crate) fn extract_error_message(body: &str) -> String {
         }
     }
     body.trim().to_string()
-}
-
-pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    text.chars().take(max_chars).collect::<String>() + "…"
 }
 
 #[cfg(test)]

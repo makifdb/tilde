@@ -2,6 +2,7 @@ use crate::goal::Goal;
 use crate::message::{Message, MessageKind, Role, Usage};
 use crate::prompt::PromptSections;
 use crate::tool::TodoItem;
+use crate::util::{now_ms, truncate_bytes_with};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -195,18 +196,12 @@ enum IndexRecord {
         text: String,
     },
     Compaction {
-        #[allow(dead_code)]
         reason: String,
-        #[allow(dead_code)]
         tokens_before: usize,
-        #[allow(dead_code)]
         tokens_after: usize,
-        #[allow(dead_code)]
         kept: usize,
-        #[allow(dead_code)]
         ts_ms: u64,
         #[serde(default)]
-        #[allow(dead_code)]
         fallback: bool,
     },
     Checkpoint {
@@ -214,7 +209,6 @@ enum IndexRecord {
         #[serde(default)]
         kept_from: Option<u64>,
         #[serde(default)]
-        #[allow(dead_code)]
         retained_ids: Vec<u64>,
         compacted_len: usize,
     },
@@ -1003,13 +997,6 @@ fn load_scan(path: &Path) -> std::io::Result<SessionScan> {
     let mut scan = scan_session_index(path)?;
     scan.sidecar_current = false;
     Ok(scan)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn file_mtime_secs(meta: &std::fs::Metadata) -> u64 {
@@ -2048,7 +2035,7 @@ impl Session {
                     .map(|parent| parent.to_string())
                     .unwrap_or_else(|| "-".to_string()),
                 role,
-                truncate(preview, 80)
+                truncate_bytes_with(preview, 80, "...")
             ));
         }
         let leaves: Vec<u64> = entries
@@ -2271,17 +2258,6 @@ impl Session {
         }
         Ok(removed)
     }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
 }
 
 fn torn_backup_path(path: &Path) -> PathBuf {
