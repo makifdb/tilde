@@ -455,11 +455,20 @@ struct App {
     paste_seq: u64,
     draft_attachments: Vec<AttachmentBlock>,
     pending_clipboard: bool,
+    /// Text the event loop still has to copy to the clipboard.
+    pending_copy: Option<String>,
+    /// `/diff` view the event loop still has to load.
+    diff_request: Option<DiffView>,
     undo: Vec<(String, usize)>,
     kill_ring: Vec<String>,
     input_history: InputHistory,
     history_search: Option<HistorySearch>,
+    /// Workspace files offered by `@`; kept while a background scan refreshes
+    /// them.
     files: Option<Vec<String>>,
+    files_stale: bool,
+    files_scanning: bool,
+    files_request: bool,
     live: String,
     live_reasoning: String,
     palette: Option<Palette>,
@@ -545,6 +554,8 @@ struct App {
     turn: u32,
     active: bool,
     started_at: Option<Instant>,
+    /// Clock of every spinner; the frame on screen is `last_spinner_frame`.
+    spinner_epoch: Instant,
     last_spinner_frame: u128,
     quit: bool,
     quit_armed: bool,
@@ -720,6 +731,8 @@ pub async fn run_tui(
     let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<ShellEvent>();
     let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogOutcome>();
     let (plan_tx, mut plan_rx) = mpsc::unbounded_channel::<PlanUsage>();
+    let (files_tx, mut files_rx) = mpsc::unbounded_channel::<Vec<String>>();
+    let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffOutcome>();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
@@ -757,6 +770,12 @@ pub async fn run_tui(
                         }
                         if app.take_clipboard_request() {
                             spawn_clipboard_read(clipboard_tx.clone());
+                        }
+                        if let Some(text) = app.pending_copy.take() {
+                            spawn_clipboard_copy(text, clipboard_tx.clone());
+                        }
+                        if let Some(view) = app.diff_request.take() {
+                            spawn_diff(view, diff_tx.clone());
                         }
                         if let Some(request) = app.take_shell_request() {
                             spawn_shell(request, shell_tx.clone());
@@ -819,6 +838,13 @@ pub async fn run_tui(
             Some(usage) = plan_rx.recv() => {
                 app.on_plan_usage(usage);
             }
+            Some(files) = files_rx.recv() => {
+                app.on_workspace_files(files);
+            }
+            Some(outcome) = diff_rx.recv() => {
+                app.on_diff_outcome(outcome);
+                app.commit_pending();
+            }
             Some(info) = git_rx.recv() => {
                 app.on_git_info(info);
             }
@@ -830,34 +856,14 @@ pub async fn run_tui(
                 if jobs_changed || tasks_changed {
                     app.dirty = true;
                 }
-                if app.tasks_running > 0 {
-                    if !app.active {
-                        app.last_spinner_frame = app.last_spinner_frame.wrapping_add(1);
-                    }
+                if app.advance_session_filter() || app.advance_spinner() {
                     app.dirty = true;
                 }
-                if app.shell_busy() && !app.active {
-                    app.last_spinner_frame = app.last_spinner_frame.wrapping_add(1);
-                    app.dirty = true;
-                }
-                if app.btw_busy() && !app.active && app.pending_approvals.is_empty() {
-                    app.last_spinner_frame = app.last_spinner_frame.wrapping_add(1);
-                    app.dirty = true;
-                }
-                if app.advance_session_filter() {
-                    app.dirty = true;
-                }
-                if app.active
-                    || !app.pending_approvals.is_empty()
-                    || app.auth_verifying()
-                    || app.btw_busy()
-                    || app.shell_busy()
-                {
-                    let frame = app.spinner_frame();
-                    if frame != app.last_spinner_frame {
-                        app.last_spinner_frame = frame;
-                        app.dirty = true;
-                    }
+                if std::mem::take(&mut app.files_request) {
+                    let files_tx = files_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = files_tx.send(workspace_files());
+                    });
                 }
                 if app.dirty {
                     app.draw(&mut terminal).map_err(|error| error.to_string())?;
@@ -940,11 +946,16 @@ impl App {
             paste_seq: 0,
             draft_attachments: Vec::new(),
             pending_clipboard: false,
+            pending_copy: None,
+            diff_request: None,
             undo: Vec::new(),
             kill_ring: Vec::new(),
             input_history: InputHistory::default(),
             history_search: None,
             files: None,
+            files_stale: true,
+            files_scanning: false,
+            files_request: false,
             live: String::new(),
             live_reasoning: String::new(),
             palette: None,
@@ -1016,6 +1027,7 @@ impl App {
             turn: 0,
             active: false,
             started_at: None,
+            spinner_epoch: Instant::now(),
             last_spinner_frame: 0,
             quit: false,
             quit_armed: false,

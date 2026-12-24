@@ -850,13 +850,7 @@ impl App {
                 }
                 if let Some(selection) = selected {
                     if let Some(text) = selected_text(&self.btw_screen_rows, area, selection) {
-                        let count = text.chars().count();
-                        let copied = copy_to_clipboard(&text);
-                        self.show_toast(if copied {
-                            format!("copied {count} chars")
-                        } else {
-                            "clipboard unavailable".to_string()
-                        });
+                        self.pending_copy = Some(text);
                     }
                 }
                 if changed {

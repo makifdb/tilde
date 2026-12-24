@@ -541,11 +541,9 @@ async fn btw_modal_mouse_drag_selects_and_copies_text() {
     assert!(app.btw_modal.as_ref().unwrap().selection.is_some());
     app.on_input(mouse(MouseEventKind::Up(MouseButton::Left), end_col));
     assert!(app.btw_modal.as_ref().unwrap().selection.is_none());
-    let toast = app.toast.as_ref().expect("copy toast").text.clone();
-    assert!(
-        toast.starts_with("copied ") || toast.contains("clipboard unavailable"),
-        "{toast}"
-    );
+    assert_eq!(app.pending_copy.take().as_deref(), Some("copy this"));
+    app.on_clipboard_outcome(ClipboardOutcome::Copied(Some(9)));
+    assert_eq!(app.toast.as_ref().unwrap().text, "copied 9 chars");
 
     app.on_input(mouse(MouseEventKind::Down(MouseButton::Left), start_col));
     app.on_input(mouse(MouseEventKind::Drag(MouseButton::Left), end_col));

@@ -427,11 +427,11 @@ impl App {
 
     fn try_runtime_command(&mut self, text: &str) -> bool {
         if text == "/diff" {
-            self.open_diff_review();
+            self.diff_request = Some(DiffView::Review);
             return true;
         }
         if text == "/diff raw" {
-            self.push_local(&git_diff_text());
+            self.diff_request = Some(DiffView::Raw);
             return true;
         }
         if text == "/review" || text.starts_with("/review ") {

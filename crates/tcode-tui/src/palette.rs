@@ -745,8 +745,10 @@ impl App {
     }
 
     pub(crate) fn open_file_palette(&mut self, needle: &str) {
-        if self.files.is_none() {
-            self.files = Some(workspace_files());
+        if self.files_stale && !self.files_scanning {
+            self.files_stale = false;
+            self.files_scanning = true;
+            self.files_request = true;
         }
         let items = file_items(self.files.as_deref().unwrap_or(&[]), needle);
         if items.is_empty() {
@@ -761,6 +763,17 @@ impl App {
             .unwrap_or(0);
         let selected = previous.min(items.len().saturating_sub(1));
         self.palette = Some(Palette::new(PaletteKind::Files, "Files", items, selected));
+    }
+
+    /// Stores a finished scan. An open list keeps its rows until the next key,
+    /// so the selection never shifts; the first scan opens the list it was for.
+    pub(crate) fn on_workspace_files(&mut self, files: Vec<String>) {
+        let first = self.files.replace(files).is_none();
+        self.files_scanning = false;
+        if first && self.palette.is_none() {
+            self.update_palette();
+            self.dirty = true;
+        }
     }
 
     pub(crate) fn update_palette(&mut self) {

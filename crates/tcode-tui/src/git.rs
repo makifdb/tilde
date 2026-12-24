@@ -110,6 +110,27 @@ pub(crate) fn cap_text_lines(text: &str, max_lines: usize) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffView {
+    Review,
+    Raw,
+}
+
+#[derive(Debug)]
+pub(crate) enum DiffOutcome {
+    Review(Result<Vec<DiffHunk>, String>),
+    Raw(String),
+}
+
+pub(crate) fn spawn_diff(view: DiffView, tx: mpsc::UnboundedSender<DiffOutcome>) {
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(match view {
+            DiffView::Review => DiffOutcome::Review(git_diff_hunks()),
+            DiffView::Raw => DiffOutcome::Raw(git_diff_text()),
+        });
+    });
+}
+
 pub(crate) fn git_diff_hunks() -> Result<Vec<DiffHunk>, String> {
     let diff = git_output(&["diff", "--no-ext-diff", "--color=never"])?;
     let mut hunks = Vec::new();

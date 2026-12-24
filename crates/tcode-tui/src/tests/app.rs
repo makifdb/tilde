@@ -606,3 +606,67 @@ async fn transcript_search_gives_the_draft_back() {
     app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     assert!(app.input.starts_with(&draft));
 }
+
+#[tokio::test]
+async fn idle_run_side_work_redraws_only_on_spinner_frames() {
+    let mut app = auth_test_app(None);
+    app.spinner_epoch = Instant::now() - Duration::from_secs(5);
+    assert!(!app.advance_spinner(), "nothing is spinning");
+    app.open_btw(Some("question".to_string()));
+    assert!(app.btw_busy() && !app.active);
+    let start = Instant::now();
+    let mut redraws = 0;
+    while start.elapsed() < Duration::from_millis(250) {
+        redraws += usize::from(app.advance_spinner());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // One 100 ms frame per step, however often the loop ticks.
+    let frames = start.elapsed().as_millis() as usize / 100 + 2;
+    assert!((2..=frames).contains(&redraws), "{redraws}");
+}
+
+#[tokio::test]
+async fn file_mentions_open_when_the_background_scan_finishes() {
+    let mut app = auth_test_app(None);
+    let at = || Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    app.on_input(at());
+    assert!(app.palette.is_none());
+    assert!(std::mem::take(&mut app.files_request));
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('m'),
+        KeyModifiers::NONE,
+    )));
+    assert!(!app.files_request, "one scan at a time");
+    app.on_workspace_files(vec!["lib.rs".to_string(), "main.rs".to_string()]);
+    let palette = app.palette.as_ref().expect("first scan opens the list");
+    assert_eq!(palette.items.len(), 1);
+    assert_eq!(palette.items[0].value, "main.rs");
+
+    // A stale list stays usable while it is refreshed.
+    app.files_stale = true;
+    app.on_input(Event::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    )));
+    assert!(app.files_request);
+    assert!(app.palette.is_some());
+}
+
+#[tokio::test]
+async fn diff_review_does_not_open_over_a_new_draft() {
+    let hunk = || DiffHunk {
+        path: "a.rs".to_string(),
+        header: "@@ -1 +1 @@".to_string(),
+        patch: String::new(),
+    };
+    let mut app = auth_test_app(None);
+    app.run_command("/diff");
+    assert_eq!(app.diff_request.take(), Some(DiffView::Review));
+    app.input = "r".to_string();
+    app.on_diff_outcome(DiffOutcome::Review(Ok(vec![hunk()])));
+    assert!(app.palette.is_none());
+    assert_eq!(app.input, "r");
+    app.input.clear();
+    app.on_diff_outcome(DiffOutcome::Review(Ok(vec![hunk()])));
+    assert_eq!(app.palette.as_ref().unwrap().kind, PaletteKind::Diff);
+}

@@ -1287,13 +1287,7 @@ impl App {
                 .map(|modal| modal.screen_rows.clone())
                 .unwrap_or_default();
             if let Some(text) = selected_text(&rows, area, selection) {
-                let count = text.chars().count();
-                let copied = copy_to_clipboard(&text);
-                self.show_toast(if copied {
-                    format!("copied {count} chars")
-                } else {
-                    "clipboard unavailable".to_string()
-                });
+                self.pending_copy = Some(text);
             }
         }
         if changed {
