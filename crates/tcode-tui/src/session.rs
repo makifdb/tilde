@@ -1254,7 +1254,10 @@ impl App {
     }
 
     pub(crate) fn usage_report_text(&self) -> String {
-        format!("{}\n\n{}", self.usage_text(), self.cache_text())
+        let mut sections = vec![self.usage_text()];
+        sections.extend(self.plan_usage_text());
+        sections.push(self.cache_text());
+        sections.join("\n\n")
     }
 
     pub(crate) fn usage_modal_lines(&self, width: usize) -> Vec<Line<'static>> {

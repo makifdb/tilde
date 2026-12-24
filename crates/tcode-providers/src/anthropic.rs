@@ -4,6 +4,7 @@ use futures_util::stream::BoxStream;
 #[cfg(test)]
 use futures_util::stream::StreamExt;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tcode_core::{
     AttachmentBlock, CompletionRequest, ContentBlock, Provider, ProviderError, ProviderEvent, Role,
@@ -18,12 +19,24 @@ use tcode_core::util::truncate_chars;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Behavior that differs between the models gateways serve over this wire.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MessageOptions {
+    /// Send signed thinking blocks back with the history.
+    pub(crate) thinking_replay: bool,
+    /// Send `off` as an explicit switch for models that think by default.
+    pub(crate) explicit_off: bool,
+    /// Send the effort level itself instead of a token budget.
+    pub(crate) native_effort: bool,
+}
+
 #[derive(Clone)]
 pub struct AnthropicProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
     bearer_auth: bool,
+    options: MessageOptions,
     session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
@@ -39,6 +52,7 @@ impl AnthropicProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             bearer_auth: false,
+            options: MessageOptions::default(),
             session_header: None,
             retry: RetryPolicy::default(),
         })
@@ -52,6 +66,11 @@ impl AnthropicProvider {
     /// Authenticates with `Authorization: Bearer` instead of `x-api-key`.
     pub fn with_bearer_auth(mut self, enabled: bool) -> Self {
         self.bearer_auth = enabled;
+        self
+    }
+
+    pub(crate) fn with_options(mut self, options: MessageOptions) -> Self {
+        self.options = options;
         self
     }
 
@@ -78,7 +97,8 @@ impl Provider for AnthropicProvider {
         } else {
             format!("{}/messages", self.base_url)
         };
-        let body = build_request(&request)?;
+        let body = build_request(&request, self.options)?;
+        let thinking_replay = self.options.thinking_replay;
         let response = send_with_retry(&self.retry, &cancel, || {
             let builder = self.client.post(&url);
             let builder = if self.bearer_auth {
@@ -106,7 +126,10 @@ impl Provider for AnthropicProvider {
             let mut cache_read = 0u64;
             let mut cache_write = 0u64;
             let mut cost_usd = None;
+            let mut billed_usage = Value::Null;
             let mut saw_terminal = false;
+            // Open thinking blocks by index, rebuilt to be sent back unchanged.
+            let mut thinking_blocks: HashMap<usize, Value> = HashMap::new();
 
             'stream: loop {
                 let Some(chunk) = next_chunk(&mut chunks, &cancel).await? else { break };
@@ -147,6 +170,14 @@ impl Provider for AnthropicProvider {
                             let Some(block) = value.get("content_block") else {
                                 continue;
                             };
+                            if thinking_replay
+                                && matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("thinking" | "redacted_thinking")
+                                )
+                            {
+                                thinking_blocks.insert(index, block.clone());
+                            }
                             match block.get("type").and_then(Value::as_str) {
                                 Some("text") => {
                                     if let Some(text) = block.get("text").and_then(Value::as_str) {
@@ -191,6 +222,9 @@ impl Provider for AnthropicProvider {
                             let Some(delta) = value.get("delta") else {
                                 continue;
                             };
+                            if let Some(block) = thinking_blocks.get_mut(&index) {
+                                extend_thinking(block, delta);
+                            }
                             match delta.get("type").and_then(Value::as_str) {
                                 Some("text_delta") => {
                                     if let Some(text) = delta.get("text").and_then(Value::as_str) {
@@ -221,12 +255,22 @@ impl Provider for AnthropicProvider {
                                 _ => {}
                             }
                         }
+                        "content_block_stop" => {
+                            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                as usize;
+                            if let Some(block) = thinking_blocks.remove(&index) {
+                                yield ProviderEvent::ReasoningItem(Arc::from(block.to_string()));
+                            }
+                        }
                         "message_delta" => {
                             if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                                 stop = map_stop(reason);
                             }
                             if let Some(tokens) = value.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                                 output_tokens = tokens;
+                            }
+                            if let Some(usage) = value.get("usage") {
+                                billed_usage = usage.clone();
                             }
                             // Gateways add the charged amount; Anthropic omits it.
                             if let Some(cost) = value.pointer("/usage/cost").and_then(Value::as_f64) {
@@ -247,13 +291,15 @@ impl Provider for AnthropicProvider {
             if !saw_terminal {
                 Err(ProviderError::StreamIncomplete)?;
             }
-            yield ProviderEvent::Usage(Usage {
+            let mut usage = Usage {
                 input: input_tokens + cache_read + cache_write,
                 output: output_tokens,
                 cache_read,
                 cache_write,
                 cost_usd,
-            });
+            };
+            crate::gateway::apply_billed_tokens(&mut usage, &billed_usage);
+            yield ProviderEvent::Usage(usage);
             yield ProviderEvent::Done { stop };
         };
 
@@ -261,7 +307,23 @@ impl Provider for AnthropicProvider {
     }
 }
 
-fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
+/// Applies a streamed delta to a thinking block. The first `signature_delta`
+/// replaces the empty signature the block started with.
+fn extend_thinking(block: &mut Value, delta: &Value) {
+    let (field, text) = match delta.get("type").and_then(Value::as_str) {
+        Some("thinking_delta") => ("thinking", &delta["thinking"]),
+        Some("signature_delta") => ("signature", &delta["signature"]),
+        _ => return,
+    };
+    let current = block[field].as_str().unwrap_or("");
+    block[field] = json!(format!("{current}{}", text.as_str().unwrap_or("")));
+}
+
+fn build_request(
+    request: &CompletionRequest,
+    options: MessageOptions,
+) -> Result<Value, ProviderError> {
+    let off = request.reasoning_effort.as_deref() == Some("off");
     let mut system = request.system.clone().unwrap_or_default();
     let mut messages: Vec<Value> = Vec::new();
     let mut last_was_tool = false;
@@ -302,6 +364,19 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
                         ContentBlock::Text(text) => {
                             if !text.is_empty() {
                                 content.push(json!({"type": "text", "text": text.as_ref()}));
+                            }
+                        }
+                        // The API rejects thinking blocks while thinking is off.
+                        ContentBlock::ReasoningItem { data, .. }
+                            if options.thinking_replay && !off =>
+                        {
+                            if let Ok(block) = serde_json::from_str::<Value>(data) {
+                                if matches!(
+                                    block["type"].as_str(),
+                                    Some("thinking" | "redacted_thinking")
+                                ) {
+                                    content.push(block);
+                                }
                             }
                         }
                         ContentBlock::ToolCall(call) => {
@@ -384,6 +459,9 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
         if adaptive {
             return json!({"type": "adaptive", "display": "summarized"});
         }
+        if options.native_effort {
+            return json!({"type": "enabled"});
+        }
         let budget = match effort {
             "low" | "minimal" => 1024u32,
             "high" => 8192,
@@ -427,12 +505,17 @@ fn build_request(request: &CompletionRequest) -> Result<Value, ProviderError> {
     }
     if let Some(thinking) = thinking {
         body["thinking"] = thinking;
-        if let Some(effort) = effort.filter(|_| adaptive) {
+        if let Some(effort) = effort.filter(|_| adaptive || options.native_effort) {
             let effort = if effort == "minimal" { "low" } else { effort };
             body["output_config"] = json!({"effort": effort});
         }
-    } else if let Some(temperature) = request.temperature.filter(|_| !adaptive) {
-        body["temperature"] = json!(temperature);
+    } else {
+        if off && options.explicit_off {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        if let Some(temperature) = request.temperature.filter(|_| !adaptive) {
+            body["temperature"] = json!(temperature);
+        }
     }
     Ok(body)
 }
@@ -552,11 +635,14 @@ mod tests {
         ] {
             assert!(!uses_adaptive_thinking(model), "{model}");
         }
-        let body = build_request(&CompletionRequest {
-            model: "claude-opus-5-6".to_string(),
-            temperature: Some(0.0),
-            ..CompletionRequest::default()
-        })
+        let body = build_request(
+            &CompletionRequest {
+                model: "claude-opus-5-6".to_string(),
+                temperature: Some(0.0),
+                ..CompletionRequest::default()
+            },
+            MessageOptions::default(),
+        )
         .unwrap();
         assert!(body.get("temperature").is_none());
         assert!(body.get("thinking").is_none());
@@ -594,7 +680,7 @@ mod tests {
             json_mode: false,
             prompt_cache_key: None,
         };
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request, MessageOptions::default()).unwrap();
         assert_eq!(body["system"][0]["type"], "text");
         assert_eq!(body["system"][0]["text"], "be concise");
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
@@ -633,7 +719,7 @@ mod tests {
             json_mode: false,
             prompt_cache_key: None,
         };
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request, MessageOptions::default()).unwrap();
         assert!(body.get("system").is_none());
         assert!(body["tools"][0].get("cache_control").is_none());
         assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
@@ -655,7 +741,7 @@ mod tests {
             system: None,
             ..request
         };
-        let body = build_request(&assistant_last).unwrap();
+        let body = build_request(&assistant_last, MessageOptions::default()).unwrap();
         assert!(body["messages"][0]["content"][0]
             .get("cache_control")
             .is_none());
@@ -755,7 +841,7 @@ mod tests {
             json_mode: false,
             prompt_cache_key: None,
         };
-        let body = build_request(&request).unwrap();
+        let body = build_request(&request, MessageOptions::default()).unwrap();
         assert_eq!(body["thinking"]["budget_tokens"], 8192);
         assert!(body["max_tokens"].as_u64().unwrap() > 8192);
         assert!(body.get("temperature").is_none());

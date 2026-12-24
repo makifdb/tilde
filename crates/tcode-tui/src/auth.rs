@@ -287,6 +287,30 @@ pub(crate) fn render_auth_modal(frame: &mut Frame, area: Rect, modal: &AuthModal
     frame.render_widget(paragraph, modal_area);
 }
 
+/// Fetches OpenCode Go limits. Key lookup may block on the system keyring.
+pub(crate) fn spawn_plan_usage(auth: TuiAuthConfig, tx: mpsc::UnboundedSender<PlanUsage>) {
+    tokio::spawn(async move {
+        let base_url = auth.base_url.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            tcode_core::auth::resolve_api_key_configured(
+                &auth.provider,
+                &auth.env_var,
+                auth.store_mode,
+                auth.helper.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|key| key);
+        let usage = match key {
+            Ok(Some(key)) => tcode_providers::opencode::fetch_go_usage(&base_url, &key.key).await,
+            Ok(None) => Err("no API key".to_string()),
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(usage);
+    });
+}
+
 pub(crate) fn spawn_auth_request(request: AuthRequest, tx: mpsc::UnboundedSender<AuthOutcome>) {
     tokio::spawn(async move {
         let outcome = process_auth_request(request).await;

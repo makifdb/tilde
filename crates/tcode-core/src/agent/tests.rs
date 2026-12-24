@@ -3112,7 +3112,7 @@ fn provider_messages_repair_aborted_history() {
             attachments: Vec::new(),
         }),
     ];
-    let filtered = provider_messages(&messages);
+    let filtered = provider_messages(&messages, "");
     assert_eq!(filtered.len(), 4);
     assert_eq!(filtered[0].role, Role::User);
     assert_eq!(filtered[1].role, Role::Assistant);
@@ -4573,4 +4573,56 @@ async fn completed_todos_do_not_trigger_auto_continuation() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn reasoning_items_keep_stream_order_and_stay_with_their_model() {
+    let call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "read".into(),
+        arguments: "{}".into(),
+    };
+    let item = |text_len, calls, data: &str| PlacedReasoning {
+        text_len,
+        calls,
+        data: data.into(),
+    };
+    let blocks = assistant_message_blocks(
+        "opencode/a",
+        "plan".to_string(),
+        "onetwo",
+        vec![item(0, 0, "r1"), item(3, 0, "r2"), item(6, 1, "r3")],
+        &[call("c1"), call("c2")],
+    );
+    let order: Vec<String> = blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Reasoning(text) | ContentBlock::Text(text) => text.to_string(),
+            ContentBlock::ReasoningItem { data, .. } => data.to_string(),
+            ContentBlock::ToolCall(call) => call.id.to_string(),
+            other => panic!("unexpected block {other:?}"),
+        })
+        .collect();
+    assert_eq!(order, ["plan", "r1", "one", "r2", "two", "c1", "r3", "c2"]);
+
+    let message = Message::assistant_blocks(blocks, Usage::default(), StopReason::Stop);
+    assert_eq!(message.text(), "onetwo");
+    let stored = serde_json::to_string(&message).unwrap();
+    let mut message: Message = serde_json::from_str(&stored).unwrap();
+    message
+        .blocks
+        .retain(|block| !matches!(block, ContentBlock::ToolCall(_)));
+    let items = |origin: &str| {
+        provider_messages(std::slice::from_ref(&message), origin)[0]
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::ReasoningItem { .. }))
+            .count()
+    };
+    assert_eq!(items("opencode/a"), 3);
+    assert_eq!(items("opencode/b"), 0);
+    // Reasoning alone is not a message.
+    assert!(
+        assistant_message_blocks("a", String::new(), "", vec![item(0, 0, "r1")], &[]).is_empty()
+    );
 }

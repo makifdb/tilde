@@ -79,8 +79,14 @@ catalog entries.
   within the plan's limits.
 - Free pay-as-you-go models answer `403` outside OpenCode, so they are left out of
   the catalog. Go's free models are listed.
-- `off` leaves non-DeepSeek models that think by default at their own default
-  unless they list a `none` effort level.
+- Signed thinking (Messages) and encrypted reasoning (Responses) are stored in
+  the session and sent back to the model that produced them, so reasoning and the
+  cached prefix survive tool calls. Switching model or provider drops them.
+- Cache reads and writes come from the billed token counts in
+  `usage.opencode.tokens` on every wire.
+- With a `go/` model, `/usage` also shows the 5-hour, weekly and monthly limits.
+- `off` sends an explicit switch to DeepSeek and to Messages models that have
+  one, and `none` to models that list it. Other models keep their own default.
 
 ## Prompt caching
 

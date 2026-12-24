@@ -241,10 +241,10 @@ pub(super) fn transcript_chunks(messages: &[Message]) -> Vec<String> {
 /// Drops empty assistant placeholders left by aborted or empty provider turns.
 /// OpenAI-compatible providers reject assistant messages with no content blocks.
 pub fn normalized_messages(messages: &[Message]) -> Vec<Message> {
-    provider_messages(messages)
+    provider_messages(messages, "")
 }
 
-pub(super) fn provider_messages(messages: &[Message]) -> Vec<Message> {
+pub(super) fn provider_messages(messages: &[Message], reasoning_origin: &str) -> Vec<Message> {
     let mut out = Vec::with_capacity(messages.len());
     let mut index = 0;
     while index < messages.len() {
@@ -286,6 +286,12 @@ pub(super) fn provider_messages(messages: &[Message]) -> Vec<Message> {
         }
         out.push(message.clone());
         index += 1;
+    }
+    // Another provider or model rejects reasoning it did not produce.
+    for message in &mut out {
+        message.blocks.retain(|block| {
+            !matches!(block, ContentBlock::ReasoningItem { origin, .. } if origin.as_ref() != reasoning_origin)
+        });
     }
     out
 }

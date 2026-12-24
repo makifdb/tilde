@@ -747,7 +747,7 @@ impl Agent {
         }
         prompt.push_str(detail);
         prompt.push_str("\n\nDo not call any tools; reply only with the summary text.");
-        let mut messages = provider_messages(history);
+        let mut messages = provider_messages(history, &self.reasoning_origin());
         messages.push(Message::user(prompt));
         let max_tokens =
             if self.config.reasoning_effort.as_deref() == Some(crate::models::VARIANT_OFF) {

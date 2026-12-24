@@ -149,7 +149,7 @@ mod tests {
                     break;
                 }
                 ProviderEvent::Usage(_) | ProviderEvent::ToolCallDelta { .. } => {}
-                ProviderEvent::Reasoning(_) => {}
+                ProviderEvent::Reasoning(_) | ProviderEvent::ReasoningItem(_) => {}
             }
         }
         assert_eq!(text, "hello world");

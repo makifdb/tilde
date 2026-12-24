@@ -129,7 +129,7 @@ mod tests {
                 ProviderEvent::Text(delta) => text.push_str(&delta),
                 ProviderEvent::Done { .. } => break,
                 ProviderEvent::Usage(_) => {}
-                ProviderEvent::Reasoning(_) => {}
+                ProviderEvent::Reasoning(_) | ProviderEvent::ReasoningItem(_) => {}
                 ProviderEvent::ToolCallDelta { .. } => {
                     panic!("mock provider does not emit tool calls")
                 }

@@ -30,6 +30,9 @@ pub enum ProviderEvent {
     /// Chain-of-thought delta. Stored for providers that require replay, not
     /// shown as assistant text.
     Reasoning(Arc<str>),
+    /// Complete signed or encrypted reasoning item (JSON) to send back verbatim
+    /// at the same position in the history.
+    ReasoningItem(Arc<str>),
     ToolCallDelta {
         index: usize,
         id: Option<Arc<str>>,
@@ -267,7 +270,7 @@ pub async fn collect_text(
                 Some(Ok(ProviderEvent::Usage(next))) => usage = next,
                 Some(Ok(ProviderEvent::Done { .. })) | None => break,
                 Some(Ok(ProviderEvent::ToolCallDelta { .. })) => {}
-                Some(Ok(ProviderEvent::Reasoning(_))) => {}
+                Some(Ok(ProviderEvent::Reasoning(_) | ProviderEvent::ReasoningItem(_))) => {}
                 Some(Err(error)) => return Err(error),
             }
         }

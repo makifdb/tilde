@@ -689,3 +689,26 @@ async fn session_restore_and_catalog_clear_do_not_persist_selection() {
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn usage_shows_go_limits_only_for_go_models() {
+    let mut app = auth_test_app(None);
+    app.provider = "opencode".to_string();
+    app.model = "kimi-k3".to_string();
+    app.open_usage_modal();
+    assert!(!app.plan_usage_requested);
+    assert!(!app.usage_report_text().contains("OpenCode Go"));
+
+    app.model = "go/kimi-k3".to_string();
+    app.open_usage_modal();
+    assert!(app.plan_usage_requested);
+    assert!(app.usage_report_text().contains("limits: loading"));
+    app.on_plan_usage(Ok(vec![("weekly limit", "40% used".to_string())]));
+    let text = modal_text(&app.usage_modal_lines(78));
+    assert!(text.contains("weekly limit"), "{text}");
+    assert!(text.contains("40% used"), "{text}");
+    app.on_plan_usage(Err("HTTP 403: subscription required".to_string()));
+    assert!(app
+        .usage_report_text()
+        .contains("unavailable (HTTP 403: subscription required)"));
+}

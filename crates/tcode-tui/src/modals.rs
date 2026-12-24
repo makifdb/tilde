@@ -941,7 +941,42 @@ impl App {
         self.history_search = None;
         self.selection = None;
         self.usage_modal = Some(UsageModal { scroll: 0 });
+        self.plan_usage = None;
+        self.plan_usage_requested =
+            tcode_providers::opencode::is_go_model(&self.provider, &self.model);
         self.dirty = true;
+    }
+
+    /// Credentials for a pending limits request, if they belong to the
+    /// session's provider.
+    pub(crate) fn take_plan_usage_request(&mut self) -> Option<TuiAuthConfig> {
+        if !std::mem::take(&mut self.plan_usage_requested) {
+            return None;
+        }
+        self.auth
+            .clone()
+            .filter(|auth| auth.provider == self.provider)
+    }
+
+    pub(crate) fn on_plan_usage(&mut self, usage: PlanUsage) {
+        self.plan_usage = Some(usage);
+        self.dirty = true;
+    }
+
+    pub(crate) fn plan_usage_text(&self) -> Option<String> {
+        if !tcode_providers::opencode::is_go_model(&self.provider, &self.model) {
+            return None;
+        }
+        let rows = match &self.plan_usage {
+            None => "limits: loading".to_string(),
+            Some(Err(error)) => format!("limits: unavailable ({error})"),
+            Some(Ok(rows)) => rows
+                .iter()
+                .map(|(label, value)| format!("{label}: {value}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        Some(format!("OpenCode Go\n{rows}"))
     }
 
     pub(crate) fn handle_usage_modal_event(&mut self, event: Event) -> bool {

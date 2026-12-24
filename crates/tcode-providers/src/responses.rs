@@ -24,6 +24,8 @@ pub struct OpenAiResponsesProvider {
     api_key: String,
     /// Send effort levels unchanged instead of folding `max` into `high`.
     native_effort: bool,
+    /// Request encrypted reasoning and send it back with the history.
+    reasoning_replay: bool,
     session_header: Option<&'static str>,
     retry: RetryPolicy,
 }
@@ -39,6 +41,7 @@ impl OpenAiResponsesProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             native_effort: false,
+            reasoning_replay: false,
             session_header: None,
             retry: RetryPolicy::default(),
         })
@@ -51,6 +54,13 @@ impl OpenAiResponsesProvider {
 
     pub fn with_native_effort(mut self, enabled: bool) -> Self {
         self.native_effort = enabled;
+        self
+    }
+
+    /// Keeps reasoning across requests: nothing is stored server-side, so the
+    /// model only sees earlier reasoning when it is sent back encrypted.
+    pub fn with_reasoning_replay(mut self, enabled: bool) -> Self {
+        self.reasoning_replay = enabled;
         self
     }
 
@@ -77,6 +87,11 @@ impl Provider for OpenAiResponsesProvider {
         if self.native_effort && body.get("reasoning").is_some() {
             body["reasoning"]["effort"] = json!(request.reasoning_effort);
         }
+        if self.reasoning_replay {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+            body["reasoning"]["summary"] = json!("auto");
+        }
+        let reasoning_replay = self.reasoning_replay;
         let response = send_with_retry(&self.retry, &cancel, || {
             with_session_header(
                 self.client.post(&url).bearer_auth(&self.api_key),
@@ -187,6 +202,11 @@ impl Provider for OpenAiResponsesProvider {
                         }
                         "response.output_item.done" => {
                             if let Some(item) = value.get("item") {
+                                if reasoning_replay {
+                                    if let Some(data) = replayable_reasoning(item) {
+                                        yield ProviderEvent::ReasoningItem(data);
+                                    }
+                                }
                                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                                     let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
                                     let call_id = item
@@ -285,6 +305,22 @@ impl Provider for OpenAiResponsesProvider {
     }
 }
 
+/// The input form of a finished reasoning item that carries encrypted content.
+fn replayable_reasoning(item: &Value) -> Option<Arc<str>> {
+    if item["type"] != "reasoning" || !item["encrypted_content"].is_string() {
+        return None;
+    }
+    let mut replay = json!({
+        "type": "reasoning",
+        "summary": item.get("summary").cloned().unwrap_or_else(|| json!([])),
+        "encrypted_content": item["encrypted_content"],
+    });
+    if let Some(id) = item.get("id").filter(|id| id.is_string()) {
+        replay["id"] = id.clone();
+    }
+    Some(Arc::from(replay.to_string()))
+}
+
 fn build_request(request: &CompletionRequest) -> Value {
     let mut instructions = request.system.clone().unwrap_or_default();
     let mut input: Vec<Value> = Vec::new();
@@ -319,10 +355,13 @@ fn build_request(request: &CompletionRequest) -> Value {
             }
             Role::Assistant => {
                 let mut text_items = Vec::new();
+                // Held until the output it belongs to; alone it is rejected.
+                let mut reasoning_items: Vec<Value> = Vec::new();
                 for block in &message.blocks {
                     match block {
                         ContentBlock::Text(text) => {
                             if !text.is_empty() {
+                                input.append(&mut reasoning_items);
                                 text_items
                                     .push(json!({"type": "output_text", "text": text.as_ref()}));
                             }
@@ -332,12 +371,24 @@ fn build_request(request: &CompletionRequest) -> Value {
                                 input.push(json!({"role": "assistant", "content": text_items}));
                                 text_items = Vec::new();
                             }
+                            input.append(&mut reasoning_items);
                             input.push(json!({
                                 "type": "function_call",
                                 "call_id": call.id.as_ref(),
                                 "name": call.name.as_ref(),
                                 "arguments": call.arguments.as_ref(),
                             }));
+                        }
+                        ContentBlock::ReasoningItem { data, .. } => {
+                            if !text_items.is_empty() {
+                                input.push(json!({"role": "assistant", "content": text_items}));
+                                text_items = Vec::new();
+                            }
+                            if let Ok(item) = serde_json::from_str::<Value>(data) {
+                                if item["type"] == "reasoning" {
+                                    reasoning_items.push(item);
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -443,7 +494,7 @@ fn attachment_item(attachment: &AttachmentBlock) -> Value {
 }
 
 fn parse_usage(value: &Value) -> Usage {
-    Usage {
+    let mut usage = Usage {
         input: value
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -459,7 +510,9 @@ fn parse_usage(value: &Value) -> Usage {
         cache_write: 0,
         // OpenGateway reports the charged amount; OpenAI omits it.
         cost_usd: value.get("cost").and_then(Value::as_f64),
-    }
+    };
+    crate::gateway::apply_billed_tokens(&mut usage, value);
+    usage
 }
 
 #[cfg(test)]

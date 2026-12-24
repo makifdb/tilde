@@ -458,6 +458,7 @@ mod tests {
             match event.unwrap() {
                 ProviderEvent::Text(delta) => text.push_str(&delta),
                 ProviderEvent::Reasoning(delta) => reasoning.push_str(&delta),
+                ProviderEvent::ReasoningItem(_) => {}
                 ProviderEvent::ToolCallDelta {
                     id,
                     name,

@@ -1861,6 +1861,11 @@ impl ToolCallAccumulator {
         builder.arguments.push_str(arguments);
     }
 
+    /// Number of calls started so far.
+    pub fn started(&self) -> usize {
+        self.builders.len()
+    }
+
     pub fn finish(self) -> Result<Vec<ToolCall>, ToolError> {
         self.builders
             .into_iter()

@@ -296,6 +296,8 @@ struct PlanModal {
     comment_input: String,
 }
 
+type PlanUsage = Result<Vec<(&'static str, String)>, String>;
+
 #[derive(Debug, Clone)]
 struct UsageModal {
     scroll: usize,
@@ -443,6 +445,9 @@ struct App {
     tasks_modal: Option<TasksModal>,
     plan_modal: Option<PlanModal>,
     usage_modal: Option<UsageModal>,
+    /// Subscription limits shown by `/usage`; fetched when the modal opens.
+    plan_usage: Option<PlanUsage>,
+    plan_usage_requested: bool,
     btw_modal: Option<BtwModal>,
     btw_seq: u64,
     btw_body_area: Rect,
@@ -688,6 +693,7 @@ pub async fn run_tui(
     let (clipboard_tx, mut clipboard_rx) = mpsc::unbounded_channel::<ClipboardOutcome>();
     let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<ShellEvent>();
     let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogOutcome>();
+    let (plan_tx, mut plan_rx) = mpsc::unbounded_channel::<PlanUsage>();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
@@ -719,6 +725,9 @@ pub async fn run_tui(
                         app.on_input(event);
                         if let Some(request) = app.take_auth_request() {
                             spawn_auth_request(request, auth_tx.clone());
+                        }
+                        if let Some(auth) = app.take_plan_usage_request() {
+                            spawn_plan_usage(auth, plan_tx.clone());
                         }
                         if app.take_clipboard_request() {
                             spawn_clipboard_read(clipboard_tx.clone());
@@ -780,6 +789,9 @@ pub async fn run_tui(
             Some(outcome) = catalog_rx.recv() => {
                 app.on_catalog_outcome(outcome);
                 app.commit_pending();
+            }
+            Some(usage) = plan_rx.recv() => {
+                app.on_plan_usage(usage);
             }
             Some(info) = git_rx.recv() => {
                 app.on_git_info(info);
@@ -912,6 +924,8 @@ impl App {
             tasks_modal: None,
             plan_modal: None,
             usage_modal: None,
+            plan_usage: None,
+            plan_usage_requested: false,
             btw_modal: None,
             btw_seq: 0,
             btw_body_area: Rect::new(0, 0, 0, 0),

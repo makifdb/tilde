@@ -73,6 +73,9 @@ pub struct ModelInfo {
     /// Chat history has to carry the model's `reasoning_content`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replays_reasoning: bool,
+    /// Thinking is on by default and has a switch to turn it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_toggle: bool,
 }
 
 impl ModelInfo {

@@ -278,7 +278,7 @@ fn map_stop(reason: &str) -> Result<StopReason, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Usage {
-    Usage {
+    let mut usage = Usage {
         input: value
             .get("prompt_tokens")
             .and_then(Value::as_u64)
@@ -298,7 +298,9 @@ fn parse_usage(value: &Value) -> Usage {
         cache_write: 0,
         // OpenRouter and OpenGateway report the actual credit cost of this generation.
         cost_usd: value.get("cost").and_then(Value::as_f64),
-    }
+    };
+    crate::gateway::apply_billed_tokens(&mut usage, value);
+    usage
 }
 
 #[derive(Serialize)]
@@ -1780,6 +1782,7 @@ mod tests {
             match event.unwrap() {
                 ProviderEvent::Text(delta) => text.push_str(&delta),
                 ProviderEvent::Reasoning(delta) => reasoning.push_str(&delta),
+                ProviderEvent::ReasoningItem(_) => {}
                 ProviderEvent::Usage(next) => usage = Some(next),
                 ProviderEvent::Done { stop: next } => {
                     stop = Some(next);

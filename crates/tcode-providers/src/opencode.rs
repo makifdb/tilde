@@ -16,6 +16,7 @@ use tcode_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::anthropic::MessageOptions;
 use crate::gateway::{prepare_request, Wire};
 use crate::{AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider};
 
@@ -127,11 +128,30 @@ impl OpenCodeProvider {
             }
             Wire::Responses => {
                 request.model = model;
-                plan.responses.stream(request, cancel).await
+                // Models without reasoning reject the encrypted content option.
+                let reasons = info.is_some_and(|info| !info.effort_levels.is_empty());
+                plan.responses
+                    .clone()
+                    .with_reasoning_replay(reasons)
+                    .stream(request, cancel)
+                    .await
             }
             Wire::Messages => {
                 request.model = model;
-                plan.messages.stream(request, cancel).await
+                let options = MessageOptions {
+                    thinking_replay: true,
+                    explicit_off: info.as_ref().is_some_and(|info| info.thinking_toggle),
+                    // Budget-only Qwen models list none of the native levels.
+                    native_effort: request.model.starts_with("qwen")
+                        && info.is_some_and(|info| {
+                            info.effort_levels.iter().any(|level| level == "xhigh")
+                        }),
+                };
+                plan.messages
+                    .clone()
+                    .with_options(options)
+                    .stream(request, cancel)
+                    .await
             }
         }
     }
@@ -151,6 +171,77 @@ impl Provider for OpenCodeProvider {
         let info = find_model(PROVIDER_ID, &request.model);
         self.stream_with(request, info, cancel).await
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GoUsage {
+    usage: GoMeters,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoMeters {
+    rolling: GoMeter,
+    weekly: GoMeter,
+    monthly: GoMeter,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoMeter {
+    status: String,
+    percent: f64,
+    #[serde(default)]
+    resets_at: String,
+}
+
+impl GoMeter {
+    fn describe(&self) -> String {
+        let limited = if self.status == "rate-limited" {
+            " · limit reached"
+        } else {
+            ""
+        };
+        // `2026-11-21T15:00:00.000Z` to minutes.
+        let reset = match self.resets_at.get(..16) {
+            Some(time) => format!(" · resets {} UTC", time.replace('T', " ")),
+            None => String::new(),
+        };
+        format!("{:.0}% used{limited}{reset}", self.percent)
+    }
+}
+
+/// True for models billed to the Go subscription.
+pub fn is_go_model(provider: &str, model: &str) -> bool {
+    provider == PROVIDER_ID && model.starts_with(GO_PREFIX)
+}
+
+/// Reads how much of each Go limit is used, as `(limit, description)` rows.
+pub async fn fetch_go_usage(
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let url = format!("{}/go/v1/usage", base_url.trim_end_matches('/'));
+    let client = crate::transport::build_client().map_err(|error| error.to_string())?;
+    let request = async {
+        let response = client.get(&url).bearer_auth(api_key).send().await?;
+        let status = response.status();
+        Ok::<_, reqwest::Error>((status, response.text().await?))
+    };
+    let (status, body) = tokio::time::timeout(crate::auth::VERIFY_TIMEOUT, request)
+        .await
+        .map_err(|_| "request timed out".to_string())?
+        .map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        let message = crate::transport::extract_error_message(&body);
+        return Err(format!("HTTP {}: {message}", status.as_u16()));
+    }
+    let GoUsage { usage } =
+        serde_json::from_str(&body).map_err(|error| format!("invalid JSON: {error}"))?;
+    Ok(vec![
+        ("5-hour limit", usage.rolling.describe()),
+        ("weekly limit", usage.weekly.describe()),
+        ("monthly limit", usage.monthly.describe()),
+    ])
 }
 
 /// Public model lists: pay-as-you-go, then Go.
@@ -211,6 +302,8 @@ struct Reasoning {
     effort: Vec<String>,
     #[serde(default)]
     default: Option<Value>,
+    #[serde(default)]
+    toggle: bool,
     #[serde(default)]
     budget: Option<Value>,
 }
@@ -318,6 +411,7 @@ impl ListedModel {
             fixed_sampling: self.capabilities.temperature == Some(false),
             replays_reasoning: self.api["chat-completions"]["compatibility"]["reasoning_field"]
                 == "reasoning_content",
+            thinking_toggle: reasoning.toggle,
             id: format!("{prefix}{}", self.id),
         }
     }
@@ -518,6 +612,134 @@ mod tests {
         assert_eq!(body["temperature"], 0.0);
         assert_eq!(body["reasoning_effort"], "none");
         assert!(body["messages"][2].get("reasoning_content").is_none());
+    }
+
+    /// Sends the events' reasoning items back as history of a second request.
+    async fn replay(model: &str, info: ModelInfo, sse: &'static str) -> (Value, Value, Usage) {
+        let (_, first, events) = round_trip(request(model), Some(info.clone()), sse).await;
+        let mut blocks = Vec::new();
+        let mut usage = Usage::default();
+        for event in events {
+            match event {
+                ProviderEvent::ReasoningItem(data) => blocks.push(ContentBlock::ReasoningItem {
+                    origin: Arc::from("opencode"),
+                    data,
+                }),
+                ProviderEvent::Usage(next) => usage = next,
+                _ => {}
+            }
+        }
+        blocks.push(ContentBlock::Text(Arc::from("done")));
+        let mut next = request(model);
+        next.messages = vec![
+            Message::user("hi"),
+            Message::assistant_blocks(blocks, Usage::default(), StopReason::Stop),
+            Message::user("next"),
+        ];
+        let (_, second, _) = round_trip(next, Some(info), sse).await;
+        (first, second, usage)
+    }
+
+    #[tokio::test]
+    async fn signed_thinking_returns_unchanged_on_messages() {
+        const SSE: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pl\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"an\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"xx\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5,\"cost\":0.1,\"opencode\":{\"tokens\":{\"input\":10,\"output\":5,\"cache_read\":20,\"cache_write_5m\":3,\"cache_write_1h\":4}}}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (_, body, usage) = replay("claude-opus-5-6", ModelInfo::default(), SSE).await;
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "xx"},
+                {"type": "text", "text": "done"}
+            ])
+        );
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (37, 20, 7)
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_reasoning_returns_on_responses() {
+        const SSE: &str = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"enc\",\"status\":\"completed\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let info = ModelInfo {
+            effort_levels: vec!["max".to_string()],
+            ..ModelInfo::default()
+        };
+        let (first, second, _) = replay("gpt-6.2-sol", info, SSE).await;
+        assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(
+            first["reasoning"],
+            json!({"effort": "max", "summary": "auto"})
+        );
+        assert_eq!(
+            second["input"][1],
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"})
+        );
+        assert_eq!(second["input"][2]["role"], "assistant");
+        let (_, plain, _) = round_trip(request("gpt-x"), None, SSE).await;
+        assert!(plain.get("include").is_none());
+    }
+
+    #[tokio::test]
+    async fn qwen_takes_native_effort_and_an_explicit_off() {
+        let info = ModelInfo {
+            endpoints: vec![Wire::Messages.endpoint().to_string()],
+            effort_levels: vec!["low".to_string(), "xhigh".to_string()],
+            thinking_toggle: true,
+            ..ModelInfo::default()
+        };
+        let mut request = request("go/qwen4-max");
+        request.reasoning_effort = Some("xhigh".to_string());
+        let (_, body, _) = round_trip(request.clone(), Some(info.clone()), MESSAGES_SSE).await;
+        assert_eq!(body["thinking"], json!({"type": "enabled"}));
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+        request.reasoning_effort = Some(VARIANT_OFF.to_string());
+        let (_, body, _) = round_trip(request, Some(info), MESSAGES_SSE).await;
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[tokio::test]
+    async fn go_usage_reads_all_meters() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).unwrap();
+            let body = r#"{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"},"monthly":{"status":"ok","percent":50}}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&buffer[..read]).to_lowercase()
+        });
+        let rows = fetch_go_usage(&base_url, "oc_sk_test").await.unwrap();
+        let head = server.join().unwrap();
+        assert!(head.starts_with("get /go/v1/usage "), "{head}");
+        assert!(head.contains("authorization: bearer oc_sk_test"), "{head}");
+        assert_eq!(rows[0].1, "30% used · resets 2026-11-21 15:00 UTC");
+        assert_eq!(
+            rows[1].1,
+            "100% used · limit reached · resets 2026-11-23 00:00 UTC"
+        );
+        assert_eq!(rows[2], ("monthly limit", "50% used".to_string()));
     }
 
     #[test]

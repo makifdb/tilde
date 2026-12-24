@@ -160,9 +160,56 @@ enum StreamFailure {
     Error(ProviderError),
 }
 
+/// Opaque reasoning item and where it arrived in the assistant message.
+struct PlacedReasoning {
+    text_len: usize,
+    calls: usize,
+    data: Arc<str>,
+}
+
+/// Rebuilds the assistant message in stream order: a signed item is only valid
+/// at the position the model produced it.
+fn assistant_message_blocks(
+    origin: &str,
+    reasoning: String,
+    text: &str,
+    items: Vec<PlacedReasoning>,
+    tool_calls: &[ToolCall],
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    if text.is_empty() && tool_calls.is_empty() {
+        return blocks;
+    }
+    if !reasoning.is_empty() {
+        blocks.push(ContentBlock::Reasoning(Arc::from(reasoning)));
+    }
+    let origin: Arc<str> = Arc::from(origin);
+    let (mut text_at, mut calls_at) = (0, 0);
+    let mut advance = |blocks: &mut Vec<ContentBlock>, text_to: usize, calls_to: usize| {
+        if text_to > text_at {
+            blocks.push(ContentBlock::Text(Arc::from(&text[text_at..text_to])));
+            text_at = text_to;
+        }
+        for call in &tool_calls[calls_at..calls_to.max(calls_at)] {
+            blocks.push(ContentBlock::ToolCall(call.clone()));
+        }
+        calls_at = calls_at.max(calls_to);
+    };
+    for item in items {
+        advance(&mut blocks, item.text_len, item.calls.min(tool_calls.len()));
+        blocks.push(ContentBlock::ReasoningItem {
+            origin: origin.clone(),
+            data: item.data,
+        });
+    }
+    advance(&mut blocks, text.len(), tool_calls.len());
+    blocks
+}
+
 struct StreamedTurn {
     text: String,
     reasoning: String,
+    reasoning_items: Vec<PlacedReasoning>,
     usage: Usage,
     stop: StopReason,
     tool_calls: Vec<ToolCall>,
@@ -1204,6 +1251,7 @@ impl Agent {
             let StreamedTurn {
                 text,
                 reasoning,
+                reasoning_items,
                 usage,
                 stop,
                 tool_calls,
@@ -1237,16 +1285,13 @@ impl Agent {
                 continue;
             }
             let tool_calls = if last_turn { Vec::new() } else { tool_calls };
-            let mut blocks: Vec<ContentBlock> = Vec::new();
-            if !reasoning.is_empty() && (!text.is_empty() || !tool_calls.is_empty()) {
-                blocks.push(ContentBlock::Reasoning(Arc::from(reasoning)));
-            }
-            if !text.is_empty() {
-                blocks.push(ContentBlock::Text(Arc::from(text)));
-            }
-            for call in &tool_calls {
-                blocks.push(ContentBlock::ToolCall(call.clone()));
-            }
+            let blocks = assistant_message_blocks(
+                &self.reasoning_origin(),
+                reasoning,
+                &text,
+                reasoning_items,
+                &tool_calls,
+            );
             let aborted = stop == StopReason::Aborted || cancel.is_cancelled();
             if aborted && !tool_calls.is_empty() {
                 // A cancelled assistant message with tool calls has no results;
@@ -1450,7 +1495,7 @@ impl Agent {
             Some(baseline) => Some(baseline.render()),
             None => Some(effective_system.clone()),
         };
-        let messages = provider_messages(&self.messages);
+        let messages = provider_messages(&self.messages, &self.reasoning_origin());
         let tools = if allow_tools {
             self.request_tool_specs()
         } else {
@@ -1515,6 +1560,7 @@ impl Agent {
 
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut reasoning_items = Vec::new();
         let mut usage = Usage::default();
         let mut stop = StopReason::Stop;
         let mut calls = ToolCallAccumulator::default();
@@ -1559,6 +1605,13 @@ impl Agent {
                         emitted = true;
                         self.emit(AgentEvent::ReasoningDelta { delta });
                     }
+                    Some(Ok(ProviderEvent::ReasoningItem(data))) => {
+                        reasoning_items.push(PlacedReasoning {
+                            text_len: text.len(),
+                            calls: calls.started(),
+                            data,
+                        });
+                    }
                     Some(Ok(ProviderEvent::ToolCallDelta { index, id, name, arguments })) => {
                         emitted = true;
                         calls.push(index, id, name, &arguments);
@@ -1595,11 +1648,17 @@ impl Agent {
         Ok(StreamedTurn {
             text,
             reasoning,
+            reasoning_items,
             usage,
             stop,
             tool_calls,
             steer_interrupt: steer_interrupted,
         })
+    }
+
+    /// Tags opaque reasoning items so that a model or provider switch drops them.
+    fn reasoning_origin(&self) -> String {
+        format!("{}/{}", self.provider.resolved_name(), self.config.model)
     }
 
     /// Builds the ordered, named prompt sections for the current turn.

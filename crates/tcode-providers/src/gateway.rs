@@ -1,7 +1,8 @@
 //! Shared pieces of the gateways that serve several wire protocols behind one
 //! key and base URL.
 
-use tcode_core::{CompletionRequest, ModelInfo, VARIANT_OFF};
+use serde_json::Value;
+use tcode_core::{CompletionRequest, ModelInfo, Usage, VARIANT_OFF};
 
 const EFFORT_NONE: &str = "none";
 
@@ -45,11 +46,28 @@ pub(crate) fn prepare_request(
     }
 }
 
+/// Overrides token counts with the billed ones OpenCode adds to every wire's
+/// usage. They are the only source of cache writes on the OpenAI wires.
+pub(crate) fn apply_billed_tokens(usage: &mut Usage, raw: &Value) {
+    let Some(tokens) = raw.pointer("/opencode/tokens") else {
+        return;
+    };
+    let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = count("cache_read");
+    let cache_write = count("cache_write_5m") + count("cache_write_1h");
+    let input = count("input") + cache_read + cache_write;
+    if input > 0 {
+        usage.input = input;
+        usage.output = count("output");
+        usage.cache_read = cache_read;
+        usage.cache_write = cache_write;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use futures_util::stream::StreamExt;
-    use serde_json::Value;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use tcode_core::{Message, Provider, ProviderEvent};
