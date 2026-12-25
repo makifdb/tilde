@@ -394,7 +394,7 @@ impl BashTool {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
-        command.process_group(0);
+        crate::helpers::detach_from_terminal(&mut command);
         command
     }
 }
@@ -979,7 +979,7 @@ async fn run_shell_foreground_inner(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    process.process_group(0);
+    crate::helpers::detach_from_terminal(&mut process);
     let mut child = process
         .spawn()
         .map_err(|error| format!("cannot run command: {error}"))?;
@@ -1670,7 +1670,8 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
-        // `process_group(0)` makes the child its own group leader.
+        // `detach_from_terminal` makes the child its own session and group
+        // leader, so its pid is the process group id.
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
@@ -1940,6 +1941,36 @@ mod tests {
             "{}",
             output.content
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_child_cannot_open_the_tty() {
+        let tool = BashTool::new(None);
+        let ctx = ToolContext::new(std::env::temp_dir(), &[]).unwrap();
+        let output = tool
+            .execute(
+                &ctx,
+                json!({ "command": "if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi" }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("NO_TTY"), "{}", output.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_shell_cannot_open_the_tty() {
+        let result = run_shell_foreground(
+            &std::env::temp_dir(),
+            "if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.stdout.trim(), "NO_TTY");
     }
 
     #[tokio::test]

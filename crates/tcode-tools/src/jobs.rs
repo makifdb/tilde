@@ -282,7 +282,7 @@ impl JobManager {
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         #[cfg(unix)]
-        process.process_group(0);
+        crate::helpers::detach_from_terminal(&mut process);
         let mut child = process
             .spawn()
             .map_err(|error| format!("cannot start background command: {error}"))?;
@@ -1280,6 +1280,21 @@ mod tests {
             multiline.notice(),
             "background job #3 killed · 31s · cat > /tmp/out <<'EOF'…"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_job_cannot_open_the_tty() {
+        let dir = std::env::temp_dir();
+        let manager = JobManager::new(None);
+        let id = manager
+            .start(
+                &dir,
+                "if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi",
+            )
+            .unwrap();
+        let output = wait_until_exited(&manager, id).await;
+        assert!(output.contains("NO_TTY"), "{output}");
     }
 
     #[tokio::test]

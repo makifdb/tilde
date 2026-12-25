@@ -127,7 +127,7 @@ impl StdioClient {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(unix)]
-        process.process_group(0);
+        crate::helpers::detach_from_terminal(&mut process);
         let mut child = process
             .spawn()
             .map_err(|error| format!("mcp server {name}: spawn failed: {error}"))?;

@@ -184,6 +184,23 @@ pub(crate) fn scrub_child_credentials_builder(command: &mut portable_pty::Comman
     }
 }
 
+/// Starts the child in its own session with no controlling terminal, so a
+/// command that opens `/dev/tty` (sudo, credential prompts) fails instead of
+/// writing over the TUI's alternate screen. The child is also its own process
+/// group leader, which `kill_group` relies on.
+#[cfg(unix)]
+pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
+    // SAFETY: setsid is async-signal-safe and only mutates the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
