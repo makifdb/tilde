@@ -15,10 +15,10 @@ python3 scripts/gen_large_session.py "$SESSION"
 
 echo "== 1M-token session RSS (resume, no compaction) =="
 if [[ "$(uname)" == "Darwin" ]]; then
-  /usr/bin/time -l "$BIN" --resume "$SESSION" --context-window 2000000 -p hello \
+  /usr/bin/time -l "$BIN" --provider mock --resume "$SESSION" --context-window 2000000 -p hello \
     >/dev/null 2>"$TMP/time.txt"
 else
-  /usr/bin/time -v "$BIN" --resume "$SESSION" --context-window 2000000 -p hello \
+  /usr/bin/time -v "$BIN" --provider mock --resume "$SESSION" --context-window 2000000 -p hello \
     >/dev/null 2>"$TMP/time.txt"
 fi
 rg "maximum resident set size|Maximum resident set size" "$TMP/time.txt" || true

@@ -10,6 +10,8 @@ BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 ROOT="$(pwd)"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+# An empty profile keeps the run on the mock provider.
+export XDG_CONFIG_HOME="$TMP/config" XDG_DATA_HOME="$TMP/data"
 
 PASS=0
 FAIL=0

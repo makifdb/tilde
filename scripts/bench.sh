@@ -16,9 +16,9 @@ fi
 
 echo "== print-mode RSS (not TUI idle) =="
 if [[ "$(uname)" == "Darwin" ]]; then
-  /usr/bin/time -l "$BIN" -p hello >/dev/null
+  /usr/bin/time -l "$BIN" --provider mock -p hello >/dev/null
 else
-  /usr/bin/time -v "$BIN" -p hello >/dev/null
+  /usr/bin/time -v "$BIN" --provider mock -p hello >/dev/null
 fi
 
 echo "== PTY first frame / first input =="
