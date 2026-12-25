@@ -8,8 +8,9 @@ case "$MODE" in
   openai) MODEL=${2:-gpt-4o-mini} ;;
   deepseek) MODEL=${2:-deepseek-flash} ;;
   openrouter) MODEL=${2:-openai/gpt-4o-mini} ;;
+  opencode) MODEL=${2:-go/deepseek-v4.1-flash} ;; # uses the key from `tcode auth login`
   *)
-    echo "unknown mode: $MODE (use deterministic, openai, deepseek or openrouter)" >&2
+    echo "unknown mode: $MODE (use deterministic, openai, deepseek, openrouter or opencode)" >&2
     exit 2
     ;;
 esac
@@ -19,6 +20,8 @@ if [[ ! -x "$BIN" ]]; then
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 ROOT="$(pwd)"
+TASKS=${TASKS:-eval/tasks}
+MAX_TURNS=${MAX_TURNS:-16}
 SANDBOX_FLAG=""
 case "${SANDBOX:-}" in
   1) SANDBOX_FLAG="--sandbox" ;;
@@ -57,7 +60,7 @@ FAIL=0
 SKIPPED=0
 TOTAL_START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
 
-for task in eval/tasks/*; do
+for task in "$TASKS"/*; do
   [[ -d "$task" ]] || continue
   NAME="$(basename "$task")"
   if [[ ! -f "$task/task.md" || ! -d "$task/seed" || ! -x "$task/check.sh" ]]; then
@@ -80,10 +83,10 @@ for task in eval/tasks/*; do
       SKIPPED=$((SKIPPED + 1))
       continue
     fi
-    (cd "$TMP" && "$BIN" $SANDBOX_FLAG --replay "$ROOT/$task/replay.jsonl" --yes --max-turns 16 --json ${MAX_COST_FLAG[@]+"${MAX_COST_FLAG[@]}"} -p "$PROMPT" \
+    (cd "$TMP" && "$BIN" $SANDBOX_FLAG --replay "$ROOT/$task/replay.jsonl" --yes --max-turns "$MAX_TURNS" --json ${MAX_COST_FLAG[@]+"${MAX_COST_FLAG[@]}"} -p "$PROMPT" \
       >"$LOG/agent.json" 2>"$LOG/agent.err")
   else
-    (cd "$TMP" && "$BIN" $SANDBOX_FLAG --provider "$MODE" --model "$MODEL" --yes --max-turns 16 --json ${MAX_COST_FLAG[@]+"${MAX_COST_FLAG[@]}"} -p "$PROMPT" \
+    (cd "$TMP" && "$BIN" $SANDBOX_FLAG --provider "$MODE" --model "$MODEL" --yes --max-turns "$MAX_TURNS" --json ${MAX_COST_FLAG[@]+"${MAX_COST_FLAG[@]}"} -p "$PROMPT" \
       >"$LOG/agent.json" 2>"$LOG/agent.err")
   fi
   AGENT_STATUS=$?

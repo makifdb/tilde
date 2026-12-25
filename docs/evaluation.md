@@ -17,10 +17,12 @@ Modes:
 ./scripts/eval_tasks.sh deepseek deepseek-flash       # real DeepSeek model
 ./scripts/eval_tasks.sh openai gpt-4o-mini
 ./scripts/eval_tasks.sh openrouter openai/gpt-4o-mini
+./scripts/eval_tasks.sh opencode                      # key from `tcode auth login`
 ```
 
 Environment controls: `EVAL_JSON=path` (report destination), `BIN=path`,
-`SANDBOX=1`, `MAX_COST_USD=5.0` (passed as `--max-cost-usd`).
+`SANDBOX=1`, `MAX_COST_USD=5.0` (passed as `--max-cost-usd`), `TASKS=dir`,
+`MAX_TURNS=16`.
 
 Gate a report:
 
@@ -30,6 +32,21 @@ python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --min-pass-rate 
 
 The gate verifies pass rate, task count, per-task metric presence and the cost
 cap.
+
+### Hard tasks
+
+The 50 tasks are small enough that current models pass nearly all of them. `eval/hard/` has
+8 tasks in the same format that need more care: sibling bugs, concurrency, crash safety, a
+written spec, compatibility with old data, and leaving unrelated code alone.
+
+```sh
+TASKS=eval/hard ./scripts/eval_tasks.sh deterministic
+TASKS=eval/hard MAX_TURNS=60 ./scripts/eval_tasks.sh deepseek deepseek-flash
+```
+
+`check.sh` copies the tests in `hidden/` into the workspace after the agent has finished.
+`replay.jsonl` holds a reference solution, so the deterministic run proves that each task can
+be solved. A new task must also fail its check on the untouched `seed/`.
 
 ## Multi-agent eval
 

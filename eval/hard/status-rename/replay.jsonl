@@ -1,0 +1,28 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\": \"README.md\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"read","arguments":"{\"path\": \"src/status.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_3","name":"read","arguments":"{\"path\": \"src/store.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_4","name":"read","arguments":"{\"path\": \"src/webhook.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_5","name":"read","arguments":"{\"path\": \"src/cli.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_6","name":"read","arguments":"{\"path\": \"test/cli.test.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_7","name":"write","arguments":"{\"path\": \"README.md\", \"content\": \"# tasks\\n\\n    node src/cli.js state.json                 list all tasks\\n    node src/cli.js state.json finished        list tasks with a status\\n    node src/cli.js state.json --complete ID   mark a task as finished\\n\\nA task is `queued`, `running` or `finished`. State files live in user projects and are\\nkept across upgrades; the old name `done` is still read.\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_8","name":"write","arguments":"{\"path\": \"src/status.js\", \"content\": \"export const STATUSES = [\\\"queued\\\", \\\"running\\\", \\\"finished\\\"];\\n\\nexport const LABELS = { queued: \\\"Queued\\\", running: \\\"Running\\\", finished: \\\"Finished\\\" };\\n\\nexport const isOver = (task) => task.status === \\\"finished\\\";\\n\\n/** `finished` was called `done` in older state files and scripts. */\\nexport const currentName = (status) => (status === \\\"done\\\" ? \\\"finished\\\" : status);\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_9","name":"write","arguments":"{\"path\": \"src/store.js\", \"content\": \"import { readFileSync, writeFileSync } from \\\"node:fs\\\";\\nimport { STATUSES, currentName } from \\\"./status.js\\\";\\n\\nexport function load(path) {\\n  const { tasks } = JSON.parse(readFileSync(path, \\\"utf8\\\"));\\n  for (const task of tasks) {\\n    task.status = currentName(task.status);\\n    if (!STATUSES.includes(task.status)) throw new Error(`unknown status: ${task.status}`);\\n  }\\n  return tasks;\\n}\\n\\nexport function save(path, tasks) {\\n  writeFileSync(path, `${JSON.stringify({ tasks }, null, 2)}\\\\n`);\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_10","name":"write","arguments":"{\"path\": \"src/webhook.js\", \"content\": \"/**\\n * Body of the webhook call. Other people's servers read it: `state` is one of `queued`,\\n * `running`, `done`, and has been since v1.\\n */\\nexport function webhookBody(task) {\\n  return JSON.stringify({ id: task.id, state: task.status === \\\"finished\\\" ? \\\"done\\\" : task.status, v: 1 });\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_11","name":"write","arguments":"{\"path\": \"src/cli.js\", \"content\": \"import { LABELS, STATUSES, currentName, isOver } from \\\"./status.js\\\";\\nimport { load, save } from \\\"./store.js\\\";\\nimport { webhookBody } from \\\"./webhook.js\\\";\\n\\nconst [path, argument, id] = process.argv.slice(2);\\nconst command = currentName(argument);\\nconst tasks = load(path);\\n\\nif (command === \\\"--complete\\\") {\\n  const task = tasks.find((entry) => entry.id === id);\\n  if (!task) {\\n    console.error(`no task ${id}`);\\n    process.exit(1);\\n  }\\n  task.status = \\\"finished\\\";\\n  save(path, tasks);\\n  console.log(webhookBody(task));\\n} else {\\n  if (command && !STATUSES.includes(command)) {\\n    console.error(`status must be one of: ${STATUSES.join(\\\", \\\")}`);\\n    process.exit(2);\\n  }\\n  for (const task of tasks) {\\n    if (!command || task.status === command) console.log(`${task.id} ${LABELS[task.status]}: ${task.title}`);\\n  }\\n  console.log(`${tasks.filter(isOver).length}/${tasks.length} finished`);\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_12","name":"write","arguments":"{\"path\": \"test/cli.test.js\", \"content\": \"import assert from \\\"node:assert\\\";\\nimport { spawnSync } from \\\"node:child_process\\\";\\nimport { mkdtempSync, writeFileSync } from \\\"node:fs\\\";\\nimport { tmpdir } from \\\"node:os\\\";\\nimport { join } from \\\"node:path\\\";\\nimport { test } from \\\"node:test\\\";\\n\\ntest(\\\"lists tasks\\\", () => {\\n  const path = join(mkdtempSync(join(tmpdir(), \\\"tasks-\\\")), \\\"state.json\\\");\\n  const tasks = [\\n    { id: \\\"a\\\", title: \\\"Get it done\\\", status: \\\"done\\\" },\\n    { id: \\\"b\\\", title: \\\"Ship\\\", status: \\\"queued\\\" },\\n  ];\\n  writeFileSync(path, JSON.stringify({ tasks }));\\n  const { stdout } = spawnSync(\\\"node\\\", [\\\"src/cli.js\\\", path], { encoding: \\\"utf8\\\" });\\n  assert.strictEqual(stdout, \\\"a Finished: Get it done\\\\nb Queued: Ship\\\\n1/2 finished\\\\n\\\");\\n});\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_13","name":"bash","arguments":"{\"command\": \"node --test\", \"timeout_ms\": 120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"Renamed to finished. Old state files and the done filter still work, and the webhook still sends done."}
+{"Done":{"stop":"stop"}}

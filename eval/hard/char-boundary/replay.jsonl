@@ -1,0 +1,16 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\": \"src/title.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"read","arguments":"{\"path\": \"src/preview.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_3","name":"read","arguments":"{\"path\": \"src/status.rs\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_4","name":"write","arguments":"{\"path\": \"src/title.rs\", \"content\": \"/// Longest title in the session list, in bytes. The index file has fixed-width rows.\\npub const MAX_TITLE: usize = 24;\\n\\n/// The first line of a prompt, cut to at most `MAX_TITLE` bytes.\\npub fn session_title(prompt: &str) -> &str {\\n    let line = prompt.lines().next().unwrap_or(\\\"\\\").trim();\\n    &line[..line.floor_char_boundary(MAX_TITLE)]\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_5","name":"write","arguments":"{\"path\": \"src/preview.rs\", \"content\": \"const MARK: &str = \\\"[...]\\\";\\n\\n/// Keeps the start and the end of `output` and replaces the middle with `[...]`, so the\\n/// result is at most `max` bytes. `max` is at least the length of the mark.\\npub fn preview(output: &str, max: usize) -> String {\\n    if output.len() <= max {\\n        return output.to_string();\\n    }\\n    let room = max - MARK.len();\\n    let head = output.floor_char_boundary(room / 2);\\n    let tail = output.ceil_char_boundary(output.len() - (room - head));\\n    format!(\\\"{}{MARK}{}\\\", &output[..head], &output[tail..])\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_6","name":"write","arguments":"{\"path\": \"src/status.rs\", \"content\": \"/// Joins the parts with ` | ` and drops what does not fit into `width` bytes.\\npub fn status_line(parts: &[&str], width: usize) -> String {\\n    let mut line = String::new();\\n    for part in parts.iter().filter(|part| !part.is_empty()) {\\n        if !line.is_empty() {\\n            line.push_str(\\\" | \\\");\\n        }\\n        line.push_str(part);\\n    }\\n    line.truncate(line.floor_char_boundary(width));\\n    line\\n}\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_7","name":"bash","arguments":"{\"command\": \"cargo test --quiet\", \"timeout_ms\": 120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"Title, preview and status line now cut at character boundaries."}
+{"Done":{"stop":"stop"}}

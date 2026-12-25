@@ -1,0 +1,6 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\": \"src/config.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"read","arguments":"{\"path\": \"src/backoff.js\"}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"`Number.parseInt(value, 10)` in src/config.js stops at the underscore, so `2_000` becomes 2 and every delay is capped at 2 ms."}
+{"Done":{"stop":"stop"}}

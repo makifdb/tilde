@@ -90,6 +90,7 @@ crates/             workspace crates (see docs/architecture.md)
 docs/               reference documentation
 scripts/            install, smoke tests, evals and benchmarks
 eval/tasks/         50 tasks: seed, check and deterministic replay
+eval/hard/          8 harder tasks with hidden tests
 eval/multi_agent/   real-model subagent scenarios
 fixtures/           recorded provider streams and mock servers
 bench/              evaluation reports

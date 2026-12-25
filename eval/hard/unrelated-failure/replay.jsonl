@@ -1,0 +1,10 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\": \"README.md\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"read","arguments":"{\"path\": \"usage/cost.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_3","name":"write","arguments":"{\"path\": \"usage/cost.py\", \"content\": \"from decimal import ROUND_HALF_UP, Decimal\\n\\nfrom usage.prices import PRICES\\n\\n\\ndef request_cents(request):\\n    \\\"\\\"\\\"Exact cost of one request in cents.\\\"\\\"\\\"\\n    price = PRICES[request[\\\"model\\\"]]\\n    dollars = request[\\\"input\\\"] * Decimal(price[\\\"input\\\"]) + request[\\\"output\\\"] * Decimal(price[\\\"output\\\"])\\n    return dollars * 100 / 1_000_000\\n\\n\\ndef invoice(requests):\\n    \\\"\\\"\\\"Cents per model, and the total under the key `total`.\\\"\\\"\\\"\\n    exact = {}\\n    for request in requests:\\n        model = request[\\\"model\\\"]\\n        exact[model] = exact.get(model, 0) + request_cents(request)\\n    lines = {\\n        model: int(cents.quantize(Decimal(1), rounding=ROUND_HALF_UP)) for model, cents in exact.items()\\n    }\\n    lines[\\\"total\\\"] = sum(lines.values())\\n    return lines\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_4","name":"bash","arguments":"{\"command\": \"python3 -m unittest discover -s tests -t .\", \"timeout_ms\": 120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"Costs are now summed exactly and rounded once per model. test_past_midnight in tests/test_window.py also fails: window_end does not move to the next day. I left it alone."}
+{"Done":{"stop":"stop"}}

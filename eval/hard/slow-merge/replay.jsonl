@@ -1,0 +1,8 @@
+{"ToolCallDelta":{"index":0,"id":"call_1","name":"read","arguments":"{\"path\": \"merge.py\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_2","name":"write","arguments":"{\"path\": \"merge.py\", \"content\": \"def _key(value):\\n    \\\"\\\"\\\"A hashable key that is the same for equal values. Different values may share one.\\\"\\\"\\\"\\n    if isinstance(value, dict):\\n        return \\\"dict\\\", frozenset((key, _key(item)) for key, item in value.items())\\n    if isinstance(value, (list, tuple)):\\n        kind = \\\"list\\\" if isinstance(value, list) else \\\"tuple\\\"\\n        return kind, tuple(_key(item) for item in value)\\n    try:\\n        hash(value)\\n    except TypeError:\\n        return \\\"unhashable\\\"\\n    return value\\n\\n\\ndef merge_events(streams):\\n    \\\"\\\"\\\"Merges event streams into one list ordered by time.\\n\\n    An event that equals an earlier one is dropped. Events with the same time keep the order\\n    of the streams, then their order inside the stream. The inputs are not modified.\\n    \\\"\\\"\\\"\\n    merged = []\\n    seen = {}\\n    for stream in streams:\\n        for event in stream:\\n            similar = seen.setdefault(_key(event), [])\\n            if event not in similar:\\n                similar.append(event)\\n                merged.append(event)\\n    merged.sort(key=lambda event: event[\\\"time\\\"])\\n    return merged\\n\"}"}}
+{"Done":{"stop":"stop"}}
+{"ToolCallDelta":{"index":0,"id":"call_3","name":"bash","arguments":"{\"command\": \"python3 -m unittest test_merge\", \"timeout_ms\": 120000}"}}
+{"Done":{"stop":"stop"}}
+{"Text":"merge_events now finds duplicates by key and sorts once."}
+{"Done":{"stop":"stop"}}
