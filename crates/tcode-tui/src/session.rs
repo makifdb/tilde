@@ -399,10 +399,7 @@ impl App {
                     style: theme::accent(),
                     wrap: false,
                 });
-                self.history_exhausted = true;
-                self.history_request = None;
-                self.history_end_index = self.history_total;
-                self.sync_history_placeholder();
+                self.history.stop_paging();
                 self.state = "running";
                 self.dirty = true;
             }
@@ -497,11 +494,13 @@ impl App {
                 messages,
             } => self.apply_history_page(
                 request_id,
-                start_index,
-                end_index,
-                total,
-                has_more,
-                messages,
+                HistoryPage {
+                    start_index,
+                    end_index,
+                    total,
+                    has_more,
+                    messages: &messages,
+                },
             ),
             AgentEvent::SessionTitle { title, auto } => {
                 self.session_title = Some(title.clone());
@@ -535,18 +534,9 @@ impl App {
             }
         }
         self.live_reasoning.clear();
-        self.cells.clear();
+        self.history.clear();
         self.live_cells.clear();
-        self.placeholder_cells.clear();
-        self.transcript_cache.reset();
         self.live_cache.reset();
-        self.placeholder_cache.reset();
-        self.history_chunks.clear();
-        self.history_start_index = 0;
-        self.history_end_index = 0;
-        self.history_total = 0;
-        self.history_exhausted = true;
-        self.history_request = None;
         self.pending.clear();
         self.last_committed_blank = None;
         self.live.clear();
@@ -607,28 +597,11 @@ impl App {
         start_index: usize,
         total_messages: usize,
     ) {
-        let cell_count = visible_cells.len();
         self.last_committed_blank = visible_cells.last().map(cell_ends_blank);
-        self.cells = visible_cells;
         self.live_cells.clear();
-        self.placeholder_cells.clear();
-        self.transcript_cache.reset();
         self.live_cache.reset();
-        self.placeholder_cache.reset();
-        self.history_chunks.clear();
-        if start_index < total_messages || cell_count > 0 {
-            self.history_chunks.push_back(HistoryChunk {
-                start_index,
-                end_index: total_messages,
-                cell_count,
-                last_used: self.frame_tick,
-            });
-        }
-        self.history_start_index = start_index;
-        self.history_end_index = total_messages;
-        self.history_total = total_messages;
-        self.history_exhausted = start_index == 0;
-        self.history_request = None;
+        self.history
+            .install(visible_cells, start_index, total_messages, total_messages);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,314 +631,71 @@ impl App {
         self.dirty = true;
     }
 
-    pub(crate) fn apply_history_page(
-        &mut self,
-        request_id: u64,
-        start_index: usize,
-        end_index: usize,
-        total: usize,
-        has_more: bool,
-        messages: Vec<Message>,
-    ) {
-        if self.history_request != Some(request_id) {
-            return;
-        }
-        self.history_request = None;
-        if end_index == self.history_start_index {
-            if start_index >= self.history_start_index {
-                self.history_exhausted = true;
-                return;
-            }
-            let mut page_cells =
-                history_cells_from_messages(&messages, &self.provider, &self.model);
-            let added = page_cells.len();
-            if added > 0 {
-                page_cells.append(&mut self.cells);
-                self.cells = page_cells;
-                if !self.transcript_cache.prepend(added) {
-                    self.transcript_cache.reset();
-                }
-            }
-            self.history_chunks.push_front(HistoryChunk {
-                start_index,
-                end_index,
-                cell_count: added,
-                last_used: self.frame_tick,
-            });
-            self.history_start_index = start_index;
-            self.history_exhausted = !has_more || start_index == 0;
+    pub(crate) fn apply_history_page(&mut self, request_id: u64, page: HistoryPage<'_>) {
+        let (provider, model) = (&self.provider, &self.model);
+        if self.history.apply_page(request_id, page, |messages| {
+            history_cells_from_messages(messages, provider, model)
+        }) {
             self.dirty = true;
-            return;
         }
-        if end_index > self.history_end_index
-            && end_index <= self.history_total
-            && self.history_end_index < self.history_total
-        {
-            let skip = self
-                .history_end_index
-                .saturating_sub(start_index)
-                .min(messages.len());
-            let page_cells =
-                history_cells_from_messages(&messages[skip..], &self.provider, &self.model);
-            let added = page_cells.len();
-            if added > 0 {
-                self.cells.extend(page_cells);
-            }
-            let old_end = self.history_end_index;
-            self.history_chunks.push_back(HistoryChunk {
-                start_index: old_end,
-                end_index,
-                cell_count: added,
-                last_used: self.frame_tick,
-            });
-            self.history_end_index = end_index;
-            self.sync_history_placeholder();
-            self.dirty = true;
-            return;
-        }
-        // The host clamped or the session changed under an old request.
-        self.history_exhausted = !has_more || total == 0;
-        self.dirty = true;
+    }
+
+    /// A modal or approval card covers the transcript, so scrolling behind it
+    /// must not load pages.
+    fn transcript_covered(&self) -> bool {
+        self.auth_modal.is_some()
+            || !self.pending_approvals.is_empty()
+            || self.tasks_modal.is_some()
+            || self.usage_modal.is_some()
+            || self.btw_modal.is_some()
+            || self.shell_modal.is_some()
+            || self.palette.is_some()
     }
 
     pub(crate) fn maybe_request_history(&mut self, near_top: bool) {
-        if !near_top
-            || self.history_exhausted
-            || self.history_request.is_some()
-            || self.history_start_index == 0
-        {
+        if !near_top || self.transcript_covered() {
             return;
         }
-        if self.auth_modal.is_some()
-            || !self.pending_approvals.is_empty()
-            || self.tasks_modal.is_some()
-            || self.usage_modal.is_some()
-            || self.btw_modal.is_some()
-            || self.shell_modal.is_some()
-            || self.palette.is_some()
-        {
-            return;
+        if let Some((request_id, end_index)) = self.history.begin_older_request() {
+            self.handle
+                .history_page(request_id, end_index, HISTORY_PAGE_MESSAGES);
         }
-        self.history_request_seq = self.history_request_seq.wrapping_add(1);
-        let request_id = if self.history_request_seq == 0 {
-            self.history_request_seq = 1;
-            1
-        } else {
-            self.history_request_seq
-        };
-        self.history_request = Some(request_id);
-        self.handle
-            .history_page(request_id, self.history_start_index, HISTORY_PAGE_MESSAGES);
     }
 
     pub(crate) fn maybe_request_newer_history(&mut self, placeholder_visible: bool) {
-        if !placeholder_visible
-            || self.history_request.is_some()
-            || self.history_end_index >= self.history_total
-        {
+        if !placeholder_visible || self.transcript_covered() {
             return;
         }
-        if self.auth_modal.is_some()
-            || !self.pending_approvals.is_empty()
-            || self.tasks_modal.is_some()
-            || self.usage_modal.is_some()
-            || self.btw_modal.is_some()
-            || self.shell_modal.is_some()
-            || self.palette.is_some()
-        {
-            return;
+        if let Some((request_id, end_index)) = self.history.begin_newer_request() {
+            self.handle
+                .history_page(request_id, end_index, HISTORY_PAGE_MESSAGES);
         }
-        let end_index = self
-            .history_end_index
-            .saturating_add(HISTORY_PAGE_MESSAGES)
-            .min(self.history_total);
-        if end_index <= self.history_end_index {
-            return;
-        }
-        self.history_request_seq = self.history_request_seq.wrapping_add(1);
-        let request_id = if self.history_request_seq == 0 {
-            self.history_request_seq = 1;
-            1
-        } else {
-            self.history_request_seq
-        };
-        self.history_request = Some(request_id);
-        self.handle
-            .history_page(request_id, end_index, HISTORY_PAGE_MESSAGES);
-    }
-
-    pub(crate) fn sync_history_placeholder(&mut self) {
-        let gap = self.history_end_index < self.history_total;
-        if gap {
-            if self.placeholder_cells.is_empty() {
-                self.placeholder_cells.push(TranscriptCell::Notice {
-                    text: "… loading newer history …".to_string(),
-                    style: theme::muted(),
-                    wrap: false,
-                });
-                self.placeholder_cache.reset();
-            }
-        } else if !self.placeholder_cells.is_empty() {
-            self.placeholder_cells.clear();
-            self.placeholder_cache.reset();
-        }
-    }
-
-    pub(crate) fn touch_visible_history(&mut self, visible: &[(usize, u64, u64)]) {
-        let Some((visible_min, visible_max)) = visible
-            .iter()
-            .find(|(stream, _, _)| *stream == 0)
-            .map(|(_, min, max)| (*min, *max))
-        else {
-            return;
-        };
-        let base = self.transcript_cache.base_id();
-        let mut position = 0usize;
-        for chunk in &mut self.history_chunks {
-            let count = chunk.cell_count as u64;
-            if count > 0 {
-                let start = base + position as u64;
-                let end = start + count - 1;
-                if start <= visible_max && end >= visible_min {
-                    chunk.last_used = self.frame_tick;
-                }
-            }
-            position += chunk.cell_count;
-        }
-    }
-
-    pub(crate) fn enforce_history_budget(&mut self, visible: &[(usize, u64, u64)]) -> bool {
-        self.touch_visible_history(visible);
-        let visible_history = visible
-            .iter()
-            .find(|(stream, _, _)| *stream == 0)
-            .map(|(_, min, max)| (*min, *max));
-        let mut changed = false;
-        loop {
-            if self.history_chunks.len() <= 1 {
-                break;
-            }
-            let over_chunks = self.history_chunks.len() > MAX_LOADED_HISTORY_CHUNKS;
-            let over_cells = self.cells.len() > MAX_LOADED_HISTORY_CELLS;
-            if !over_chunks && !over_cells {
-                break;
-            }
-            let base = self.transcript_cache.base_id();
-            let front = *self.history_chunks.front().expect("checked non-empty");
-            let back = *self.history_chunks.back().expect("checked non-empty");
-            let front_visible =
-                Self::chunk_intersects_visible(base, front.cell_count, visible_history);
-            let back_start = base + (self.cells.len().saturating_sub(back.cell_count)) as u64;
-            let back_visible =
-                Self::chunk_intersects_visible(back_start, back.cell_count, visible_history);
-            let can_front = !front_visible;
-            let can_back = !back_visible;
-            if !can_front && !can_back {
-                break;
-            }
-            let evict_back = match (visible_history, can_front, can_back) {
-                (None, _, _) => false,
-                (_, true, true) => back.last_used <= front.last_used,
-                (_, false, true) => true,
-                (_, true, false) => false,
-                _ => break,
-            };
-            if evict_back {
-                let chunk = self.history_chunks.pop_back().expect("checked non-empty");
-                let new_len = self.cells.len().saturating_sub(chunk.cell_count);
-                self.cells.truncate(new_len);
-                self.transcript_cache.truncate_back(new_len);
-                self.history_end_index = chunk.start_index;
-                self.sync_history_placeholder();
-            } else {
-                let chunk = self.history_chunks.pop_front().expect("checked non-empty");
-                self.cells.drain(..chunk.cell_count);
-                self.transcript_cache.drain_front(chunk.cell_count);
-                self.history_start_index = chunk.end_index;
-                if self.history_start_index > 0 {
-                    self.history_exhausted = false;
-                }
-            }
-            changed = true;
-        }
-        changed
-    }
-
-    pub(crate) fn chunk_intersects_visible(
-        start: u64,
-        count: usize,
-        visible: Option<(u64, u64)>,
-    ) -> bool {
-        if count == 0 {
-            return false;
-        }
-        let Some((visible_min, visible_max)) = visible else {
-            return false;
-        };
-        let end = start.saturating_add(count as u64 - 1);
-        start <= visible_max && end >= visible_min
     }
 
     pub(crate) fn maybe_request_btw_history(&mut self, id: u64, near_top: bool) {
-        let Some(modal) = self.btw_modal.as_ref() else {
+        let Some(modal) = self.btw_modal.as_mut().filter(|modal| modal.id == id) else {
             return;
         };
-        if modal.id != id
-            || !near_top
-            || modal.history_exhausted
-            || modal.history_request.is_some()
-            || modal.history_start_index == 0
-        {
+        if !near_top {
             return;
         }
-        let (request_id, end_index) = {
-            let modal = self.btw_modal.as_mut().expect("checked above");
-            modal.history_request_seq = modal.history_request_seq.wrapping_add(1);
-            let request_id = if modal.history_request_seq == 0 {
-                modal.history_request_seq = 1;
-                1
-            } else {
-                modal.history_request_seq
-            };
-            modal.history_request = Some(request_id);
-            (request_id, modal.history_start_index)
-        };
-        self.handle
-            .btw_history_page(id, request_id, end_index, HISTORY_PAGE_MESSAGES);
+        if let Some((request_id, end_index)) = modal.history.begin_older_request() {
+            self.handle
+                .btw_history_page(id, request_id, end_index, HISTORY_PAGE_MESSAGES);
+        }
     }
 
     pub(crate) fn maybe_request_btw_newer_history(&mut self, id: u64, placeholder_visible: bool) {
-        let Some(modal) = self.btw_modal.as_ref() else {
+        let Some(modal) = self.btw_modal.as_mut().filter(|modal| modal.id == id) else {
             return;
         };
-        if modal.id != id
-            || !placeholder_visible
-            || modal.history_request.is_some()
-            || modal.history_end_index >= modal.history_total
-        {
+        if !placeholder_visible {
             return;
         }
-        let end_index = modal
-            .history_end_index
-            .saturating_add(HISTORY_PAGE_MESSAGES)
-            .min(modal.history_total);
-        if end_index <= modal.history_end_index {
-            return;
+        if let Some((request_id, end_index)) = modal.history.begin_newer_request() {
+            self.handle
+                .btw_history_page(id, request_id, end_index, HISTORY_PAGE_MESSAGES);
         }
-        let request_id = {
-            let modal = self.btw_modal.as_mut().expect("checked above");
-            modal.history_request_seq = modal.history_request_seq.wrapping_add(1);
-            let request_id = if modal.history_request_seq == 0 {
-                modal.history_request_seq = 1;
-                1
-            } else {
-                modal.history_request_seq
-            };
-            modal.history_request = Some(request_id);
-            request_id
-        };
-        self.handle
-            .btw_history_page(id, request_id, end_index, HISTORY_PAGE_MESSAGES);
     }
 
     pub(crate) fn search_transcript(&self, query: &str) -> String {
@@ -993,7 +723,7 @@ impl App {
                 }
             }
         };
-        scan(&self.cells, "history");
+        scan(&self.history.cells, "history");
         scan(&self.live_cells, "live");
         scan(&self.pending, "pending");
         let mut result = format!(

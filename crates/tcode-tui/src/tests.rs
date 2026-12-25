@@ -334,7 +334,7 @@ fn last_notice_text(app: &App) -> Option<String> {
             TranscriptCell::Group(inner) => from_cells(inner),
             _ => None,
         })
-        .or_else(|| from_cells(&app.cells))
+        .or_else(|| from_cells(&app.history.cells))
         .or_else(|| from_cells(&app.live_cells))
 }
 

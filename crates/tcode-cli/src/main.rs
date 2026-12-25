@@ -41,6 +41,7 @@ mod provider_setup;
 mod run;
 mod setup;
 mod subcommands;
+mod tui_mode;
 use approvers::*;
 use args::*;
 use print_mode::*;
@@ -48,6 +49,7 @@ use provider_setup::*;
 use run::*;
 use setup::*;
 use subcommands::*;
+use tui_mode::*;
 
 const MOCK_RESPONSE: &str = "Hello from the mock provider. Phase 0 loop is alive.";
 

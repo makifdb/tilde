@@ -64,6 +64,7 @@ use unicode_width::UnicodeWidthStr;
 mod catalog;
 mod diff;
 mod highlight;
+mod history_window;
 pub mod markdown;
 mod notify;
 mod theme;
@@ -110,6 +111,7 @@ use btw::*;
 use commands::*;
 use composer::*;
 use git::*;
+use history_window::*;
 use keymap::*;
 use modals::*;
 use palette::*;
@@ -485,16 +487,11 @@ struct App {
     btw_body_area: Rect,
     btw_screen_rows: Vec<String>,
     pending: Vec<TranscriptCell>,
-    /// Session-message-derived transcript cells for the loaded history window.
-    cells: Vec<TranscriptCell>,
+    /// Loaded window of session history.
+    history: HistoryWindow,
     /// Live turns, tool activity, and local notices that follow session history.
     live_cells: Vec<TranscriptCell>,
-    /// One-row notice shown between history and live cells while newer history
-    /// pages are evicted and awaiting reload.
-    placeholder_cells: Vec<TranscriptCell>,
-    transcript_cache: CellChunkCache,
     live_cache: CellChunkCache,
-    placeholder_cache: CellChunkCache,
     transcript_scroll: TranscriptScroll,
     /// Tail revision held while the reader is anchored inside a streaming block.
     tail_hold: Option<TailHold>,
@@ -505,14 +502,6 @@ struct App {
     /// Cells that receive a finalized live message, so the tail anchor can be
     /// rewritten onto them once they are flushed.
     pending_live_commit: Option<PendingLiveCommit>,
-    history_chunks: VecDeque<HistoryChunk>,
-    history_start_index: usize,
-    history_end_index: usize,
-    history_total: usize,
-    history_exhausted: bool,
-    history_request: Option<u64>,
-    history_request_seq: u64,
-    frame_tick: u64,
     expanded_tools: bool,
     tool_verbosity: ToolVerbosity,
     tool_entries: Vec<ToolEntry>,
@@ -971,26 +960,15 @@ impl App {
             btw_body_area: Rect::new(0, 0, 0, 0),
             btw_screen_rows: Vec::new(),
             pending: Vec::new(),
-            cells: Vec::new(),
+            history: HistoryWindow::new(),
             live_cells: Vec::new(),
-            placeholder_cells: Vec::new(),
-            transcript_cache: CellChunkCache::new(),
             live_cache: CellChunkCache::new(),
-            placeholder_cache: CellChunkCache::new(),
             transcript_scroll: TranscriptScroll::new(),
             tail_hold: None,
             live_tail_cache: None,
             live_revision: 0,
             scroll_unseen: false,
             pending_live_commit: None,
-            history_chunks: VecDeque::new(),
-            history_start_index: 0,
-            history_end_index: 0,
-            history_total: 0,
-            history_exhausted: true,
-            history_request: None,
-            history_request_seq: 0,
-            frame_tick: 0,
             expanded_tools: false,
             tool_verbosity: ToolVerbosity::Quiet,
             tool_entries: Vec::new(),

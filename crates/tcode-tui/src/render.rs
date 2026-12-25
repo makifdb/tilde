@@ -578,7 +578,7 @@ impl App {
 
     pub(crate) fn draw(&mut self, terminal: &mut Term) -> io::Result<()> {
         self.dirty = false;
-        self.frame_tick = self.frame_tick.wrapping_add(1);
+        self.history.frame_tick = self.history.frame_tick.wrapping_add(1);
         let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
         let result = terminal.draw(|frame| self.render_frame(frame));
         let _ = execute!(io::stdout(), EndSynchronizedUpdate);
@@ -678,8 +678,11 @@ impl App {
                 .map(|part| (Rc::clone(&part.lines), part.connect_auto));
             let viewport = {
                 let sections = vec![
-                    CellSection::new(&self.cells, &mut self.transcript_cache),
-                    CellSection::new(&self.placeholder_cells, &mut self.placeholder_cache),
+                    CellSection::new(&self.history.cells, &mut self.history.cache),
+                    CellSection::new(
+                        &self.history.placeholder_cells,
+                        &mut self.history.placeholder_cache,
+                    ),
                     CellSection::new(&self.live_cells, &mut self.live_cache),
                 ];
                 let mut sequence = TranscriptSequence::new(config, sections, tail);
@@ -726,7 +729,7 @@ impl App {
             let placeholder_visible = visible_cell_ranges
                 .iter()
                 .any(|(stream, _, _)| *stream == 1);
-            if self.enforce_history_budget(&visible_cell_ranges) {
+            if self.history.enforce_budget(&visible_cell_ranges) {
                 self.dirty = true;
             }
             self.maybe_request_history(near_top);

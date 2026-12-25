@@ -157,56 +157,10 @@ impl Tool for BashTool {
             return Err(ToolError::Message("command must not be empty".to_string()));
         }
         if args.background {
-            let Some(jobs) = &self.jobs else {
-                return Err(ToolError::Message(
-                    "background jobs are not enabled".to_string(),
-                ));
-            };
-            let id = jobs
-                .start_with_owner(ctx.cwd(), &args.command, Some(ctx.agent_name().to_string()))
-                .map_err(ToolError::Message)?;
-            return Ok(ToolOutput::new(
-                format!("started background job {id}\ncommand: {}", args.command),
-                format!("bash background #{id}"),
-            )
-            .with_ui(ToolUi::Job {
-                id: Some(id),
-                status: "started".to_string(),
-            }));
+            return self.start_background(ctx, &args.command);
         }
-        let timeout_ms = match args.timeout_ms {
-            Some(ms) if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) => {
-                let hint = if self.jobs.is_some() {
-                    " Use background: true for longer commands."
-                } else {
-                    ""
-                };
-                return Err(ToolError::Message(format!(
-                    "timeout_ms must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}; got {ms}.{hint}"
-                )));
-            }
-            Some(ms) => ms,
-            None => 30_000,
-        };
-        let timeout = Duration::from_millis(timeout_ms);
-
-        let (shell, shell_args) = shell_invocation(&args.command);
-        let (program, shell_args) = if let Some(sandbox) = &self.sandbox {
-            sandbox.wrap(&shell, &shell_args)
-        } else {
-            (shell, shell_args)
-        };
-        let mut command = Command::new(program);
-        crate::helpers::scrub_child_credentials(&mut command);
-        command.args(shell_args);
-        command
-            .current_dir(ctx.cwd())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+        let timeout = self.timeout(args.timeout_ms)?;
+        let mut command = self.command(ctx, &args.command);
 
         let started = std::time::Instant::now();
         let mut child = command
@@ -367,91 +321,155 @@ impl Tool for BashTool {
             .map(|capture| capture.finish())
             .unwrap_or_default();
         if timed_out {
-            let out = lossy(&stdout);
-            let err = lossy(&stderr);
-            let mut raw = format!(
-                "exit_code: 124\ncommand timed out after {} ms{}\n",
-                timeout.as_millis(),
-                promotion_note
-                    .as_deref()
-                    .map(|note| format!(" (not promoted to background: {note})"))
-                    .unwrap_or_default()
-            );
-            if !out.is_empty() {
-                raw.push_str("stdout:\n");
-                raw.push_str(&out);
-                if !raw.ends_with('\n') {
-                    raw.push('\n');
-                }
-            }
-            if !err.is_empty() {
-                raw.push_str("stderr:\n");
-                raw.push_str(&err);
-                if !raw.ends_with('\n') {
-                    raw.push('\n');
-                }
-            }
-            return Ok(ToolOutput::error(
-                raw,
-                format!("bash timeout ({} ms)", timeout.as_millis()),
-            )
-            .with_ui(ToolUi::Bash {
-                command: args.command.clone(),
-                exit_code: Some(124),
-            }));
+            return Ok(timeout_output(
+                &args.command,
+                timeout,
+                promotion_note.as_deref(),
+                &lossy(&stdout),
+                &lossy(&stderr),
+            ));
         }
         let status = exit_status
             .ok_or_else(|| ToolError::Message("bash exit status missing".to_string()))?;
-        let code = exit_code(&status);
-        let stdout_raw = lossy(&stdout);
-        let stderr_raw = lossy(&stderr);
-        let minimized = minimize_command(&args.command, &stdout_raw, &stderr_raw);
-        let format_content = |out: &str, err: &str| {
-            let mut content = format!("exit_code: {code}\n");
-            if !out.is_empty() {
-                content.push_str("stdout:\n");
-                content.push_str(out);
-                if !content.ends_with('\n') {
-                    content.push('\n');
-                }
-            }
-            if !err.is_empty() {
-                content.push_str("stderr:\n");
-                content.push_str(err);
-                if !content.ends_with('\n') {
-                    content.push('\n');
-                }
-            }
-            content
+        Ok(exit_output(
+            &args.command,
+            &status,
+            abandoned_output,
+            &lossy(&stdout),
+            &lossy(&stderr),
+        ))
+    }
+}
+
+impl BashTool {
+    fn start_background(&self, ctx: &ToolContext, command: &str) -> Result<ToolOutput, ToolError> {
+        let Some(jobs) = &self.jobs else {
+            return Err(ToolError::Message(
+                "background jobs are not enabled".to_string(),
+            ));
         };
-        let mut content = format_content(&minimized.stdout, &minimized.stderr);
-        if let Some(hint) = shell_file_edit_hint(&args.command) {
-            content.push_str(hint);
+        let id = jobs
+            .start_with_owner(ctx.cwd(), command, Some(ctx.agent_name().to_string()))
+            .map_err(ToolError::Message)?;
+        Ok(ToolOutput::new(
+            format!("started background job {id}\ncommand: {command}"),
+            format!("bash background #{id}"),
+        )
+        .with_ui(ToolUi::Job {
+            id: Some(id),
+            status: "started".to_string(),
+        }))
+    }
+
+    fn timeout(&self, requested_ms: Option<u64>) -> Result<Duration, ToolError> {
+        let ms = requested_ms.unwrap_or(30_000);
+        if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) {
+            let hint = if self.jobs.is_some() {
+                " Use background: true for longer commands."
+            } else {
+                ""
+            };
+            return Err(ToolError::Message(format!(
+                "timeout_ms must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}; got {ms}.{hint}"
+            )));
+        }
+        Ok(Duration::from_millis(ms))
+    }
+
+    /// Builds the sandboxed, credential-scrubbed command in its own process group.
+    fn command(&self, ctx: &ToolContext, script: &str) -> Command {
+        let (shell, shell_args) = shell_invocation(script);
+        let (program, shell_args) = if let Some(sandbox) = &self.sandbox {
+            sandbox.wrap(&shell, &shell_args)
+        } else {
+            (shell, shell_args)
+        };
+        let mut command = Command::new(program);
+        crate::helpers::scrub_child_credentials(&mut command);
+        command
+            .args(shell_args)
+            .current_dir(ctx.cwd())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+    }
+}
+
+/// Appends the non-empty streams to `content` under their labels.
+fn push_streams(content: &mut String, stdout: &str, stderr: &str) {
+    for (label, text) in [("stdout", stdout), ("stderr", stderr)] {
+        if text.is_empty() {
+            continue;
+        }
+        content.push_str(label);
+        content.push_str(":\n");
+        content.push_str(text);
+        if !content.ends_with('\n') {
             content.push('\n');
         }
-        if abandoned_output {
-            content.push_str(
-                "[shell exited; background process kept output open; stopped reading after 100 ms]\n",
-            );
-        }
-        let mut output = if status.success() {
-            ToolOutput::new(content, format!("bash exit {code}"))
-        } else {
-            ToolOutput::error(content, format!("bash exit {code}"))
-        };
-        if minimized.changed() && minimized.worth_spilling() {
-            let full = format_content(&stdout_raw, &stderr_raw);
-            if let Some(note) = minimized.note() {
-                output = output.with_trailer(note);
-            }
-            output = output.with_full(full);
-        }
-        let output = output.with_ui(ToolUi::Bash {
-            command: args.command.clone(),
-            exit_code: Some(code),
-        });
-        Ok(output)
     }
+}
+
+fn timeout_output(
+    command: &str,
+    timeout: Duration,
+    promotion_note: Option<&str>,
+    stdout: &str,
+    stderr: &str,
+) -> ToolOutput {
+    let ms = timeout.as_millis();
+    let note = promotion_note
+        .map(|note| format!(" (not promoted to background: {note})"))
+        .unwrap_or_default();
+    let mut content = format!("exit_code: 124\ncommand timed out after {ms} ms{note}\n");
+    push_streams(&mut content, stdout, stderr);
+    ToolOutput::error(content, format!("bash timeout ({ms} ms)")).with_ui(ToolUi::Bash {
+        command: command.to_string(),
+        exit_code: Some(124),
+    })
+}
+
+fn exit_output(
+    command: &str,
+    status: &std::process::ExitStatus,
+    abandoned_output: bool,
+    stdout: &str,
+    stderr: &str,
+) -> ToolOutput {
+    let code = exit_code(status);
+    let minimized = minimize_command(command, stdout, stderr);
+    let mut content = format!("exit_code: {code}\n");
+    push_streams(&mut content, &minimized.stdout, &minimized.stderr);
+    if let Some(hint) = shell_file_edit_hint(command) {
+        content.push_str(hint);
+        content.push('\n');
+    }
+    if abandoned_output {
+        content.push_str(
+            "[shell exited; background process kept output open; stopped reading after 100 ms]\n",
+        );
+    }
+    let mut output = if status.success() {
+        ToolOutput::new(content, format!("bash exit {code}"))
+    } else {
+        ToolOutput::error(content, format!("bash exit {code}"))
+    };
+    if minimized.changed() && minimized.worth_spilling() {
+        let mut full = format!("exit_code: {code}\n");
+        push_streams(&mut full, stdout, stderr);
+        if let Some(note) = minimized.note() {
+            output = output.with_trailer(note);
+        }
+        output = output.with_full(full);
+    }
+    output.with_ui(ToolUi::Bash {
+        command: command.to_string(),
+        exit_code: Some(code),
+    })
 }
 
 /// Detect shell commands that rewrite source files in place, where a missed

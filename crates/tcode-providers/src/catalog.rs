@@ -558,248 +558,300 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
         }
     };
 
-    let mut fetched_providers: Vec<String> = Vec::new();
-    let mut fetched_models: Vec<ModelInfo> = Vec::new();
-    let mut shard_etags = cached
-        .as_ref()
-        .map(|cache| cache.shard_etags.clone())
-        .unwrap_or_default();
-    let mut index_etag = cached.as_ref().and_then(|cache| cache.index_etag.clone());
-    let mut openrouter_etag = cached
-        .as_ref()
-        .and_then(|cache| cache.openrouter_etag.clone());
-    // Set by any source: `updated` when it answered, `changed` when its list differs.
-    let mut updated = false;
-    let mut changed = false;
-    let base_url = options.models_dev_url.trim_end_matches('/');
-    let have_cached_base = BASE_PROVIDERS.iter().all(|(_, local)| {
-        cached
-            .as_ref()
-            .is_some_and(|cache| cache.models.iter().any(|model| model.provider == *local))
-    });
-    let cached_flyrouter = cached_models_for(cached.as_ref(), crate::flyrouter::PROVIDER_ID);
-    // The first FlyRouter refresh needs the index body to verify its shards.
-    let need_reference = options.flyrouter_base_url.is_some() && cached_flyrouter.is_empty();
-    let mut reference_index = None;
-    let index_url = format!("{base_url}/index.json");
-    let index_etag_to_send = if have_cached_base && !need_reference {
-        index_etag.as_deref()
-    } else {
-        None
-    };
-    match client
-        .get(&index_url, index_etag_to_send, MAX_BODY_BYTES)
-        .await
-    {
-        Ok(GetResult::NotModified) => {
-            updated = true;
-        }
-        Ok(GetResult::Body { bytes, etag }) => {
-            if let Some(etag) = etag {
-                index_etag = Some(etag);
-            }
-            match parse_index(&bytes) {
-                Ok(index) => {
-                    updated = true;
-                    for (remote, local) in BASE_PROVIDERS {
-                        let Some(entry) = index.providers.get(remote) else {
-                            errors.push(format!("models.dev index has no {remote} provider entry"));
-                            continue;
-                        };
-                        let cached_models = cached_models_for(cached.as_ref(), local);
-                        let shard_etag = if cached_models.is_empty() {
-                            None
-                        } else {
-                            shard_etags.get(remote).map(String::as_str)
-                        };
-                        let shard_url = format!("{base_url}/providers/{remote}.json");
-                        match client.get(&shard_url, shard_etag, MAX_BODY_BYTES).await {
-                            Ok(GetResult::NotModified) => {
-                                if cached_models.is_empty() {
-                                    errors.push(format!(
-                                        "{remote} shard returned 304 without cached models"
-                                    ));
-                                    continue;
-                                }
-                                fetched_providers.push(local.to_string());
-                                fetched_models.extend(cached_models);
-                            }
-                            Ok(GetResult::Body { bytes, etag }) => {
-                                if let Err(error) = verify_shard(remote, &bytes, entry) {
-                                    errors.push(error);
-                                    continue;
-                                }
-                                let doc = entry.doc.as_deref().unwrap_or("");
-                                match parse_models_dev_provider(local, &bytes, doc) {
-                                    Ok(models) => {
-                                        if let Some(etag) = etag {
-                                            shard_etags.insert(remote.to_string(), etag);
-                                        }
-                                        changed = true;
-                                        fetched_providers.push(local.to_string());
-                                        fetched_models.extend(models);
-                                    }
-                                    Err(error) => {
-                                        errors.push(format!("{remote} shard: {error}"));
-                                    }
-                                }
-                            }
-                            Err(error) => errors.push(format!("{remote} shard: {error}")),
-                        }
-                    }
-                    reference_index = Some(index);
-                }
-                Err(error) => errors.push(format!("models.dev index: {error}")),
-            }
-        }
-        Err(error) => errors.push(format!("models.dev index: {error}")),
-    }
-
+    let mut refresh = CatalogRefresh::new(options, client, cached, errors);
+    let index = refresh.fetch_models_dev().await;
     if let Some(base) = &options.openrouter_base_url {
-        let cached_openrouter = cached_models_for(cached.as_ref(), "openrouter");
-        let etag_to_send = if cached_openrouter.is_empty() {
-            None
-        } else {
-            openrouter_etag.as_deref()
-        };
-        match fetch_openrouter(&client, base, etag_to_send).await {
-            Ok(OpenRouterFetch::NotModified) => {
-                if cached_openrouter.is_empty() {
-                    errors.push("openrouter returned 304 without cached models".to_string());
-                } else {
-                    updated = true;
-                    fetched_providers.push("openrouter".to_string());
-                    fetched_models.extend(cached_openrouter);
-                }
-            }
-            Ok(OpenRouterFetch::Body { models, etag }) => {
-                if let Some(etag) = etag {
-                    openrouter_etag = Some(etag);
-                }
-                fetched_providers.push("openrouter".to_string());
-                fetched_models.extend(models);
-                changed = true;
-                updated = true;
-            }
-            Err(error) => errors.push(format!("openrouter catalog: {error}")),
-        }
+        refresh.fetch_openrouter(base).await;
     }
-
     if let Some(base) = &options.opengateway_base_url {
         // Upstream shards fetched above fill metadata the gateway omits.
-        let reference = merge_provider_models(
-            &base_models(cached.as_ref()),
-            &fetched_models,
-            &fetched_providers,
-        );
-        match fetch_opengateway(&client, base, &reference).await {
-            Ok(models) => {
-                let provider = crate::opengateway::PROVIDER_ID;
-                changed |= cached_models_for(cached.as_ref(), provider) != models;
-                updated = true;
-                fetched_providers.push(provider.to_string());
-                fetched_models.extend(models);
-            }
-            Err(error) => errors.push(format!("opengateway catalog: {error}")),
+        let reference = refresh.merged_models();
+        let models = fetch_opengateway(&refresh.client, base, &reference).await;
+        refresh.accept(crate::opengateway::PROVIDER_ID, models);
+    }
+    if let Some(base) = &options.flyrouter_base_url {
+        let reference = refresh.flyrouter_reference(index.as_ref()).await;
+        let models = fetch_flyrouter(&refresh.client, base, &reference).await;
+        refresh.accept(crate::flyrouter::PROVIDER_ID, models);
+    }
+    if let Some(base) = &options.opencode_base_url {
+        let models = fetch_opencode(&refresh.client, base).await;
+        refresh.accept(crate::opencode::PROVIDER_ID, models);
+    }
+    refresh.finish()
+}
+
+/// Accumulates what each catalog source returned during one refresh. A failing
+/// source records an error and leaves its cached models in place.
+struct CatalogRefresh<'a> {
+    options: &'a CatalogOptions,
+    client: CatalogClient,
+    cached: Option<CatalogCache>,
+    errors: Vec<String>,
+    fetched_providers: Vec<String>,
+    fetched_models: Vec<ModelInfo>,
+    index_etag: Option<String>,
+    shard_etags: BTreeMap<String, String>,
+    openrouter_etag: Option<String>,
+    /// Some source answered.
+    updated: bool,
+    /// Some source returned a list that differs from the cached one.
+    changed: bool,
+}
+
+impl<'a> CatalogRefresh<'a> {
+    fn new(
+        options: &'a CatalogOptions,
+        client: CatalogClient,
+        cached: Option<CatalogCache>,
+        errors: Vec<String>,
+    ) -> Self {
+        let (index_etag, shard_etags, openrouter_etag) = cached
+            .as_ref()
+            .map(|cache| {
+                (
+                    cache.index_etag.clone(),
+                    cache.shard_etags.clone(),
+                    cache.openrouter_etag.clone(),
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            options,
+            client,
+            cached,
+            errors,
+            fetched_providers: Vec::new(),
+            fetched_models: Vec::new(),
+            index_etag,
+            shard_etags,
+            openrouter_etag,
+            updated: false,
+            changed: false,
         }
     }
 
-    if let Some(base) = &options.flyrouter_base_url {
+    fn models_dev_url(&self) -> &'a str {
+        self.options.models_dev_url.trim_end_matches('/')
+    }
+
+    fn cached_models(&self, provider: &str) -> Vec<ModelInfo> {
+        cached_models_for(self.cached.as_ref(), provider)
+    }
+
+    /// Cached models overlaid with everything fetched so far.
+    fn merged_models(&self) -> Vec<ModelInfo> {
+        merge_provider_models(
+            &base_models(self.cached.as_ref()),
+            &self.fetched_models,
+            &self.fetched_providers,
+        )
+    }
+
+    fn push_models(&mut self, provider: &str, models: Vec<ModelInfo>) {
+        self.fetched_providers.push(provider.to_string());
+        self.fetched_models.extend(models);
+    }
+
+    /// Records the full list of a source that has no ETag support.
+    fn accept(&mut self, provider: &str, result: Result<Vec<ModelInfo>, String>) {
+        match result {
+            Ok(models) => {
+                self.changed |= self.cached_models(provider) != models;
+                self.updated = true;
+                self.push_models(provider, models);
+            }
+            Err(error) => self.errors.push(format!("{provider} catalog: {error}")),
+        }
+    }
+
+    /// Refreshes the base providers. Returns the index when its body was sent.
+    async fn fetch_models_dev(&mut self) -> Option<ModelsDevIndex> {
+        let have_cached_base = BASE_PROVIDERS
+            .iter()
+            .all(|(_, local)| !self.cached_models(local).is_empty());
+        // The first FlyRouter refresh needs the index body to verify its shards.
+        let need_reference = self.options.flyrouter_base_url.is_some()
+            && self.cached_models(crate::flyrouter::PROVIDER_ID).is_empty();
+        let etag = if have_cached_base && !need_reference {
+            self.index_etag.as_deref()
+        } else {
+            None
+        };
+        let url = format!("{}/index.json", self.models_dev_url());
+        let (bytes, etag) = match self.client.get(&url, etag, MAX_BODY_BYTES).await {
+            Ok(GetResult::NotModified) => {
+                self.updated = true;
+                return None;
+            }
+            Ok(GetResult::Body { bytes, etag }) => (bytes, etag),
+            Err(error) => {
+                self.errors.push(format!("models.dev index: {error}"));
+                return None;
+            }
+        };
+        if etag.is_some() {
+            self.index_etag = etag;
+        }
+        let index = match parse_index(&bytes) {
+            Ok(index) => index,
+            Err(error) => {
+                self.errors.push(format!("models.dev index: {error}"));
+                return None;
+            }
+        };
+        self.updated = true;
+        for (remote, local) in BASE_PROVIDERS {
+            let result = match index.providers.get(remote) {
+                Some(entry) => self.fetch_shard(remote, local, entry).await,
+                None => Err(format!("models.dev index has no {remote} provider entry")),
+            };
+            if let Err(error) = result {
+                self.errors.push(error);
+            }
+        }
+        Some(index)
+    }
+
+    async fn fetch_shard(
+        &mut self,
+        remote: &str,
+        local: &str,
+        entry: &ModelsDevIndexEntry,
+    ) -> Result<(), String> {
+        let cached = self.cached_models(local);
+        let etag = if cached.is_empty() {
+            None
+        } else {
+            self.shard_etags.get(remote).map(String::as_str)
+        };
+        let url = format!("{}/providers/{remote}.json", self.models_dev_url());
+        match self.client.get(&url, etag, MAX_BODY_BYTES).await {
+            Ok(GetResult::NotModified) if cached.is_empty() => {
+                Err(format!("{remote} shard returned 304 without cached models"))
+            }
+            Ok(GetResult::NotModified) => {
+                self.push_models(local, cached);
+                Ok(())
+            }
+            Ok(GetResult::Body { bytes, etag }) => {
+                verify_shard(remote, &bytes, entry)?;
+                let doc = entry.doc.as_deref().unwrap_or("");
+                let models = parse_models_dev_provider(local, &bytes, doc)
+                    .map_err(|error| format!("{remote} shard: {error}"))?;
+                if let Some(etag) = etag {
+                    self.shard_etags.insert(remote.to_string(), etag);
+                }
+                self.changed = true;
+                self.push_models(local, models);
+                Ok(())
+            }
+            Err(error) => Err(format!("{remote} shard: {error}")),
+        }
+    }
+
+    async fn fetch_openrouter(&mut self, base: &str) {
+        let cached = self.cached_models("openrouter");
+        let etag = if cached.is_empty() {
+            None
+        } else {
+            self.openrouter_etag.as_deref()
+        };
+        match fetch_openrouter(&self.client, base, etag).await {
+            Ok(OpenRouterFetch::NotModified) if cached.is_empty() => self
+                .errors
+                .push("openrouter returned 304 without cached models".to_string()),
+            Ok(OpenRouterFetch::NotModified) => {
+                self.updated = true;
+                self.push_models("openrouter", cached);
+            }
+            Ok(OpenRouterFetch::Body { models, etag }) => {
+                if etag.is_some() {
+                    self.openrouter_etag = etag;
+                }
+                self.changed = true;
+                self.updated = true;
+                self.push_models("openrouter", models);
+            }
+            Err(error) => self.errors.push(format!("openrouter catalog: {error}")),
+        }
+    }
+
+    /// Models that supply the metadata FlyRouter's own list omits.
+    async fn flyrouter_reference(&mut self, index: Option<&ModelsDevIndex>) -> Vec<ModelInfo> {
         let provider = crate::flyrouter::PROVIDER_ID;
-        let mut reference = merge_provider_models(
-            &base_models(cached.as_ref()),
-            &fetched_models,
-            &fetched_providers,
-        );
+        let mut reference = self.merged_models();
         reference.retain(|model| model.provider != provider);
-        if let Some(index) = &reference_index {
-            reference.extend(fetch_reference_models(&client, base_url, index, &mut errors).await);
+        if let Some(index) = index {
+            let base_url = self.models_dev_url();
+            reference.extend(
+                fetch_reference_models(&self.client, base_url, index, &mut self.errors).await,
+            );
         }
         // With an unchanged index the previous entries still hold the metadata.
-        reference.extend(cached_flyrouter.iter().cloned());
-        match fetch_flyrouter(&client, base, &reference).await {
-            Ok(models) => {
-                changed |= cached_flyrouter != models;
-                updated = true;
-                fetched_providers.push(provider.to_string());
-                fetched_models.extend(models);
-            }
-            Err(error) => errors.push(format!("flyrouter catalog: {error}")),
-        }
+        reference.extend(self.cached_models(provider));
+        reference
     }
 
-    if let Some(base) = &options.opencode_base_url {
-        match fetch_opencode(&client, base).await {
-            Ok(models) => {
-                let provider = crate::opencode::PROVIDER_ID;
-                changed |= cached_models_for(cached.as_ref(), provider) != models;
-                updated = true;
-                fetched_providers.push(provider.to_string());
-                fetched_models.extend(models);
-            }
-            Err(error) => errors.push(format!("opencode catalog: {error}")),
+    /// Saves the merged catalog and reports the outcome.
+    fn finish(mut self) -> CatalogRefreshReport {
+        let options = self.options;
+        if !self.updated {
+            let mut snapshot = load_catalog_snapshot(options);
+            snapshot.meta.errors.extend(self.errors.clone());
+            return CatalogRefreshReport {
+                snapshot,
+                outcome: CatalogRefreshOutcome::Failed,
+                errors: self.errors,
+            };
         }
-    }
-
-    if !updated {
-        let mut snapshot = load_catalog_snapshot(options);
-        snapshot.meta.errors.extend(errors.clone());
-        return CatalogRefreshReport {
-            snapshot,
-            outcome: CatalogRefreshOutcome::Failed,
-            errors,
+        let mut models = self.merged_models();
+        let mut source = "models.dev".to_string();
+        for (provider, active) in [
+            ("openrouter", options.openrouter_base_url.is_some()),
+            ("opengateway", options.opengateway_base_url.is_some()),
+            ("flyrouter", options.flyrouter_base_url.is_some()),
+            ("opencode", options.opencode_base_url.is_some()),
+        ] {
+            if active || models.iter().any(|model| model.provider == provider) {
+                source.push('+');
+                source.push_str(provider);
+            }
+        }
+        let now = now_secs();
+        let cache = CatalogCache::new(
+            now,
+            self.index_etag,
+            self.shard_etags,
+            self.openrouter_etag,
+            source.clone(),
+            models.clone(),
+        );
+        if let Err(error) = save_catalog_cache(&options.cache_path, &cache) {
+            self.errors.push(error);
+        }
+        let mut meta = CatalogMeta {
+            source,
+            fetched_at: Some(now),
+            offline: false,
+            stale: false,
+            cache_path: Some(options.cache_path.display().to_string()),
+            errors: self.errors.clone(),
+            ..CatalogMeta::default()
         };
-    }
-
-    let base = base_models(cached.as_ref());
-    let merged = merge_provider_models(&base, &fetched_models, &fetched_providers);
-    let mut source = "models.dev".to_string();
-    for (provider, active) in [
-        ("openrouter", options.openrouter_base_url.is_some()),
-        ("opengateway", options.opengateway_base_url.is_some()),
-        ("flyrouter", options.flyrouter_base_url.is_some()),
-        ("opencode", options.opencode_base_url.is_some()),
-    ] {
-        if active || merged.iter().any(|model| model.provider == provider) {
-            source.push('+');
-            source.push_str(provider);
+        apply_override_files(&mut models, options, &mut meta);
+        models.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
+        CatalogRefreshReport {
+            snapshot: CatalogSnapshot { models, meta },
+            // A revalidated refresh keeps the previous lists; partial errors are
+            // reported through `errors` without pretending the refresh failed.
+            outcome: if self.changed {
+                CatalogRefreshOutcome::Updated
+            } else {
+                CatalogRefreshOutcome::Unchanged
+            },
+            errors: self.errors,
         }
-    }
-    let now = now_secs();
-    let cache = CatalogCache::new(
-        now,
-        index_etag,
-        shard_etags,
-        openrouter_etag,
-        source.clone(),
-        merged.clone(),
-    );
-    if let Err(error) = save_catalog_cache(&options.cache_path, &cache) {
-        errors.push(error);
-    }
-    let mut models = merged;
-    let mut meta = CatalogMeta {
-        source,
-        fetched_at: Some(now),
-        offline: false,
-        stale: false,
-        cache_path: Some(options.cache_path.display().to_string()),
-        errors: errors.clone(),
-        ..CatalogMeta::default()
-    };
-    apply_override_files(&mut models, options, &mut meta);
-    models.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
-    let snapshot = CatalogSnapshot { models, meta };
-    CatalogRefreshReport {
-        snapshot,
-        // A revalidated refresh keeps the previous lists; partial errors are
-        // reported through `errors` without pretending the refresh failed.
-        outcome: if changed {
-            CatalogRefreshOutcome::Updated
-        } else {
-            CatalogRefreshOutcome::Unchanged
-        },
-        errors,
     }
 }
 

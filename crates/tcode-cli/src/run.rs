@@ -36,62 +36,6 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
     }
     validate_args(&args, &loaded_config)?;
     if args.tree {
-        if args.fork.is_some() {
-            return Err("--tree cannot be used with --fork".to_string());
-        }
-        if args.session.is_none() && args.resume.is_none() {
-            return Err("--tree requires --session or --resume".to_string());
-        }
-    }
-    if args.leaf.is_some() {
-        if args.fork.is_some() {
-            return Err("--leaf cannot be used with --fork".to_string());
-        }
-        if args.tree {
-            return Err("--leaf cannot be used with --tree".to_string());
-        }
-        if args.session.is_none() && args.resume.is_none() {
-            return Err("--leaf requires --session or --resume".to_string());
-        }
-    }
-    if args.max_turns.is_some_and(|turns| turns > 1000) {
-        return Err("--max-turns must be 0 (unlimited) or at most 1000".to_string());
-    }
-    if args
-        .max_cost_usd
-        .is_some_and(|cost| !cost.is_finite() || cost <= 0.0)
-    {
-        return Err("--max-cost-usd must be a positive finite number".to_string());
-    }
-    if args.max_wall_seconds == Some(0) {
-        return Err("--max-wall-seconds must be greater than 0".to_string());
-    }
-    let policy_flags = [args.yes, args.auto, args.plan]
-        .into_iter()
-        .filter(|flag| *flag)
-        .count();
-    if policy_flags > 1 {
-        return Err("choose at most one of --yes, --auto, --plan".to_string());
-    }
-    if args.auto_review_timeout_ms == 0 {
-        return Err("--auto-review-timeout-ms must be greater than 0".to_string());
-    }
-    if args.tool_output_tokens < 256 {
-        return Err("--tool-output-tokens must be at least 256".to_string());
-    }
-    if !args.attach.is_empty() {
-        if args.tui {
-            return Err(
-                "--attach is only available with -p/--print; use Ctrl+V or paste a file path in the TUI"
-                    .to_string(),
-            );
-        }
-        if args.print.is_none() {
-            return Err("--attach requires -p/--print PROMPT".to_string());
-        }
-    }
-
-    if args.tree {
         let path = args
             .session
             .as_ref()
@@ -133,38 +77,12 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
     // Interactive sessions restore the saved mode (auto by default); headless
     // -p runs stay manual unless the caller opts in.
     let (mode, initial_mode) = resolve_initial_mode(&args, &loaded_config);
-    let attachments = load_attachments(&args.attach)?;
-    for attachment in &attachments {
-        let modality = attachment.modality();
-        if tcode_core::supports_modality(&settings.kind, &settings.model, modality) == Some(false) {
-            return Err(format!(
-                "model {} does not accept {} input; choose a capable model (see /models or --list-models)",
-                settings.model,
-                modality.label()
-            ));
-        }
-    }
+    let attachments = supported_attachments(&args, &settings)?;
     let provider = build_provider(&args, &settings, auth_mode, api_key_helper.as_deref())?;
     let provider_slot = ProviderSlot::new(provider);
     let provider: Arc<dyn Provider> = Arc::new(provider_slot.clone());
     let rules = load_rules(&args, &cwd)?;
-    let offline = settings.kind == "mock" || args.replay.is_some() || args.record.is_some();
-    let reviewer_enabled = args.auto || (args.tui && !args.yes && !args.plan);
-    let reviewer: Option<Arc<dyn ActionReviewer>> =
-        if reviewer_enabled && !args.no_auto_review && !offline {
-            let model = args
-                .auto_review_model
-                .clone()
-                .unwrap_or_else(|| settings.model.clone());
-            Some(Arc::new(ModelReviewer::new(
-                provider.clone(),
-                model,
-                Duration::from_millis(args.auto_review_timeout_ms),
-                args.auto_review_max_calls,
-            )))
-        } else {
-            None
-        };
+    let reviewer = build_reviewer(&args, &settings, &provider);
     let mode_state = ModeState::new(initial_mode);
     let grants = tcode_tui::SessionGrants::default();
     let blocked = BlockedActions::default();
@@ -213,146 +131,67 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
     let _sessionless_guard = SessionlessStorage::new(setup.sessionless_root.clone());
 
     if args.gc {
-        let session = setup
-            .session
-            .as_ref()
-            .ok_or_else(|| "--gc requires --session, --resume or --fork".to_string())?;
-        let removed = session
-            .gc_blobs_all()
-            .map_err(|error| format!("blob gc failed: {error}"))?;
-        eprintln!("blob gc: removed {removed} orphan file(s)");
+        gc_blobs(&setup)?;
         if args.print.is_none() && !args.tui {
             return Ok(ExitCode::SUCCESS);
         }
     }
 
     if args.tui {
-        let tui_model = setup.config.model.clone();
-        let tui_variant = setup.config.reasoning_effort.clone();
-        let tui_thinking_variant = setup.last_thinking_variant.clone();
-        let tui_provider = setup.provider_kind.clone();
-        let tui_sandbox = setup.sandbox_label.clone();
-        let tui_session = setup
-            .session
-            .as_ref()
-            .map(|session| session.path().display().to_string());
-        let tui_context_window = setup.config.context_window_tokens;
-        let tui_context_window_pinned = setup.config.context_window_pinned;
-        let tui_compact_threshold = setup.config.compact_threshold;
-        let tui_hot_swap = matches!(
-            settings.kind.as_str(),
-            "openai"
-                | "deepseek"
-                | "openrouter"
-                | "opengateway"
-                | "flyrouter"
-                | "opencode"
-                | "anthropic"
-                | "gemini"
-                | "openai-responses"
-        ) && args.replay.is_none()
-            && args.record.is_none();
-        let tui_auth = TuiAuthConfig {
-            slot: provider_slot.clone(),
+        let auth = TuiAuthConfig {
+            slot: provider_slot,
             provider: settings.kind.clone(),
             base_url: settings.base_url.clone(),
             env_var: settings.api_key_env.clone(),
-            hot_swap: tui_hot_swap,
+            hot_swap: hot_swappable(&settings.kind)
+                && args.replay.is_none()
+                && args.record.is_none(),
             store_mode: auth_mode,
-            helper: api_key_helper.clone(),
+            helper: api_key_helper,
         };
-        let delivery_manager = setup.subagent_manager.clone();
-        let (handle, events) = if args.no_session {
-            LocalHost::spawn_with(
-                setup.provider,
-                setup.config,
-                setup.tools,
-                setup.approver,
-                setup.tool_context,
-                setup.session,
-                setup.messages,
-            )
-        } else {
-            LocalHost::spawn_with_lazy_session(
-                setup.provider,
-                setup.config,
-                setup.tools,
-                setup.approver,
-                setup.tool_context,
-                setup.session,
-                setup.messages,
-            )
+        let config = TuiConfig {
+            model: setup.config.model.clone(),
+            variant: setup.config.reasoning_effort.clone(),
+            thinking_variant: setup.last_thinking_variant.clone(),
+            provider: setup.provider_kind.clone(),
+            mode: mode.to_string(),
+            show_reasoning: loaded_config.show_reasoning().unwrap_or(true),
+            notify: loaded_config.notify().unwrap_or(true),
+            interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
+            edit_diff_style: loaded_config.edit_diff_style(),
+            mode_state,
+            mode_editable: !args.yes,
+            sandbox: setup.sandbox_label.clone(),
+            tool_output_tokens: args.tool_output_tokens,
+            tasks: setup.subagent_manager.clone(),
+            subagents: !args.no_subagent,
+            grants,
+            rules,
+            blocked,
+            auto_review: reviewer.is_some(),
+            session: setup
+                .session
+                .as_ref()
+                .map(|session| session.path().display().to_string()),
+            config_path: loaded_config.user_path.clone(),
+            context_window: setup.config.context_window_tokens,
+            context_window_pinned: setup.config.context_window_pinned,
+            compact_threshold: setup.config.compact_threshold,
+            max_cost_usd: args.max_cost_usd,
+            max_wall_seconds: args.max_wall_seconds,
+            jobs: setup.job_manager.clone(),
+            auth: Some(auth),
+            catalog: Some(catalog_options),
         };
-        let delivery_handle = handle.clone();
-        delivery_manager.set_delivery_listener(Arc::new(move |delivery| {
-            let (prompt, notice) = delivery.prompt_parts();
-            delivery_handle.synthetic(UserPrompt::text(prompt), notice, Some(delivery.usage));
-        }));
-        let job_handle = handle.clone();
-        setup.job_manager.set_listener(Arc::new(move |notice| {
-            let prompt = notice.prompt_text();
-            let text = notice.notice();
-            job_handle.synthetic(UserPrompt::text(prompt), text, None);
-        }));
-        let hook_manager = delivery_manager.clone();
-        handle.set_session_switch_hook(Arc::new(move |path, context| {
-            if path.is_some() {
-                hook_manager.switch_session(context);
-            } else {
-                hook_manager.clear_session();
-            }
-        }));
-        if let Some(objective) = args.goal.clone() {
-            handle.goal(GoalCommand::Set {
-                objective,
-                token_budget: args.goal_budget,
-            });
-        }
-        tcode_tui::run_tui(
-            handle,
-            events,
-            approvals,
-            TuiConfig {
-                model: tui_model,
-                variant: tui_variant,
-                thinking_variant: tui_thinking_variant,
-                provider: tui_provider,
-                mode: mode.to_string(),
-                show_reasoning: loaded_config.show_reasoning().unwrap_or(true),
-                notify: loaded_config.notify().unwrap_or(true),
-                interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
-                edit_diff_style: loaded_config.edit_diff_style(),
-                mode_state: mode_state.clone(),
-                mode_editable: !args.yes,
-                sandbox: tui_sandbox,
-                tool_output_tokens: args.tool_output_tokens,
-                tasks: setup.subagent_manager.clone(),
-                subagents: !args.no_subagent,
-                grants,
-                rules: rules.clone(),
-                blocked: blocked.clone(),
-                auto_review: reviewer.is_some(),
-                session: tui_session,
-                config_path: loaded_config.user_path.clone(),
-                context_window: tui_context_window,
-                context_window_pinned: tui_context_window_pinned,
-                compact_threshold: tui_compact_threshold,
-                max_cost_usd: args.max_cost_usd,
-                max_wall_seconds: args.max_wall_seconds,
-                jobs: setup.job_manager.clone(),
-                auth: Some(tui_auth),
-                catalog: Some(catalog_options.clone()),
-            },
-        )
-        .await?;
-        return Ok(ExitCode::SUCCESS);
+        let goal = args.goal.map(|objective| GoalCommand::Set {
+            objective,
+            token_budget: args.goal_budget,
+        });
+        return tui_mode(setup, config, approvals, !args.no_session, goal).await;
     }
 
     let prompt = args.print.expect("validated above");
-    let goal = args
-        .goal
-        .clone()
-        .map(|objective| (objective, args.goal_budget));
+    let goal = args.goal.map(|objective| (objective, args.goal_budget));
     print_mode(setup, prompt, args.json, attachments, goal).await
 }
 
@@ -410,6 +249,61 @@ fn validate_args(args: &Args, loaded_config: &LoadedConfig) -> Result<(), String
     if args.entry.is_some() && args.fork.is_none() {
         return Err("--entry requires --fork".to_string());
     }
+    if args.tree {
+        if args.fork.is_some() {
+            return Err("--tree cannot be used with --fork".to_string());
+        }
+        if args.session.is_none() && args.resume.is_none() {
+            return Err("--tree requires --session or --resume".to_string());
+        }
+    }
+    if args.leaf.is_some() {
+        if args.fork.is_some() {
+            return Err("--leaf cannot be used with --fork".to_string());
+        }
+        if args.tree {
+            return Err("--leaf cannot be used with --tree".to_string());
+        }
+        if args.session.is_none() && args.resume.is_none() {
+            return Err("--leaf requires --session or --resume".to_string());
+        }
+    }
+    if args.max_turns.is_some_and(|turns| turns > 1000) {
+        return Err("--max-turns must be 0 (unlimited) or at most 1000".to_string());
+    }
+    if args
+        .max_cost_usd
+        .is_some_and(|cost| !cost.is_finite() || cost <= 0.0)
+    {
+        return Err("--max-cost-usd must be a positive finite number".to_string());
+    }
+    if args.max_wall_seconds == Some(0) {
+        return Err("--max-wall-seconds must be greater than 0".to_string());
+    }
+    let policy_flags = [args.yes, args.auto, args.plan]
+        .into_iter()
+        .filter(|flag| *flag)
+        .count();
+    if policy_flags > 1 {
+        return Err("choose at most one of --yes, --auto, --plan".to_string());
+    }
+    if args.auto_review_timeout_ms == 0 {
+        return Err("--auto-review-timeout-ms must be greater than 0".to_string());
+    }
+    if args.tool_output_tokens < 256 {
+        return Err("--tool-output-tokens must be at least 256".to_string());
+    }
+    if !args.attach.is_empty() {
+        if args.tui {
+            return Err(
+                "--attach is only available with -p/--print; use Ctrl+V or paste a file path in the TUI"
+                    .to_string(),
+            );
+        }
+        if args.print.is_none() {
+            return Err("--attach requires -p/--print PROMPT".to_string());
+        }
+    }
     Ok(())
 }
 
@@ -434,4 +328,72 @@ fn load_rules(args: &Args, cwd: &std::path::Path) -> Result<RuleStore, String> {
         eprintln!("tcode: permissions: {warning}");
     }
     Ok(rules)
+}
+
+fn supported_attachments(
+    args: &Args,
+    settings: &ProviderSettings,
+) -> Result<Vec<AttachmentBlock>, String> {
+    let attachments = load_attachments(&args.attach)?;
+    for attachment in &attachments {
+        let modality = attachment.modality();
+        if tcode_core::supports_modality(&settings.kind, &settings.model, modality) == Some(false) {
+            return Err(format!(
+                "model {} does not accept {} input; choose a capable model (see /models or --list-models)",
+                settings.model,
+                modality.label()
+            ));
+        }
+    }
+    Ok(attachments)
+}
+
+fn build_reviewer(
+    args: &Args,
+    settings: &ProviderSettings,
+    provider: &Arc<dyn Provider>,
+) -> Option<Arc<dyn ActionReviewer>> {
+    let offline = settings.kind == "mock" || args.replay.is_some() || args.record.is_some();
+    let enabled = args.auto || (args.tui && !args.yes && !args.plan);
+    if !enabled || args.no_auto_review || offline {
+        return None;
+    }
+    let model = args
+        .auto_review_model
+        .clone()
+        .unwrap_or_else(|| settings.model.clone());
+    Some(Arc::new(ModelReviewer::new(
+        provider.clone(),
+        model,
+        Duration::from_millis(args.auto_review_timeout_ms),
+        args.auto_review_max_calls,
+    )))
+}
+
+fn gc_blobs(setup: &RunSetup) -> Result<(), String> {
+    let session = setup
+        .session
+        .as_ref()
+        .ok_or_else(|| "--gc requires --session, --resume or --fork".to_string())?;
+    let removed = session
+        .gc_blobs_all()
+        .map_err(|error| format!("blob gc failed: {error}"))?;
+    eprintln!("blob gc: removed {removed} orphan file(s)");
+    Ok(())
+}
+
+/// Providers whose credentials and endpoint can change inside a running TUI.
+fn hot_swappable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "openai"
+            | "deepseek"
+            | "openrouter"
+            | "opengateway"
+            | "flyrouter"
+            | "opencode"
+            | "anthropic"
+            | "gemini"
+            | "openai-responses"
+    )
 }

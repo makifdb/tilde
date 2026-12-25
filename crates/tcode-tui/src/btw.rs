@@ -23,7 +23,7 @@ pub(crate) struct BtwModal {
     pub(crate) cursor: usize,
     pub(crate) selection: Option<TextSelection>,
     /// Inherited main-conversation snapshot, rendered above the side-fork turns.
-    pub(crate) history: Vec<TranscriptCell>,
+    pub(crate) history: HistoryWindow,
     pub(crate) cells: Vec<TranscriptCell>,
     pub(crate) live: String,
     pub(crate) live_reasoning: String,
@@ -32,18 +32,7 @@ pub(crate) struct BtwModal {
     pub(crate) started: bool,
     pub(crate) awaiting_first: bool,
     pub(crate) cancel_requested: bool,
-    pub(crate) placeholder_cells: Vec<TranscriptCell>,
-    pub(crate) history_cache: CellChunkCache,
     pub(crate) cells_cache: CellChunkCache,
-    pub(crate) placeholder_cache: CellChunkCache,
-    pub(crate) history_chunks: VecDeque<HistoryChunk>,
-    pub(crate) history_start_index: usize,
-    pub(crate) history_end_index: usize,
-    pub(crate) history_total: usize,
-    pub(crate) history_exhausted: bool,
-    pub(crate) history_request: Option<u64>,
-    pub(crate) history_request_seq: u64,
-    pub(crate) frame_tick: u64,
     pub(crate) scroll: TranscriptScroll,
     pub(crate) live_revision: u64,
     pub(crate) tail_hold: Option<TailHold>,
@@ -58,7 +47,7 @@ impl BtwModal {
             input: String::new(),
             cursor: 0,
             selection: None,
-            history: Vec::new(),
+            history: HistoryWindow::new(),
             cells: Vec::new(),
             live: String::new(),
             live_reasoning: String::new(),
@@ -67,18 +56,7 @@ impl BtwModal {
             started: false,
             awaiting_first: false,
             cancel_requested: false,
-            placeholder_cells: Vec::new(),
-            history_cache: CellChunkCache::new(),
             cells_cache: CellChunkCache::new(),
-            placeholder_cache: CellChunkCache::new(),
-            history_chunks: VecDeque::new(),
-            history_start_index: 0,
-            history_end_index: 0,
-            history_total: 0,
-            history_exhausted: true,
-            history_request: None,
-            history_request_seq: 0,
-            frame_tick: 0,
             scroll: TranscriptScroll::new(),
             live_revision: 0,
             tail_hold: None,
@@ -184,140 +162,6 @@ impl BtwModal {
             source_rows: hold.lines.len(),
             targets: vec![TailTarget { key, lead_rows: 0 }],
         });
-    }
-
-    pub(crate) fn install_snapshot_history(
-        &mut self,
-        history: Vec<TranscriptCell>,
-        start_index: usize,
-        end_index: usize,
-        total: usize,
-    ) {
-        let cell_count = history.len();
-        self.history = history;
-        self.placeholder_cells.clear();
-        self.history_cache.reset();
-        self.placeholder_cache.reset();
-        self.history_chunks.clear();
-        if start_index < total || cell_count > 0 {
-            self.history_chunks.push_back(HistoryChunk {
-                start_index,
-                end_index,
-                cell_count,
-                last_used: 0,
-            });
-        }
-        self.history_start_index = start_index;
-        self.history_end_index = end_index;
-        self.history_total = total;
-        self.history_exhausted = start_index == 0;
-        self.history_request = None;
-    }
-
-    pub(crate) fn sync_history_placeholder(&mut self) {
-        let gap = self.history_end_index < self.history_total;
-        if gap {
-            if self.placeholder_cells.is_empty() {
-                self.placeholder_cells.push(TranscriptCell::Notice {
-                    text: "… loading newer history …".to_string(),
-                    style: theme::muted(),
-                    wrap: false,
-                });
-                self.placeholder_cache.reset();
-            }
-        } else if !self.placeholder_cells.is_empty() {
-            self.placeholder_cells.clear();
-            self.placeholder_cache.reset();
-        }
-    }
-
-    pub(crate) fn touch_visible_history(&mut self, visible: &[(usize, u64, u64)]) {
-        let Some((visible_min, visible_max)) = visible
-            .iter()
-            .find(|(stream, _, _)| *stream == 0)
-            .map(|(_, min, max)| (*min, *max))
-        else {
-            return;
-        };
-        let base = self.history_cache.base_id();
-        let mut position = 0usize;
-        for chunk in &mut self.history_chunks {
-            let count = chunk.cell_count as u64;
-            if count > 0 {
-                let start = base + position as u64;
-                let end = start + count - 1;
-                if start <= visible_max && end >= visible_min {
-                    chunk.last_used = self.frame_tick;
-                }
-            }
-            position += chunk.cell_count;
-        }
-    }
-
-    pub(crate) fn chunk_visible(start: u64, count: usize, visible: Option<(u64, u64)>) -> bool {
-        if count == 0 {
-            return false;
-        }
-        let Some((visible_min, visible_max)) = visible else {
-            return false;
-        };
-        let end = start.saturating_add(count as u64 - 1);
-        start <= visible_max && end >= visible_min
-    }
-
-    pub(crate) fn enforce_history_budget(&mut self, visible: &[(usize, u64, u64)]) -> bool {
-        self.touch_visible_history(visible);
-        let visible_history = visible
-            .iter()
-            .find(|(stream, _, _)| *stream == 0)
-            .map(|(_, min, max)| (*min, *max));
-        let mut changed = false;
-        loop {
-            if self.history_chunks.len() <= 1 {
-                break;
-            }
-            let over_chunks = self.history_chunks.len() > MAX_LOADED_HISTORY_CHUNKS;
-            let over_cells = self.history.len() > MAX_LOADED_HISTORY_CELLS;
-            if !over_chunks && !over_cells {
-                break;
-            }
-            let base = self.history_cache.base_id();
-            let front = *self.history_chunks.front().expect("checked non-empty");
-            let back = *self.history_chunks.back().expect("checked non-empty");
-            let front_visible = Self::chunk_visible(base, front.cell_count, visible_history);
-            let back_start = base + (self.history.len().saturating_sub(back.cell_count)) as u64;
-            let back_visible = Self::chunk_visible(back_start, back.cell_count, visible_history);
-            let can_front = !front_visible;
-            let can_back = !back_visible;
-            if !can_front && !can_back {
-                break;
-            }
-            let evict_back = match (visible_history, can_front, can_back) {
-                (None, _, _) => false,
-                (_, true, true) => back.last_used <= front.last_used,
-                (_, false, true) => true,
-                (_, true, false) => false,
-                _ => break,
-            };
-            if evict_back {
-                let chunk = self.history_chunks.pop_back().expect("checked non-empty");
-                let new_len = self.history.len().saturating_sub(chunk.cell_count);
-                self.history.truncate(new_len);
-                self.history_cache.truncate_back(new_len);
-                self.history_end_index = chunk.start_index;
-                self.sync_history_placeholder();
-            } else {
-                let chunk = self.history_chunks.pop_front().expect("checked non-empty");
-                self.history.drain(..chunk.cell_count);
-                self.history_cache.drain_front(chunk.cell_count);
-                self.history_start_index = chunk.end_index;
-                if self.history_start_index > 0 {
-                    self.history_exhausted = false;
-                }
-            }
-            changed = true;
-        }
-        changed
     }
 
     pub(crate) fn flush_tools(&mut self, force: bool) {
@@ -536,11 +380,14 @@ pub(crate) fn render_btw_modal(
         .iter()
         .find(|part| matches!(part.kind, TailKind::BtwReasoning | TailKind::BtwLive))
         .map(|part| (part.kind, Rc::clone(&part.lines), part.connect_auto));
-    modal.frame_tick = modal.frame_tick.wrapping_add(1);
+    modal.history.frame_tick = modal.history.frame_tick.wrapping_add(1);
     let viewport = {
         let sections = vec![
-            CellSection::new(&modal.history, &mut modal.history_cache),
-            CellSection::new(&modal.placeholder_cells, &mut modal.placeholder_cache),
+            CellSection::new(&modal.history.cells, &mut modal.history.cache),
+            CellSection::new(
+                &modal.history.placeholder_cells,
+                &mut modal.history.placeholder_cache,
+            ),
             CellSection::new(&modal.cells, &mut modal.cells_cache),
         ];
         let mut sequence = TranscriptSequence::new(config, sections, tail);
@@ -580,7 +427,7 @@ pub(crate) fn render_btw_modal(
     let placeholder_visible = visible_cell_ranges
         .iter()
         .any(|(stream, _, _)| *stream == 1);
-    let budget_changed = modal.enforce_history_budget(&visible_cell_ranges);
+    let budget_changed = modal.history.enforce_budget(&visible_cell_ranges);
     let screen_rows = viewport.rows;
     frame.render_widget(Paragraph::new(Text::from(viewport.lines)), body_area);
 
@@ -1196,7 +1043,7 @@ impl App {
             AgentEvent::SessionChanged { messages, .. } => {
                 let history = history_cells_from_messages(&messages, &provider, &model);
                 let total = messages.len();
-                modal.install_snapshot_history(history, 0, total, total);
+                modal.history.install(history, 0, total, total);
                 modal.scroll.reset();
             }
             AgentEvent::HistoryPage {
@@ -1209,59 +1056,21 @@ impl App {
             } => {
                 if request_id == HISTORY_SNAPSHOT_REQUEST_ID {
                     let history = history_cells_from_messages(&messages, &provider, &model);
-                    modal.install_snapshot_history(history, start_index, end_index, total);
+                    modal
+                        .history
+                        .install(history, start_index, end_index, total);
                     modal.scroll.reset();
-                } else if modal.history_request == Some(request_id) {
-                    modal.history_request = None;
-                    if end_index == modal.history_start_index {
-                        if start_index >= modal.history_start_index {
-                            modal.history_exhausted = true;
-                        } else {
-                            let mut page_cells =
-                                history_cells_from_messages(&messages, &provider, &model);
-                            let added = page_cells.len();
-                            if added > 0 {
-                                page_cells.extend(std::mem::take(&mut modal.history));
-                                modal.history = page_cells;
-                                if !modal.history_cache.prepend(added) {
-                                    modal.history_cache.reset();
-                                }
-                            }
-                            modal.history_chunks.push_front(HistoryChunk {
-                                start_index,
-                                end_index,
-                                cell_count: added,
-                                last_used: modal.frame_tick,
-                            });
-                            modal.history_start_index = start_index;
-                            modal.history_exhausted = !has_more || start_index == 0;
-                        }
-                    } else if end_index > modal.history_end_index
-                        && end_index <= modal.history_total
-                        && modal.history_end_index < modal.history_total
-                    {
-                        let skip = modal
-                            .history_end_index
-                            .saturating_sub(start_index)
-                            .min(messages.len());
-                        let page_cells =
-                            history_cells_from_messages(&messages[skip..], &provider, &model);
-                        let added = page_cells.len();
-                        if added > 0 {
-                            modal.history.extend(page_cells);
-                        }
-                        let old_end = modal.history_end_index;
-                        modal.history_chunks.push_back(HistoryChunk {
-                            start_index: old_end,
-                            end_index,
-                            cell_count: added,
-                            last_used: modal.frame_tick,
-                        });
-                        modal.history_end_index = end_index;
-                        modal.sync_history_placeholder();
-                    } else {
-                        modal.history_exhausted = !has_more || total == 0;
-                    }
+                } else {
+                    let page = HistoryPage {
+                        start_index,
+                        end_index,
+                        total,
+                        has_more,
+                        messages: &messages,
+                    };
+                    modal.history.apply_page(request_id, page, |messages| {
+                        history_cells_from_messages(messages, &provider, &model)
+                    });
                 }
             }
             AgentEvent::RequestPrefix { .. }

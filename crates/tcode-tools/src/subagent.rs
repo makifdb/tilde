@@ -262,7 +262,6 @@ impl TaskTool {
                 role: self.role,
                 provider: Arc::clone(&self.provider),
                 config: Arc::clone(&self.config),
-                search: self.search,
                 permits: Arc::clone(&self.permits),
                 manager: Arc::downgrade(&self.manager),
                 profile: self.profile.clone(),
@@ -406,155 +405,129 @@ impl Tool for TaskTool {
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let args: TaskArgs = parse_args(args)?;
-        let display_prompt = args.prompt.trim().to_string();
-        if display_prompt.is_empty() {
+        let prompt = args.prompt.trim().to_string();
+        if prompt.is_empty() {
             return Err(ToolError::Message(
                 "task prompt must not be empty".to_string(),
             ));
         }
         let background = args.background.unwrap_or(true);
-        let model_override = optional_nonempty(args.model.as_deref(), "model")?;
-        let variant_override = optional_nonempty(args.variant.as_deref(), "variant")?;
-        let max_turns = args.max_turns;
-        if matches!(max_turns, Some(0)) {
+        let overrides = ChildOverrides {
+            model: optional_nonempty(args.model.as_deref(), "model")?,
+            variant: optional_nonempty(args.variant.as_deref(), "variant")?,
+            max_turns: args.max_turns,
+            thinking: args.thinking,
+        };
+        if overrides.max_turns == Some(0) {
             return Err(ToolError::Message(
                 "max_turns must be at least 1".to_string(),
             ));
         }
 
-        if let Some(resume_id) = args.resume {
-            if args.scope.is_some() {
-                return Err(ToolError::Message(
-                    "scope cannot be changed when resuming a task".to_string(),
-                ));
-            }
-            if let Some(isolation) = args
-                .isolation
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty() && *value != "shared")
-            {
-                return Err(ToolError::Message(format!(
-                    "isolation cannot be changed when resuming a task ({isolation})"
-                )));
-            }
-            let base_config = {
-                let config = self
-                    .config
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                config.clone()
-            };
+        let (plan, prefix) = if let Some(id) = args.resume {
+            reject_resume_changes(&args)?;
             let plan = prepare_resume(
-                self.role,
-                Arc::clone(&self.provider),
-                base_config,
-                self.search,
-                Arc::clone(&self.manager),
-                Arc::clone(&self.permits),
-                resume_id,
-                display_prompt,
+                self.launch_context(),
+                id,
+                prompt,
                 background,
-                max_turns,
-                model_override,
-                variant_override,
-                args.thinking,
-                cancel.clone(),
-                self.profile.clone(),
-                self.shell.clone(),
+                overrides,
+                cancel,
             )?;
-            let label = plan.label.clone();
-            if background {
-                tokio::spawn(async move {
-                    let _ = execute_resume_plan(plan).await;
-                });
-                let prefix = self.role.label_prefix();
-                return Ok(ToolOutput::new(
-                    format!(
-                        "started background {prefix} #{resume_id} ({label})\nYou will receive the result automatically as an automated event when it finishes. Keep working on other tasks, or call task_result id={resume_id} when you need it now. Do not poll."
-                    ),
-                        format!("{prefix}: background #{resume_id} · Ctrl+B tasks"),
-                ));
-            }
-            let result = execute_resume_plan(plan).await;
-            return match result {
-                Ok(result) => Ok(task_result_output(result)),
-                Err(failure) if matches!(failure.error, ToolError::Cancelled) => {
-                    Err(failure.into_error())
-                }
-                Err(failure) => Ok(failure.output()),
-            };
-        }
-
-        let isolation = match args.isolation.as_deref().map(str::trim) {
-            None | Some("") | Some("shared") => Isolation::Shared,
-            Some("worktree") => {
-                if self.role != SubagentRole::Worker {
-                    return Err(ToolError::Message(
-                        "worktree isolation is only supported on worker".to_string(),
-                    ));
-                }
-                Isolation::Worktree
-            }
-            Some(other) => {
-                return Err(ToolError::Message(format!(
-                    "unknown isolation {other:?}; use shared or worktree"
-                )));
-            }
-        };
-        let write_scope = if self.role == SubagentRole::Worker {
-            match args.scope.as_deref() {
-                Some(patterns) => Some(WriteScope::new(patterns).map_err(ToolError::Message)?),
-                None => None,
-            }
+            (plan, self.role.label_prefix().to_string())
         } else {
-            None
+            let plan = self.prepare_new(ctx, &args, prompt, background, overrides, cancel)?;
+            (plan, self.label_prefix())
+        };
+
+        if background {
+            let (id, label) = (plan.id, plan.label.clone());
+            tokio::spawn(async move {
+                let _ = run_child(plan).await;
+            });
+            return Ok(ToolOutput::new(
+                format!(
+                    "started background {prefix} #{id} ({label})\nYou will receive the result automatically as an automated event when it finishes. Keep working on other tasks, or call task_result id={id} when you need it now. Do not poll."
+                ),
+                format!("{prefix}: background #{id} · Ctrl+B tasks"),
+            ));
+        }
+        match run_child(plan).await {
+            Ok(result) => Ok(task_result_output(result)),
+            Err(failure) if matches!(failure.error, ToolError::Cancelled) => {
+                Err(failure.into_error())
+            }
+            Err(failure) => Ok(failure.output()),
+        }
+    }
+}
+
+impl TaskTool {
+    fn label_prefix(&self) -> String {
+        self.profile
+            .as_ref()
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| self.role.label_prefix().to_string())
+    }
+
+    fn launch_context(&self) -> LaunchContext {
+        LaunchContext {
+            role: self.role,
+            provider: Arc::clone(&self.provider),
+            config: lock_config(&self.config),
+            manager: Arc::clone(&self.manager),
+            permits: Arc::clone(&self.permits),
+            profile: self.profile.clone(),
+            shell: self.shell.clone(),
+        }
+    }
+
+    /// Registers a new task and returns the plan that runs it.
+    fn prepare_new(
+        &self,
+        ctx: &ToolContext,
+        args: &TaskArgs,
+        display_prompt: String,
+        background: bool,
+        mut overrides: ChildOverrides,
+        cancel: CancellationToken,
+    ) -> Result<ChildPlan, ToolError> {
+        let isolation = parse_isolation(self.role, args.isolation.as_deref())?;
+        let write_scope = match args.scope.as_deref() {
+            Some(patterns) if self.role == SubagentRole::Worker => {
+                Some(WriteScope::new(patterns).map_err(ToolError::Message)?)
+            }
+            _ => None,
         };
         let scope_patterns = write_scope
             .as_ref()
             .map(|scope| scope.patterns().to_vec())
             .unwrap_or_default();
-        let mut child_prompt = display_prompt.clone();
-        if let Some(scope) = &write_scope {
-            child_prompt.push_str(&format!(
+        let mut prompt = display_prompt.clone();
+        if write_scope.is_some() {
+            prompt.push_str(&format!(
                 "\n\nWrite scope: only workspace-relative paths matching these globs may be written or edited: {}",
-                scope.patterns().join(", ")
+                scope_patterns.join(", ")
             ));
         }
-        let base_config = {
-            let config = self
-                .config
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            config.clone()
-        };
-        let profile_model = self
-            .profile
-            .as_ref()
-            .and_then(|profile| profile.model.clone());
-        let profile_variant = self
-            .profile
-            .as_ref()
-            .and_then(|profile| profile.variant.clone());
-        let config = build_child_config(
-            &base_config,
-            self.role,
-            self.profile.as_ref(),
-            &*self.provider,
-            max_turns,
-            model_override.or(profile_model),
-            variant_override.or(profile_variant),
-            args.thinking,
-        );
+        let LaunchContext {
+            role,
+            provider,
+            config,
+            manager,
+            permits,
+            profile,
+            shell,
+        } = self.launch_context();
+        if let Some(profile) = &profile {
+            overrides.model = overrides.model.or_else(|| profile.model.clone());
+            overrides.variant = overrides.variant.or_else(|| profile.variant.clone());
+        }
+        let config = build_child_config(&config, role, profile.as_ref(), &*provider, overrides);
 
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let prefix_label = self
-            .profile
-            .as_ref()
-            .map(|profile| profile.name.clone())
-            .unwrap_or_else(|| self.role.label_prefix().to_string());
-        let base_label = format!("{prefix_label}-{seq}");
-        let agent_label = match args
+        let base_label = format!("{}-{seq}", self.label_prefix());
+        let label = match args
             .description
             .as_deref()
             .map(str::trim)
@@ -565,7 +538,7 @@ impl Tool for TaskTool {
         };
         let workspace = match isolation {
             Isolation::Shared => {
-                let mut child_context = ctx.child_context(agent_label.clone());
+                let mut child_context = ctx.child_context(label.clone());
                 if let Some(scope) = write_scope {
                     child_context = child_context.with_write_scope(scope);
                 }
@@ -578,24 +551,19 @@ impl Tool for TaskTool {
                 scope: write_scope,
             }),
         };
-        let run_cancel = if background {
-            CancellationToken::new()
-        } else {
-            cancel.child_token()
-        };
-        let notify_activity = ctx.activity_handle();
+        let cancel = child_cancel(background, &cancel);
         let notify_agent = ctx.agent_name().to_string();
-        let (task_id, steering, run_token) = self.manager.register_scoped(
-            self.role,
-            agent_label.clone(),
+        let (id, steering, run_token) = manager.register_scoped(
+            role,
+            label.clone(),
             display_prompt,
             background,
             config.model.clone(),
             config.reasoning_effort.clone(),
-            run_cancel.clone(),
+            cancel.clone(),
         );
-        self.manager.attach_meta(
-            task_id,
+        manager.attach_meta(
+            id,
             TaskMeta {
                 search: self.search,
                 notify_agent: notify_agent.clone(),
@@ -604,81 +572,93 @@ impl Tool for TaskTool {
                 cwd: ctx.cwd().to_path_buf(),
                 scope: scope_patterns,
                 worktree: None,
-                profile: self.profile.clone(),
+                profile: profile.clone(),
             },
         );
-
-        if background {
-            let role = self.role;
-            let provider = Arc::clone(&self.provider);
-            let search = self.search;
-            let manager = Arc::clone(&self.manager);
-            let permits = Arc::clone(&self.permits);
-            let profile = self.profile.clone();
-            let shell = self.shell.clone();
-            let label_for_task = agent_label.clone();
-            tokio::spawn(async move {
-                let _ = run_child(
-                    role,
-                    provider,
-                    config,
-                    search,
-                    label_for_task,
-                    child_prompt,
-                    workspace,
-                    manager,
-                    task_id,
-                    true,
-                    permits,
-                    run_cancel,
-                    steering,
-                    notify_activity,
-                    notify_agent,
-                    Vec::new(),
-                    run_token,
-                    profile,
-                    shell,
-                )
-                .await;
-            });
-            let prefix = prefix_label;
-            return Ok(ToolOutput::new(
-                format!(
-                        "started background {prefix} #{task_id} ({agent_label})\nYou will receive the result automatically as an automated event when it finishes. Keep working on other tasks, or call task_result id={task_id} when you need it now. Do not poll."
-                ),
-                format!("{prefix}: background #{task_id} · Ctrl+B tasks"),
-            ));
-        }
-
-        let result = run_child(
-            self.role,
-            Arc::clone(&self.provider),
+        Ok(ChildPlan {
+            role,
+            provider,
             config,
-            self.search,
-            agent_label,
-            child_prompt,
+            search: self.search,
+            label,
+            prompt,
             workspace,
-            Arc::clone(&self.manager),
-            task_id,
-            false,
-            Arc::clone(&self.permits),
-            run_cancel,
+            manager,
+            id,
+            background,
+            permits,
+            cancel,
             steering,
-            notify_activity,
+            notify_activity: ctx.activity_handle(),
             notify_agent,
-            Vec::new(),
+            history: Vec::new(),
             run_token,
-            self.profile.clone(),
-            self.shell.clone(),
-        )
-        .await;
-        match result {
-            Ok(result) => Ok(task_result_output(result)),
-            Err(failure) if matches!(failure.error, ToolError::Cancelled) => {
-                Err(failure.into_error())
-            }
-            Err(failure) => Ok(failure.output()),
-        }
+            profile,
+            shell,
+        })
+    }
+}
+
+/// What a task tool contributes to every child it starts or resumes.
+struct LaunchContext {
+    role: SubagentRole,
+    provider: Arc<dyn Provider>,
+    config: AgentConfig,
+    manager: Arc<SubagentManager>,
+    permits: Arc<Semaphore>,
+    profile: Option<AgentProfile>,
+    shell: Option<ShellConfig>,
+}
+
+/// Per-call settings that take precedence over the parent's configuration.
+#[derive(Default)]
+struct ChildOverrides {
+    max_turns: Option<u32>,
+    model: Option<String>,
+    variant: Option<String>,
+    thinking: Option<bool>,
+}
+
+fn lock_config(config: &StdMutex<AgentConfig>) -> AgentConfig {
+    config
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// A background child outlives the parent turn; a foreground one ends with it.
+fn child_cancel(background: bool, parent: &CancellationToken) -> CancellationToken {
+    if background {
+        CancellationToken::new()
+    } else {
+        parent.child_token()
+    }
+}
+
+fn reject_resume_changes(args: &TaskArgs) -> Result<(), ToolError> {
+    if args.scope.is_some() {
+        return Err(ToolError::Message(
+            "scope cannot be changed when resuming a task".to_string(),
+        ));
+    }
+    match args.isolation.as_deref().map(str::trim) {
+        None | Some("") | Some("shared") => Ok(()),
+        Some(isolation) => Err(ToolError::Message(format!(
+            "isolation cannot be changed when resuming a task ({isolation})"
+        ))),
+    }
+}
+
+fn parse_isolation(role: SubagentRole, value: Option<&str>) -> Result<Isolation, ToolError> {
+    match value.map(str::trim) {
+        None | Some("") | Some("shared") => Ok(Isolation::Shared),
+        Some("worktree") if role == SubagentRole::Worker => Ok(Isolation::Worktree),
+        Some("worktree") => Err(ToolError::Message(
+            "worktree isolation is only supported on worker".to_string(),
+        )),
+        Some(other) => Err(ToolError::Message(format!(
+            "unknown isolation {other:?}; use shared or worktree"
+        ))),
     }
 }
 
@@ -709,27 +689,24 @@ fn apply_model_override(config: &mut AgentConfig, provider: &dyn Provider, model
     config.model = model;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_child_config(
     base: &AgentConfig,
     role: SubagentRole,
     profile: Option<&AgentProfile>,
     provider: &dyn Provider,
-    max_turns: Option<u32>,
-    model_override: Option<String>,
-    variant_override: Option<String>,
-    thinking_override: Option<bool>,
+    overrides: ChildOverrides,
 ) -> AgentConfig {
     let mut config = base.clone();
-    config.max_turns = max_turns.unwrap_or(0);
-    if let Some(model) = model_override {
+    config.max_turns = overrides.max_turns.unwrap_or(0);
+    if let Some(model) = overrides.model {
         apply_model_override(&mut config, provider, model);
     }
-    if let Some(variant) = variant_override {
+    if let Some(variant) = overrides.variant {
         config.reasoning_effort = Some(variant);
     }
-    if let Some(thinking) =
-        thinking_override.or_else(|| profile.and_then(|profile| profile.thinking))
+    if let Some(thinking) = overrides
+        .thinking
+        .or_else(|| profile.and_then(|profile| profile.thinking))
     {
         config.reasoning_effort = tcode_core::thinking_variant(
             &provider.resolved_name(),

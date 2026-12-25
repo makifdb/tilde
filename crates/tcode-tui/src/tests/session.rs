@@ -235,9 +235,9 @@ async fn session_window_uses_host_metadata_and_visible_plus_window() {
             ..Usage::default()
         },
     });
-    assert_eq!(app.history_start_index, 40);
+    assert_eq!(app.history.start_index, 40);
     assert_eq!(app.message_count, 160);
-    assert!(!app.history_exhausted);
+    assert!(!app.history.exhausted);
     assert_eq!(app.session_usage.input, 12);
     assert_eq!(app.session_usage.output, 6);
     assert_eq!(app.usage.input, 8);
@@ -246,8 +246,8 @@ async fn session_window_uses_host_metadata_and_visible_plus_window() {
     assert_eq!(app.last_assistant_text, "answer 20");
     assert_eq!(app.session_path.as_deref(), Some("/tmp/session.jsonl"));
     assert_eq!(app.session_title.as_deref(), Some("Long session"));
-    assert!(cells_contain_text(&app.cells, "question 20"));
-    assert!(cells_contain_text(&app.cells, "answer 20"));
+    assert!(cells_contain_text(&app.history.cells, "question 20"));
+    assert!(cells_contain_text(&app.history.cells, "answer 20"));
 }
 
 #[tokio::test]
@@ -271,16 +271,16 @@ async fn session_change_windows_history_and_pages_prepend_without_renumbering() 
         subagent_usage: Usage::default(),
     });
     assert_eq!(app.message_count, 160);
-    assert_eq!(app.history_start_index, 40);
-    assert!(!app.history_exhausted);
-    assert!(app.history_request.is_none());
-    assert!(!cells_contain_text(&app.cells, "question 0"));
-    assert!(cells_contain_text(&app.cells, "question 20"));
-    assert!(cells_contain_text(&app.cells, "answer 79"));
+    assert_eq!(app.history.start_index, 40);
+    assert!(!app.history.exhausted);
+    assert!(app.history.request.is_none());
+    assert!(!cells_contain_text(&app.history.cells, "question 0"));
+    assert!(cells_contain_text(&app.history.cells, "question 20"));
+    assert!(cells_contain_text(&app.history.cells, "answer 79"));
 
-    let base_before = app.transcript_cache.base_id();
-    let len_before = app.cells.len();
-    app.history_request = Some(5);
+    let base_before = app.history.cache.base_id();
+    let len_before = app.history.cells.len();
+    app.history.request = Some(5);
     app.on_event(AgentEvent::HistoryPage {
         request_id: 5,
         start_index: 20,
@@ -289,20 +289,20 @@ async fn session_change_windows_history_and_pages_prepend_without_renumbering() 
         has_more: true,
         messages: messages[20..40].to_vec(),
     });
-    assert_eq!(app.history_start_index, 20);
-    assert!(!app.history_exhausted);
-    assert!(app.history_request.is_none());
-    let added = app.cells.len() - len_before;
+    assert_eq!(app.history.start_index, 20);
+    assert!(!app.history.exhausted);
+    assert!(app.history.request.is_none());
+    let added = app.history.cells.len() - len_before;
     assert!(added > 0);
     assert_eq!(
-        base_before - app.transcript_cache.base_id(),
+        base_before - app.history.cache.base_id(),
         added as u64,
         "prepending must renumber only the new cells"
     );
-    assert!(cells_contain_text(&app.cells, "question 10"));
-    assert!(cells_contain_text(&app.cells, "answer 79"));
+    assert!(cells_contain_text(&app.history.cells, "question 10"));
+    assert!(cells_contain_text(&app.history.cells, "answer 79"));
 
-    let before_stale = app.cells.len();
+    let before_stale = app.history.cells.len();
     app.on_event(AgentEvent::HistoryPage {
         request_id: 5,
         start_index: 10,
@@ -311,9 +311,13 @@ async fn session_change_windows_history_and_pages_prepend_without_renumbering() 
         has_more: true,
         messages: messages[10..20].to_vec(),
     });
-    assert_eq!(app.cells.len(), before_stale, "stale page must be ignored");
+    assert_eq!(
+        app.history.cells.len(),
+        before_stale,
+        "stale page must be ignored"
+    );
 
-    app.history_request = Some(6);
+    app.history.request = Some(6);
     app.on_event(AgentEvent::HistoryPage {
         request_id: 6,
         start_index: 0,
@@ -322,14 +326,14 @@ async fn session_change_windows_history_and_pages_prepend_without_renumbering() 
         has_more: false,
         messages: messages[..20].to_vec(),
     });
-    assert_eq!(app.history_start_index, 0);
-    assert!(app.history_exhausted);
-    assert!(cells_contain_text(&app.cells, "question 0"));
-    assert!(cells_contain_text(&app.cells, "answer 79"));
+    assert_eq!(app.history.start_index, 0);
+    assert!(app.history.exhausted);
+    assert!(cells_contain_text(&app.history.cells, "question 0"));
+    assert!(cells_contain_text(&app.history.cells, "answer 79"));
 
     app.maybe_request_history(true);
     assert!(
-        app.history_request.is_none(),
+        app.history.request.is_none(),
         "exhausted history must not issue another request"
     );
 }
@@ -354,48 +358,49 @@ async fn history_budget_evicts_lru_chunks_and_reloads_forward_gap() {
     // Load nine single-message older pages, pushing the chunk cache over
     // its configured bound.
     for (page, request_id) in (0..9).zip(100u64..) {
-        let end = app.history_start_index;
+        let end = app.history.start_index;
         let start = end.saturating_sub(1);
-        app.history_request = Some(request_id);
+        app.history.request = Some(request_id);
         app.on_event(AgentEvent::HistoryPage {
             request_id,
             start_index: start,
             end_index: end,
-            total: app.history_total,
+            total: app.history.total,
             has_more: start > 0,
             messages: vec![Message::user(format!("old page {page}"))],
         });
     }
-    assert!(app.history_chunks.len() > MAX_LOADED_HISTORY_CHUNKS);
-    let cells_before = app.cells.len();
-    let base = app.transcript_cache.base_id();
+    assert!(app.history.chunks.len() > MAX_LOADED_HISTORY_CHUNKS);
+    let cells_before = app.history.cells.len();
+    let base = app.history.cache.base_id();
     let visible_front = [(0usize, base, base)];
-    assert!(app.enforce_history_budget(&visible_front));
-    assert!(app.history_chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
-    assert!(app.cells.len() < cells_before);
-    assert!(app.history_end_index < app.history_total);
-    assert!(!app.placeholder_cells.is_empty());
+    assert!(app.history.enforce_budget(&visible_front));
+    assert!(app.history.chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
+    assert!(app.history.cells.len() < cells_before);
+    assert!(app.history.end_index < app.history.total);
+    assert!(!app.history.placeholder_cells.is_empty());
     assert_eq!(
-        app.history_chunks
+        app.history
+            .chunks
             .iter()
             .map(|chunk| chunk.cell_count)
             .sum::<usize>(),
-        app.cells.len()
+        app.history.cells.len()
     );
     assert_eq!(
-        app.history_chunks.front().map(|chunk| chunk.start_index),
-        Some(app.history_start_index)
+        app.history.chunks.front().map(|chunk| chunk.start_index),
+        Some(app.history.start_index)
     );
     assert_eq!(
-        app.history_chunks.back().map(|chunk| chunk.end_index),
-        Some(app.history_end_index)
+        app.history.chunks.back().map(|chunk| chunk.end_index),
+        Some(app.history.end_index)
     );
 
     // Reaching the placeholder requests the next newer page.
     app.maybe_request_newer_history(true);
-    let request_id = app.history_request.expect("newer page request");
-    let old_end = app.history_end_index;
-    let end_index = (old_end + HISTORY_PAGE_MESSAGES).min(app.history_total);
+    let request_id = app.history.request.expect("newer page request");
+    let old_end = app.history.end_index;
+    let end_index = (old_end + HISTORY_PAGE_MESSAGES).min(app.history.total);
     let messages: Vec<Message> = (old_end..end_index)
         .map(|index| Message::user(format!("reloaded {index}")))
         .collect();
@@ -403,31 +408,34 @@ async fn history_budget_evicts_lru_chunks_and_reloads_forward_gap() {
         request_id,
         start_index: old_end,
         end_index,
-        total: app.history_total,
+        total: app.history.total,
         has_more: false,
         messages,
     });
-    assert_eq!(app.history_end_index, end_index);
-    if app.history_end_index == app.history_total {
-        assert!(app.placeholder_cells.is_empty());
+    assert_eq!(app.history.end_index, end_index);
+    if app.history.end_index == app.history.total {
+        assert!(app.history.placeholder_cells.is_empty());
     }
     assert_eq!(
-        app.history_chunks
+        app.history
+            .chunks
             .iter()
             .map(|chunk| chunk.cell_count)
             .sum::<usize>(),
-        app.cells.len()
+        app.history.cells.len()
     );
 
     // Viewing the back of history evicts front chunks instead; reloading
     // older pages later advances the start cursor correctly.
-    let back_cell_id = base + app.cells.len() as u64 - 1;
-    let before_start = app.history_start_index;
-    let before_base = app.transcript_cache.base_id();
-    assert!(app.enforce_history_budget(&[(0, back_cell_id, back_cell_id)]));
-    assert!(app.history_start_index >= before_start);
-    assert!(app.transcript_cache.base_id() >= before_base);
-    assert!(app.history_chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
+    let back_cell_id = base + app.history.cells.len() as u64 - 1;
+    let before_start = app.history.start_index;
+    let before_base = app.history.cache.base_id();
+    assert!(app
+        .history
+        .enforce_budget(&[(0, back_cell_id, back_cell_id)]));
+    assert!(app.history.start_index >= before_start);
+    assert!(app.history.cache.base_id() >= before_base);
+    assert!(app.history.chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
 }
 
 #[tokio::test]
@@ -461,27 +469,27 @@ async fn forward_history_reload_keeps_tool_turns_with_their_results() {
     }
     let cells = history_cells_from_messages(&messages[16..20], &app.provider, &app.model);
     let cell_count = cells.len();
-    app.cells = cells;
+    app.history.cells = cells;
     app.live_cells.clear();
-    app.placeholder_cells.clear();
-    app.transcript_cache.reset();
-    app.history_chunks.clear();
-    app.history_chunks.push_back(HistoryChunk {
+    app.history.placeholder_cells.clear();
+    app.history.cache.reset();
+    app.history.chunks.clear();
+    app.history.chunks.push_back(HistoryChunk {
         start_index: 16,
         end_index: 20,
         cell_count,
         last_used: 0,
     });
-    app.history_start_index = 16;
-    app.history_end_index = 20;
-    app.history_total = messages.len();
-    app.history_exhausted = false;
+    app.history.start_index = 16;
+    app.history.end_index = 20;
+    app.history.total = messages.len();
+    app.history.exhausted = false;
 
     // The forward request lands mid-turn (index 25); the host extends it to
     // the next user boundary and the TUI appends the whole aligned slice.
     let page = tcode_core::history_page_from_messages(&messages, 25, 5);
     assert_eq!((page.start_index, page.end_index), (20, 28));
-    app.history_request = Some(77);
+    app.history.request = Some(77);
     app.on_event(AgentEvent::HistoryPage {
         request_id: 77,
         start_index: page.start_index,
@@ -491,16 +499,16 @@ async fn forward_history_reload_keeps_tool_turns_with_their_results() {
         messages: page.messages,
     });
 
-    assert_eq!(app.history_end_index, 28);
+    assert_eq!(app.history.end_index, 28);
     assert_eq!(
-        app.history_chunks.back().map(|chunk| chunk.end_index),
+        app.history.chunks.back().map(|chunk| chunk.end_index),
         Some(28)
     );
-    assert!(cells_contain_text(&app.cells, "answer 5"));
-    assert!(cells_contain_text(&app.cells, "answer 6"));
+    assert!(cells_contain_text(&app.history.cells, "answer 5"));
+    assert!(cells_contain_text(&app.history.cells, "answer 6"));
     let mut tool_entries = 0;
     let mut missing_results = 0;
-    for cell in &app.cells {
+    for cell in &app.history.cells {
         match cell {
             TranscriptCell::ToolCard(tool) => {
                 tool_entries += 1;
@@ -528,20 +536,20 @@ async fn forward_history_reload_keeps_tool_turns_with_their_results() {
 #[tokio::test]
 async fn history_requests_require_near_top_and_no_overlay() {
     let mut app = offline_test_app().await;
-    app.history_start_index = 10;
-    app.history_exhausted = false;
+    app.history.start_index = 10;
+    app.history.exhausted = false;
     app.maybe_request_history(false);
-    assert!(app.history_request.is_none());
+    assert!(app.history.request.is_none());
     app.maybe_request_history(true);
-    let request_id = app.history_request.expect("near-top request");
+    let request_id = app.history.request.expect("near-top request");
     app.maybe_request_history(true);
-    assert_eq!(app.history_request, Some(request_id));
-    app.history_request = None;
+    assert_eq!(app.history.request, Some(request_id));
+    app.history.request = None;
     app.btw_modal = Some(BtwModal::new(1));
     app.maybe_request_history(true);
-    assert!(app.history_request.is_none());
+    assert!(app.history.request.is_none());
     app.btw_modal = None;
-    app.history_exhausted = true;
+    app.history.exhausted = true;
     app.maybe_request_history(true);
-    assert!(app.history_request.is_none());
+    assert!(app.history.request.is_none());
 }

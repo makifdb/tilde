@@ -107,26 +107,27 @@ async fn btw_modal_pages_older_history_from_snapshot() {
     }));
     {
         let modal = app.btw_modal.as_ref().unwrap();
-        assert_eq!(modal.history_start_index, 40);
-        assert!(!modal.history_exhausted);
-        assert!(modal.history_request.is_none());
-        assert!(cells_contain_text(&modal.history, "question 20"));
-        assert!(cells_contain_text(&modal.history, "answer 79"));
-        assert!(!cells_contain_text(&modal.history, "question 0"));
+        assert_eq!(modal.history.start_index, 40);
+        assert!(!modal.history.exhausted);
+        assert!(modal.history.request.is_none());
+        assert!(cells_contain_text(&modal.history.cells, "question 20"));
+        assert!(cells_contain_text(&modal.history.cells, "answer 79"));
+        assert!(!cells_contain_text(&modal.history.cells, "question 0"));
     }
 
     app.maybe_request_btw_history(id, false);
-    assert!(app.btw_modal.as_ref().unwrap().history_request.is_none());
+    assert!(app.btw_modal.as_ref().unwrap().history.request.is_none());
     app.maybe_request_btw_history(id, true);
     let request_id = app
         .btw_modal
         .as_ref()
         .unwrap()
-        .history_request
+        .history
+        .request
         .expect("modal history request");
     assert_ne!(request_id, HISTORY_SNAPSHOT_REQUEST_ID);
-    let base_before = app.btw_modal.as_ref().unwrap().history_cache.base_id();
-    let len_before = app.btw_modal.as_ref().unwrap().history.len();
+    let base_before = app.btw_modal.as_ref().unwrap().history.cache.base_id();
+    let len_before = app.btw_modal.as_ref().unwrap().history.cells.len();
 
     app.on_event(wrapped(AgentEvent::HistoryPage {
         request_id,
@@ -138,17 +139,17 @@ async fn btw_modal_pages_older_history_from_snapshot() {
     }));
     {
         let modal = app.btw_modal.as_ref().unwrap();
-        assert_eq!(modal.history_start_index, 0);
-        assert!(modal.history_exhausted);
-        assert!(modal.history_request.is_none());
-        let added = modal.history.len() - len_before;
+        assert_eq!(modal.history.start_index, 0);
+        assert!(modal.history.exhausted);
+        assert!(modal.history.request.is_none());
+        let added = modal.history.cells.len() - len_before;
         assert!(added > 0);
-        assert_eq!(base_before - modal.history_cache.base_id(), added as u64);
-        assert!(cells_contain_text(&modal.history, "question 0"));
-        assert!(cells_contain_text(&modal.history, "answer 79"));
+        assert_eq!(base_before - modal.history.cache.base_id(), added as u64);
+        assert!(cells_contain_text(&modal.history.cells, "question 0"));
+        assert!(cells_contain_text(&modal.history.cells, "answer 79"));
     }
     app.maybe_request_btw_history(id, true);
-    assert!(app.btw_modal.as_ref().unwrap().history_request.is_none());
+    assert!(app.btw_modal.as_ref().unwrap().history.request.is_none());
 }
 
 #[tokio::test]
@@ -169,9 +170,9 @@ async fn btw_modal_history_budget_evicts_and_reloads_gap() {
         messages: vec![Message::user("recent modal message")],
     }));
     for (page, request_id) in (0..9).zip(200u64..) {
-        let end = app.btw_modal.as_ref().unwrap().history_start_index;
+        let end = app.btw_modal.as_ref().unwrap().history.start_index;
         let start = end.saturating_sub(1);
-        app.btw_modal.as_mut().unwrap().history_request = Some(request_id);
+        app.btw_modal.as_mut().unwrap().history.request = Some(request_id);
         app.on_event(wrapped(AgentEvent::HistoryPage {
             request_id,
             start_index: start,
@@ -183,19 +184,20 @@ async fn btw_modal_history_budget_evicts_and_reloads_gap() {
     }
     {
         let modal = app.btw_modal.as_mut().unwrap();
-        assert!(modal.history_chunks.len() > MAX_LOADED_HISTORY_CHUNKS);
-        let base = modal.history_cache.base_id();
-        assert!(modal.enforce_history_budget(&[(0, base, base)]));
-        assert!(modal.history_chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
-        assert!(modal.history_end_index < modal.history_total);
-        assert!(!modal.placeholder_cells.is_empty());
+        assert!(modal.history.chunks.len() > MAX_LOADED_HISTORY_CHUNKS);
+        let base = modal.history.cache.base_id();
+        assert!(modal.history.enforce_budget(&[(0, base, base)]));
+        assert!(modal.history.chunks.len() <= MAX_LOADED_HISTORY_CHUNKS);
+        assert!(modal.history.end_index < modal.history.total);
+        assert!(!modal.history.placeholder_cells.is_empty());
         assert_eq!(
             modal
-                .history_chunks
+                .history
+                .chunks
                 .iter()
                 .map(|chunk| chunk.cell_count)
                 .sum::<usize>(),
-            modal.history.len()
+            modal.history.cells.len()
         );
     }
     app.maybe_request_btw_newer_history(id, true);
@@ -203,9 +205,10 @@ async fn btw_modal_history_budget_evicts_and_reloads_gap() {
         .btw_modal
         .as_ref()
         .unwrap()
-        .history_request
+        .history
+        .request
         .expect("modal newer page request");
-    let old_end = app.btw_modal.as_ref().unwrap().history_end_index;
+    let old_end = app.btw_modal.as_ref().unwrap().history.end_index;
     let end_index = (old_end + HISTORY_PAGE_MESSAGES).min(21);
     let messages: Vec<Message> = (old_end..end_index)
         .map(|index| Message::user(format!("modal reloaded {index}")))
@@ -219,15 +222,16 @@ async fn btw_modal_history_budget_evicts_and_reloads_gap() {
         messages,
     }));
     let modal = app.btw_modal.as_ref().unwrap();
-    assert_eq!(modal.history_end_index, 21);
-    assert!(modal.placeholder_cells.is_empty());
+    assert_eq!(modal.history.end_index, 21);
+    assert!(modal.history.placeholder_cells.is_empty());
     assert_eq!(
         modal
-            .history_chunks
+            .history
+            .chunks
             .iter()
             .map(|chunk| chunk.cell_count)
             .sum::<usize>(),
-        modal.history.len()
+        modal.history.cells.len()
     );
 }
 
@@ -264,10 +268,10 @@ async fn btw_command_streams_side_fork_events_without_touching_main_transcript()
     }));
     {
         let modal = app.btw_modal.as_ref().unwrap();
-        assert!(modal.history.iter().any(
+        assert!(modal.history.cells.iter().any(
             |cell| matches!(cell, TranscriptCell::User { text, .. } if text == "old question")
         ));
-        assert!(modal.history.iter().any(
+        assert!(modal.history.cells.iter().any(
             |cell| matches!(cell, TranscriptCell::Markdown { text, .. } if text == "old answer")
         ));
         assert_eq!(
@@ -318,7 +322,7 @@ async fn btw_command_streams_side_fork_events_without_touching_main_transcript()
             TranscriptCell::ToolCard(_) | TranscriptCell::ToolGroup(_)
         )));
     }
-    assert!(app.cells.is_empty());
+    assert!(app.history.cells.is_empty());
     assert!(app.pending.is_empty());
     assert!(app.live.is_empty());
     assert!(app.last_assistant_text.is_empty());
@@ -352,7 +356,7 @@ async fn btw_command_streams_side_fork_events_without_touching_main_transcript()
     assert_eq!(app.btw_modal.as_ref().unwrap().phase, BtwPhase::Done);
     app.on_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     assert!(app.btw_modal.is_none());
-    assert!(app.cells.is_empty() && app.pending.is_empty());
+    assert!(app.history.cells.is_empty() && app.pending.is_empty());
 }
 
 #[tokio::test]
@@ -407,7 +411,7 @@ async fn btw_ctrl_s_saves_the_side_fork_as_a_new_session() {
         app.toast.as_ref().map(|toast| toast.text.as_str()),
         Some("saved fork · base (btw)")
     );
-    assert!(app.cells.is_empty() && app.pending.is_empty());
+    assert!(app.history.cells.is_empty() && app.pending.is_empty());
 }
 
 #[tokio::test]
@@ -563,7 +567,7 @@ async fn btw_modal_mouse_wheel_scrolls_conversation_only() {
     use ratatui::backend::TestBackend;
     let mut app = offline_test_app().await;
     app.run_command("/btw q");
-    app.btw_modal.as_mut().unwrap().history = (0..60)
+    app.btw_modal.as_mut().unwrap().history.cells = (0..60)
         .map(|index| TranscriptCell::Markdown {
             text: format!("history line {index}"),
             dim: false,
@@ -643,7 +647,7 @@ fn btw_modal_large_history_only_lays_out_visible_chunks() {
     let mut modal = BtwModal::new(1);
     modal.phase = BtwPhase::Done;
     modal.started = true;
-    modal.history = (0..5_000)
+    modal.history.cells = (0..5_000)
         .map(|index| TranscriptCell::Markdown {
             text: format!("history row {index}"),
             dim: false,
@@ -674,18 +678,18 @@ fn btw_modal_large_history_only_lays_out_visible_chunks() {
     let bottom = draw(&mut modal);
     assert!(bottom.iter().any(|row| row.contains("history row 4999")));
     assert!(
-        modal.history_cache.cached_chunk_count() <= 4,
+        modal.history.cache.cached_chunk_count() <= 4,
         "modal laid out {} chunks for latest viewport",
-        modal.history_cache.cached_chunk_count()
+        modal.history.cache.cached_chunk_count()
     );
-    assert!(modal.history_cache.cached_line_count() < 250);
+    assert!(modal.history.cache.cached_line_count() < 250);
 
     modal.scroll.up(40);
     let scrolled = draw(&mut modal);
     assert!(!modal.scroll.is_latest());
     assert_ne!(scrolled, bottom);
-    assert!(modal.history_cache.cached_chunk_count() <= 6);
-    assert!(modal.history_cache.cached_line_count() < 400);
+    assert!(modal.history.cache.cached_chunk_count() <= 6);
+    assert!(modal.history.cache.cached_line_count() < 400);
 }
 
 #[test]
@@ -694,7 +698,7 @@ fn btw_modal_renders_large_centered_screen() {
     let mut modal = BtwModal::new(1);
     modal.started = true;
     modal.phase = BtwPhase::Done;
-    modal.history = vec![
+    modal.history.cells = vec![
         TranscriptCell::User {
             text: "earlier question".to_string(),
             attachments: Vec::new(),

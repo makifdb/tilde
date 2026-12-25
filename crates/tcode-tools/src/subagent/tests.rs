@@ -784,10 +784,10 @@ fn child_config_applies_thinking_toggle() {
         SubagentRole::Explorer,
         None,
         &provider,
-        None,
-        None,
-        None,
-        Some(true),
+        ChildOverrides {
+            thinking: Some(true),
+            ..Default::default()
+        },
     );
     assert_eq!(config.reasoning_effort.as_deref(), Some("low"));
     let config = build_child_config(
@@ -795,10 +795,10 @@ fn child_config_applies_thinking_toggle() {
         SubagentRole::Explorer,
         None,
         &provider,
-        None,
-        None,
-        None,
-        Some(false),
+        ChildOverrides {
+            thinking: Some(false),
+            ..Default::default()
+        },
     );
     assert_eq!(config.reasoning_effort.as_deref(), Some("off"));
     let mut off = base.clone();
@@ -808,10 +808,10 @@ fn child_config_applies_thinking_toggle() {
         SubagentRole::Explorer,
         None,
         &provider,
-        None,
-        None,
-        None,
-        Some(true),
+        ChildOverrides {
+            thinking: Some(true),
+            ..Default::default()
+        },
     );
     assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
 }
@@ -833,10 +833,7 @@ fn child_config_has_no_hardcoded_context_or_turn_caps() {
         SubagentRole::Explorer,
         None,
         &provider,
-        None,
-        None,
-        None,
-        None,
+        ChildOverrides::default(),
     );
     assert_eq!(config.max_turns, 0);
     assert_eq!(config.context_window_tokens, 321_000);
@@ -848,10 +845,11 @@ fn child_config_has_no_hardcoded_context_or_turn_caps() {
         SubagentRole::Explorer,
         None,
         &provider,
-        Some(5),
-        Some("deepseek-flash".to_string()),
-        None,
-        None,
+        ChildOverrides {
+            max_turns: Some(5),
+            model: Some("deepseek-flash".to_string()),
+            ..Default::default()
+        },
     );
     assert_eq!(config.max_turns, 5);
     assert_eq!(config.context_window_tokens, 1_048_576);

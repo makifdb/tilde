@@ -2,33 +2,10 @@
 
 use super::*;
 
-pub(super) struct ResumePlan {
-    pub(super) role: SubagentRole,
-    pub(super) provider: Arc<dyn Provider>,
-    pub(super) config: AgentConfig,
-    pub(super) search: bool,
-    pub(super) label: String,
-    pub(super) prompt: String,
-    pub(super) workspace: ChildWorkspace,
-    pub(super) manager: Arc<SubagentManager>,
-    pub(super) id: u64,
-    pub(super) background: bool,
-    pub(super) permits: Arc<Semaphore>,
-    pub(super) cancel: CancellationToken,
-    pub(super) steering: Arc<StdMutex<VecDeque<UserPrompt>>>,
-    pub(super) notify_activity: Arc<WorkspaceActivity>,
-    pub(super) notify_agent: String,
-    pub(super) history: Vec<Message>,
-    pub(super) run_token: u64,
-    pub(super) profile: Option<AgentProfile>,
-    pub(super) shell: Option<ShellConfig>,
-}
-
 pub(super) struct TaskLauncher {
     pub(super) role: SubagentRole,
     pub(super) provider: Arc<dyn Provider>,
     pub(super) config: Arc<StdMutex<AgentConfig>>,
-    pub(super) search: bool,
     pub(super) permits: Arc<Semaphore>,
     pub(super) manager: Weak<SubagentManager>,
     pub(super) profile: Option<AgentProfile>,
@@ -41,56 +18,49 @@ impl ResumeLauncher for TaskLauncher {
             .manager
             .upgrade()
             .ok_or_else(|| "task manager is no longer available".to_string())?;
-        let config = self
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let plan = prepare_resume(
-            self.role,
-            Arc::clone(&self.provider),
-            config,
-            self.search,
+        let launch = LaunchContext {
+            role: self.role,
+            provider: Arc::clone(&self.provider),
+            config: lock_config(&self.config),
             manager,
-            Arc::clone(&self.permits),
+            permits: Arc::clone(&self.permits),
+            profile: self.profile.clone(),
+            shell: self.shell.clone(),
+        };
+        let plan = prepare_resume(
+            launch,
             id,
             prompt,
             true,
-            None,
-            None,
-            None,
-            None,
+            ChildOverrides::default(),
             CancellationToken::new(),
-            self.profile.clone(),
-            self.shell.clone(),
         )
         .map_err(|error| error.to_string())?;
         tokio::spawn(async move {
-            let _ = execute_resume_plan(plan).await;
+            let _ = run_child(plan).await;
         });
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Validates that a finished task can continue and returns the plan for it.
 pub(super) fn prepare_resume(
-    role: SubagentRole,
-    provider: Arc<dyn Provider>,
-    mut config: AgentConfig,
-    _search: bool,
-    manager: Arc<SubagentManager>,
-    permits: Arc<Semaphore>,
+    launch: LaunchContext,
     id: u64,
     prompt: String,
     background: bool,
-    max_turns: Option<u32>,
-    model_override: Option<String>,
-    variant_override: Option<String>,
-    thinking_override: Option<bool>,
+    overrides: ChildOverrides,
     parent_cancel: CancellationToken,
-    launcher_profile: Option<AgentProfile>,
-    shell: Option<ShellConfig>,
-) -> Result<ResumePlan, ToolError> {
+) -> Result<ChildPlan, ToolError> {
+    let LaunchContext {
+        role,
+        provider,
+        mut config,
+        manager,
+        permits,
+        profile: launcher_profile,
+        shell,
+    } = launch;
     match manager.get(id) {
         None => {
             return Err(ToolError::Message(format!("no task #{id}")));
@@ -134,19 +104,20 @@ pub(super) fn prepare_resume(
         )));
     }
     let profile = snapshot.profile.clone().or(launcher_profile);
-    if let Some(model) = model_override {
+    if let Some(model) = overrides.model {
         apply_model_override(&mut config, &*provider, model);
     } else {
         config.model = snapshot.model.clone();
         config.context_window_tokens = snapshot.context_window_tokens;
     }
-    if let Some(variant) = variant_override {
+    if let Some(variant) = overrides.variant {
         config.reasoning_effort = Some(variant);
     } else {
         config.reasoning_effort = snapshot.variant.clone();
     }
-    if let Some(thinking) =
-        thinking_override.or_else(|| profile.as_ref().and_then(|profile| profile.thinking))
+    if let Some(thinking) = overrides
+        .thinking
+        .or_else(|| profile.as_ref().and_then(|profile| profile.thinking))
     {
         config.reasoning_effort = tcode_core::thinking_variant(
             &provider.resolved_name(),
@@ -155,7 +126,7 @@ pub(super) fn prepare_resume(
             thinking,
         );
     }
-    config.max_turns = max_turns.unwrap_or(0);
+    config.max_turns = overrides.max_turns.unwrap_or(0);
     config.system = Some(if let Some(profile) = profile.as_ref() {
         child_system_with(role, Some(profile), config.system.as_deref())
     } else {
@@ -197,11 +168,7 @@ pub(super) fn prepare_resume(
         }
         None => ChildWorkspace::Shared(context),
     };
-    let run_cancel = if background {
-        CancellationToken::new()
-    } else {
-        parent_cancel.child_token()
-    };
+    let run_cancel = child_cancel(background, &parent_cancel);
     let (steering, run_token) = manager
         .start_resume_scoped(id, background, prompt.clone(), run_cancel.clone())
         .map_err(ToolError::Message)?;
@@ -218,7 +185,7 @@ pub(super) fn prepare_resume(
             profile: profile.clone(),
         },
     );
-    Ok(ResumePlan {
+    Ok(ChildPlan {
         role,
         provider,
         config,
@@ -239,50 +206,4 @@ pub(super) fn prepare_resume(
         profile,
         shell,
     })
-}
-
-pub(super) async fn execute_resume_plan(plan: ResumePlan) -> Result<SubagentResult, RunFailure> {
-    let ResumePlan {
-        role,
-        provider,
-        config,
-        search,
-        label,
-        prompt,
-        workspace,
-        manager,
-        id,
-        background,
-        permits,
-        cancel,
-        steering,
-        notify_activity,
-        notify_agent,
-        history,
-        run_token,
-        profile,
-        shell,
-    } = plan;
-    run_child(
-        role,
-        provider,
-        config,
-        search,
-        label,
-        prompt,
-        workspace,
-        manager,
-        id,
-        background,
-        permits,
-        cancel,
-        steering,
-        notify_activity,
-        notify_agent,
-        history,
-        run_token,
-        profile,
-        shell,
-    )
-    .await
 }
