@@ -169,6 +169,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         jobs: Arc::new(JobManager::new(None)),
         auth,
         catalog: None,
+        recent_models: Vec::new(),
     }
 }
 
@@ -480,6 +481,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             jobs: Arc::new(JobManager::new(None)),
             auth: None,
             catalog: None,
+            recent_models: Vec::new(),
         },
     )
 }

@@ -79,10 +79,63 @@ pub(crate) fn catalog_subtitle(snapshot: &CatalogSnapshot) -> String {
     subtitle
 }
 
+pub(crate) fn split_model_ref(value: &str) -> Option<(&str, &str)> {
+    let (provider, id) = value.split_once('/')?;
+    (!provider.is_empty() && !id.is_empty()).then_some((provider, id))
+}
+
+pub(crate) fn remember_recent_model(recent: &mut Vec<String>, provider: &str, id: &str) {
+    let entry = format!("{provider}/{id}");
+    recent.retain(|item| item != &entry);
+    recent.insert(0, entry);
+    recent.truncate(tcode_core::RECENT_MODELS_MAX);
+}
+
+fn model_detail(model: &tcode_core::ModelInfo) -> String {
+    let mut detail = format!(
+        "{} · {} ctx · off-peak {}",
+        model.name,
+        model.context_label(),
+        model.off_peak_label()
+    );
+    if let Some(status) = model.status.as_deref() {
+        detail.push_str(&format!(" · {status}"));
+    }
+    if !model.updated.is_empty() {
+        detail.push_str(&format!(" · {}", model.updated));
+    }
+    detail
+}
+
+fn model_list_item(
+    model: &tcode_core::ModelInfo,
+    show_provider: bool,
+    is_current: bool,
+) -> PaletteItem {
+    let label = if show_provider {
+        format!(
+            "{}{}/{}",
+            if is_current { "● " } else { "  " },
+            model.provider,
+            model.id
+        )
+    } else {
+        format!("{}{}", if is_current { "● " } else { "  " }, model.id)
+    };
+    PaletteItem {
+        label,
+        detail: model_detail(model),
+        value: model_choice_value(&model.provider, &model.id),
+        header: false,
+    }
+}
+
 pub(crate) fn model_scope_items(
     models: &[tcode_core::ModelInfo],
     current_provider: &str,
+    current_model: &str,
     authenticated: &BTreeMap<String, bool>,
+    recent: &[String],
 ) -> (Vec<PaletteItem>, usize) {
     let current_catalog = tcode_core::catalog_provider(current_provider);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -99,7 +152,38 @@ pub(crate) fn model_scope_items(
         .keys()
         .filter(|provider| is_authenticated(provider))
         .count();
-    let mut items = Vec::with_capacity(counts.len() + 3);
+    let mut items = Vec::with_capacity(counts.len() + 6);
+    let mut recent_rows = Vec::new();
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for entry in recent {
+        let Some((provider, id)) = split_model_ref(entry) else {
+            continue;
+        };
+        if !is_authenticated(provider)
+            || seen
+                .iter()
+                .any(|(seen_provider, seen_id)| *seen_provider == provider && *seen_id == id)
+        {
+            continue;
+        }
+        let Some(model) = models
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+        else {
+            continue;
+        };
+        seen.push((provider, id));
+        recent_rows.push(model_list_item(
+            model,
+            true,
+            model.provider == current_catalog && model.id == current_model,
+        ));
+    }
+    if !recent_rows.is_empty() {
+        items.push(PaletteItem::header("Recent"));
+        items.extend(recent_rows);
+    }
+    let all_selected = items.len();
     items.push(PaletteItem {
         label: "  All models".to_string(),
         detail: format!(
@@ -148,7 +232,7 @@ pub(crate) fn model_scope_items(
         items.push(PaletteItem::header("Not configured"));
         items.extend(missing_rows);
     }
-    (items, 0)
+    (items, all_selected)
 }
 
 pub(crate) fn model_list_items<'a>(
@@ -156,45 +240,61 @@ pub(crate) fn model_list_items<'a>(
     show_provider: bool,
     current_provider: &str,
     current_model: &str,
+    recent: &[String],
 ) -> (Vec<PaletteItem>, usize) {
     let current_catalog = tcode_core::catalog_provider(current_provider);
-    let models = models.into_iter();
-    let mut items = Vec::with_capacity(models.size_hint().0);
-    let mut selected = 0;
-    for (index, model) in models.enumerate() {
-        let is_current = model.provider == current_catalog && model.id == current_model;
-        if is_current {
-            selected = index;
-        }
-        let mut detail = format!(
-            "{} · {} ctx · off-peak {}",
-            model.name,
-            model.context_label(),
-            model.off_peak_label()
-        );
-        if let Some(status) = model.status.as_deref() {
-            detail.push_str(&format!(" · {status}"));
-        }
-        if !model.updated.is_empty() {
-            detail.push_str(&format!(" · {}", model.updated));
-        }
-        let label = if show_provider {
-            format!(
-                "{}{}/{}",
-                if is_current { "● " } else { "  " },
-                model.provider,
-                model.id
-            )
-        } else {
-            format!("{}{}", if is_current { "● " } else { "  " }, model.id)
+    let models: Vec<&tcode_core::ModelInfo> = models.into_iter().collect();
+    let is_current = |model: &tcode_core::ModelInfo| {
+        model.provider == current_catalog && model.id == current_model
+    };
+    let mut items = Vec::with_capacity(models.len() + 2);
+    let mut recent_refs: Vec<(&str, &str)> = Vec::new();
+    let mut recent_items = Vec::new();
+    let mut selected = None;
+    for entry in recent {
+        let Some((provider, id)) = split_model_ref(entry) else {
+            continue;
         };
-        items.push(PaletteItem {
-            label,
-            detail,
-            value: model_choice_value(&model.provider, &model.id),
-            header: false,
-        });
+        if recent_refs
+            .iter()
+            .any(|(seen_provider, seen_id)| *seen_provider == provider && *seen_id == id)
+        {
+            continue;
+        }
+        let Some(model) = models
+            .iter()
+            .copied()
+            .find(|model| model.provider == provider && model.id == id)
+        else {
+            continue;
+        };
+        recent_refs.push((provider, id));
+        let current = is_current(model);
+        if current {
+            selected = Some(items.len() + 1 + recent_items.len());
+        }
+        recent_items.push(model_list_item(model, show_provider, current));
     }
+    if !recent_items.is_empty() {
+        items.push(PaletteItem::header("Recent"));
+        items.extend(recent_items);
+    }
+    for model in models {
+        if recent_refs
+            .iter()
+            .any(|(provider, id)| *provider == model.provider && *id == model.id)
+        {
+            continue;
+        }
+        let current = is_current(model);
+        if current {
+            selected = Some(items.len());
+        }
+        items.push(model_list_item(model, show_provider, current));
+    }
+    let selected = selected
+        .or_else(|| items.iter().position(|item| !item.header))
+        .unwrap_or(0);
     (items, selected)
 }
 
@@ -210,8 +310,13 @@ impl App {
             return;
         }
         let authenticated = self.provider_auth_map();
-        let (items, default_selected) =
-            model_scope_items(&snapshot.models, &self.provider, &authenticated);
+        let (items, default_selected) = model_scope_items(
+            &snapshot.models,
+            &self.provider,
+            &self.model,
+            &authenticated,
+            &self.recent_models,
+        );
         let selected = preferred
             .and_then(|provider| {
                 items
@@ -259,6 +364,7 @@ impl App {
             show_provider,
             &self.provider,
             &self.model,
+            &self.recent_models,
         );
         let subtitle = match provider {
             Some(provider) => format!(

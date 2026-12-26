@@ -948,6 +948,7 @@ impl App {
         let provider = self.provider.clone();
         let model = self.model.clone();
         let variant = self.variant.clone();
+        let recent_models = include_model.then(|| self.recent_models.clone());
         let thinking_off = variant.as_deref() == Some(tcode_core::VARIANT_OFF);
         let variant_update = if thinking_off {
             // Keep the last level so `/thinking on` can restore it.
@@ -972,6 +973,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: recent_models.as_deref(),
         };
         self.save_selection(&selection);
     }
@@ -987,6 +989,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: None,
         };
         self.save_selection(&selection);
     }
@@ -1002,6 +1005,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: None,
         };
         self.save_selection(&selection);
     }
@@ -1017,6 +1021,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Set(self.notify),
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: None,
         };
         self.save_selection(&selection);
     }
@@ -1032,6 +1037,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Set(self.interrupt_on_steer),
             edit_diff_style: None,
+            recent_models: None,
         };
         self.save_selection(&selection);
     }
@@ -1047,6 +1053,7 @@ impl App {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: Some(self.edit_diff_style.as_str()),
+            recent_models: None,
         };
         self.save_selection(&selection);
     }
@@ -1092,6 +1099,7 @@ impl App {
             format!("model set to {} (next turn)", self.model)
         };
         self.push_local(&notice);
+        remember_recent_model(&mut self.recent_models, provider, &self.model);
         self.persist_selection(true);
         if opens_variants {
             self.open_variant_palette();
@@ -1462,6 +1470,11 @@ impl App {
                 }
             }
             PaletteKind::ModelScopes => {
+                if let Some((provider, id)) = parse_model_choice(&item.value) {
+                    self.clear_input();
+                    self.select_model(provider, id.to_string());
+                    return;
+                }
                 let provider = (!item.value.is_empty()).then_some(item.value.as_str());
                 let needs_auth = provider.is_some_and(|provider| {
                     self.auth.is_some()

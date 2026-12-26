@@ -3,6 +3,58 @@
 use super::*;
 
 #[test]
+fn recent_models_section_sits_at_top_and_skips_duplicates() {
+    let models = vec![
+        palette_model("deepseek", "flash", "Flash"),
+        palette_model("deepseek", "pro", "Pro"),
+        palette_model("openrouter", "vendor/x", "X"),
+    ];
+    let auth = BTreeMap::from([
+        ("deepseek".to_string(), true),
+        ("openrouter".to_string(), true),
+    ]);
+    let recent = vec![
+        "openrouter/vendor/x".to_string(),
+        "deepseek/pro".to_string(),
+        "deepseek/missing".to_string(),
+        "openrouter/vendor/x".to_string(),
+    ];
+
+    let (scopes, selected) = model_scope_items(&models, "deepseek", "flash", &auth, &recent);
+    assert!(scopes[0].header);
+    assert_eq!(scopes[0].label, "Recent");
+    assert!(!scopes[1].header);
+    assert_eq!(
+        parse_model_choice(&scopes[1].value),
+        Some(("openrouter", "vendor/x"))
+    );
+    assert_eq!(
+        parse_model_choice(&scopes[2].value),
+        Some(("deepseek", "pro"))
+    );
+    assert_eq!(scopes[selected].label, "  All models");
+    assert_eq!(selected, 3);
+
+    let (items, selected) = model_list_items(&models, true, "deepseek", "flash", &recent);
+    assert_eq!(items[0].label, "Recent");
+    assert_eq!(
+        parse_model_choice(&items[1].value),
+        Some(("openrouter", "vendor/x"))
+    );
+    assert_eq!(
+        parse_model_choice(&items[2].value),
+        Some(("deepseek", "pro"))
+    );
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        parse_model_choice(&items[3].value),
+        Some(("deepseek", "flash"))
+    );
+    assert!(items[3].label.starts_with("● "));
+    assert_eq!(selected, 3);
+}
+
+#[test]
 fn model_palettes_group_by_provider_and_keep_duplicate_ids() {
     let models = vec![
         palette_model("deepseek", "shared-model", "Shared DeepSeek"),
@@ -13,7 +65,8 @@ fn model_palettes_group_by_provider_and_keep_duplicate_ids() {
         ("deepseek".to_string(), true),
         ("openrouter".to_string(), false),
     ]);
-    let (scopes, selected) = model_scope_items(&models, "deepseek", &only_deepseek);
+    let (scopes, selected) =
+        model_scope_items(&models, "deepseek", "shared-model", &only_deepseek, &[]);
     assert_eq!(selected, 0);
     assert_eq!(scopes[0].value, "");
     assert!(scopes[0].detail.contains("1 model"), "{}", scopes[0].detail);
@@ -54,7 +107,7 @@ fn model_palettes_group_by_provider_and_keep_duplicate_ids() {
         ("deepseek".to_string(), true),
         ("openrouter".to_string(), true),
     ]);
-    let (scopes, selected) = model_scope_items(&models, "openrouter", &both);
+    let (scopes, selected) = model_scope_items(&models, "openrouter", "shared-model", &both, &[]);
     assert_eq!(selected, 0);
     assert!(
         scopes[0].detail.contains("3 models"),
@@ -73,7 +126,8 @@ fn model_palettes_group_by_provider_and_keep_duplicate_ids() {
     assert_eq!(scopes[3].value, "openrouter");
     assert!(scopes[3].detail.contains("current"), "{}", scopes[3].detail);
 
-    let (all_items, all_selected) = model_list_items(&models, true, "deepseek", "shared-model");
+    let (all_items, all_selected) =
+        model_list_items(&models, true, "deepseek", "shared-model", &[]);
     assert_eq!(all_selected, 0);
     assert_eq!(all_items.len(), 3);
     assert!(all_items[0].label.contains("deepseek/shared-model"));
@@ -107,7 +161,7 @@ fn model_palettes_group_by_provider_and_keep_duplicate_ids() {
         .cloned()
         .collect();
     let (provider_items, provider_selected) =
-        model_list_items(&openrouter_models, false, "openrouter", "shared-model");
+        model_list_items(&openrouter_models, false, "openrouter", "shared-model", &[]);
     assert_eq!(provider_selected, 0);
     assert_eq!(provider_items[0].label, "● shared-model");
     assert_eq!(provider_items[1].label, "  anthropic/claude-x");
@@ -294,6 +348,45 @@ async fn app_new_restores_config_mode_and_reasoning_visibility() {
 }
 
 #[tokio::test]
+async fn select_model_records_and_persists_recent_models() {
+    let path = temp_config_file("recent-models");
+    let mut app = auth_test_app(None);
+    app.provider = "deepseek".to_string();
+    app.model = "deepseek-flash".to_string();
+    app.catalog_snapshot = Arc::new(tcode_core::bundled_snapshot());
+    app.config_path = Some(path.clone());
+    app.recent_models = vec!["openrouter/vendor/x".to_string()];
+
+    app.select_model("deepseek", "deepseek-v4-pro".to_string());
+    assert_eq!(
+        app.recent_models.first().map(String::as_str),
+        Some("deepseek/deepseek-v4-pro")
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("recent_models = [\"deepseek/deepseek-v4-pro\", \"openrouter/vendor/x\"]"),
+        "{text}"
+    );
+
+    app.open_model_list(Some("deepseek"));
+    let palette = app.palette.as_ref().expect("deepseek models palette");
+    assert!(palette.items[0].header);
+    assert_eq!(palette.items[0].label, "Recent");
+    assert_eq!(
+        parse_model_choice(&palette.items[1].value),
+        Some(("deepseek", "deepseek-v4-pro"))
+    );
+
+    for index in 0..6 {
+        app.select_model("deepseek", format!("model-{index}"));
+    }
+    assert_eq!(app.recent_models.len(), tcode_core::RECENT_MODELS_MAX);
+    assert_eq!(app.recent_models[0], "deepseek/model-5");
+    assert_eq!(app.recent_models[1], "deepseek/model-4");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn model_selection_persists_provider_model_and_variant() {
     let path = temp_config_file("model");
     tcode_core::save_user_selection(
@@ -308,6 +401,7 @@ async fn model_selection_persists_provider_model_and_variant() {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: None,
         },
     )
     .unwrap();

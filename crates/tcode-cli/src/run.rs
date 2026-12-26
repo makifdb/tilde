@@ -182,6 +182,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
             jobs: setup.job_manager.clone(),
             auth: Some(auth),
             catalog: Some(catalog_options),
+            recent_models: loaded_config.recent_models(),
         };
         let goal = args.goal.map(|objective| GoalCommand::Set {
             objective,

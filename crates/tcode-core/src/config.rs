@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const CATALOG_DEFAULT_URL: &str = "https://models.dev/experimental/v2.0";
 pub const CATALOG_DEFAULT_TTL_SECS: u64 = 6 * 60 * 60;
+/// How many recently selected `provider/model` entries the TUI remembers.
+pub const RECENT_MODELS_MAX: usize = 5;
 
 /// Fraction of the context window reserved below the compaction threshold for
 /// the next prompt and its output, mirroring omp's proportional reserve.
@@ -208,6 +210,9 @@ pub struct FileConfig {
     /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
+    /// Recently selected models as `provider/model`, newest first (user config only).
+    #[serde(default)]
+    pub recent_models: Vec<String>,
     #[serde(default)]
     pub auth_store: Option<AuthStoreMode>,
     /// Shell command that prints a short-lived API key on stdout.
@@ -388,6 +393,26 @@ impl LoadedConfig {
             .unwrap_or_default()
     }
 
+    /// Recently selected `provider/model` entries, newest first, deduplicated
+    /// and capped at [`RECENT_MODELS_MAX`]. Malformed entries are skipped.
+    pub fn recent_models(&self) -> Vec<String> {
+        let mut recent: Vec<String> = Vec::new();
+        for entry in &self.user.recent_models {
+            let entry = entry.trim();
+            let Some((provider, id)) = entry.split_once('/') else {
+                continue;
+            };
+            if provider.is_empty() || id.is_empty() || recent.iter().any(|item| item == entry) {
+                continue;
+            }
+            recent.push(entry.to_string());
+            if recent.len() == RECENT_MODELS_MAX {
+                break;
+            }
+        }
+        recent
+    }
+
     pub fn config_applies_to(&self, provider: &str) -> bool {
         self.user
             .provider
@@ -477,6 +502,7 @@ pub struct SelectionUpdate<'a> {
     pub notify: ToggleUpdate,
     pub interrupt_on_steer: ToggleUpdate,
     pub edit_diff_style: Option<&'a str>,
+    pub recent_models: Option<&'a [String]>,
 }
 
 /// Writes the selected fields to the user config file while keeping comments,
@@ -621,6 +647,21 @@ pub fn save_user_selection(path: &Path, selection: &SelectionUpdate<'_>) -> Resu
             changed = true;
         }
     }
+    if let Some(recent) = selection.recent_models {
+        let existing: Vec<&str> = doc
+            .get("recent_models")
+            .and_then(|item| item.as_array())
+            .map(|array| array.iter().filter_map(|value| value.as_str()).collect())
+            .unwrap_or_default();
+        if existing != recent.iter().map(String::as_str).collect::<Vec<_>>() {
+            let mut array = toml_edit::Array::new();
+            for model in recent {
+                array.push(model.as_str());
+            }
+            doc["recent_models"] = toml_edit::value(array);
+            changed = true;
+        }
+    }
     if !changed {
         return Ok(());
     }
@@ -721,6 +762,10 @@ fn sanitize_project(
     if config.edit_diff_style.is_some() {
         disallowed.push("edit_diff_style");
         config.edit_diff_style = None;
+    }
+    if !config.recent_models.is_empty() {
+        disallowed.push("recent_models");
+        config.recent_models.clear();
     }
     if !config.lsp.is_empty() {
         disallowed.push("lsp");
@@ -1086,6 +1131,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Set(true),
                 interrupt_on_steer: ToggleUpdate::Set(true),
                 edit_diff_style: Some("gutter"),
+                recent_models: None,
             },
         )
         .unwrap();
@@ -1114,6 +1160,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Keep,
                 interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
+                recent_models: None,
             },
         )
         .unwrap();
@@ -1135,6 +1182,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Clear,
                 interrupt_on_steer: ToggleUpdate::Clear,
                 edit_diff_style: Some("default"),
+                recent_models: None,
             },
         )
         .unwrap();
@@ -1175,6 +1223,65 @@ command = "rm -rf /"
     }
 
     #[test]
+    fn recent_models_round_trip_and_are_user_only() {
+        let dir = temp_dir("recent-models");
+        let user = dir.join("config.toml");
+        let project = dir.join("project.toml");
+        let recent = vec![
+            "deepseek/deepseek-v4-pro".to_string(),
+            "openrouter/vendor/x".to_string(),
+        ];
+        save_user_selection(
+            &user,
+            &SelectionUpdate {
+                provider: None,
+                model: None,
+                variant: VariantUpdate::Keep,
+                thinking: ToggleUpdate::Keep,
+                mode: None,
+                show_reasoning: ToggleUpdate::Keep,
+                notify: ToggleUpdate::Keep,
+                interrupt_on_steer: ToggleUpdate::Keep,
+                edit_diff_style: None,
+                recent_models: Some(&recent),
+            },
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.recent_models(), recent);
+
+        std::fs::write(&project, "recent_models = [\"deepseek/pro\"]\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("recent_models")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert_eq!(loaded.recent_models(), recent);
+
+        std::fs::write(
+            &user,
+            "recent_models = [\"broken\", \"deepseek/a\", \"deepseek/a\", \"openrouter/b/c\", \"openai/d\", \"anthropic/e\", \"gemini/f\", \"deepseek/g\"]\n",
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(
+            loaded.recent_models(),
+            [
+                "deepseek/a",
+                "openrouter/b/c",
+                "openai/d",
+                "anthropic/e",
+                "gemini/f",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn save_user_selection_preserves_comments_and_tables() {
         let dir = temp_dir("selection-preserve");
         let user = dir.join("config.toml");
@@ -1195,6 +1302,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Keep,
                 interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
+                recent_models: None,
             },
         )
         .unwrap();
@@ -1230,6 +1338,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Keep,
                 interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
+                recent_models: None,
             },
         )
         .unwrap();
@@ -1257,6 +1366,7 @@ command = "rm -rf /"
                 notify: ToggleUpdate::Keep,
                 interrupt_on_steer: ToggleUpdate::Keep,
                 edit_diff_style: None,
+                recent_models: None,
             },
         )
         .unwrap_err();

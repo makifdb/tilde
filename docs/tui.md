@@ -154,7 +154,10 @@ Remove stored credentials with:
 
 Inside the TUI, type `/` to open the command palette and choose `/models`.
 The picker opens with the cursor on `All models`, followed by `Authenticated`
-and `Not configured` provider sections from the active catalog. `All models`
+and `Not configured` provider sections from the active catalog. Up to five
+recently selected models appear under a `Recent` section at the top of the
+picker and of model lists, newest first, persisted as `recent_models` in the
+user config. `All models`
 contains only models from authenticated providers; the combined list prefixes
 each model with its provider (`provider/model`), so the same model id can appear
 under multiple providers. Each provider list shows its models with context,

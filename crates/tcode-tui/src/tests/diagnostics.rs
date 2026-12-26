@@ -654,6 +654,7 @@ async fn session_restore_and_catalog_clear_do_not_persist_selection() {
             notify: tcode_core::ToggleUpdate::Keep,
             interrupt_on_steer: tcode_core::ToggleUpdate::Keep,
             edit_diff_style: None,
+            recent_models: None,
         },
     )
     .unwrap();

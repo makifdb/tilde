@@ -89,7 +89,8 @@ mod terminal;
 mod tool_view;
 mod transcript;
 use catalog::{
-    catalog_refresh_needed, spawn_catalog_refresh, CatalogOutcome, CatalogRefreshReason,
+    catalog_refresh_needed, remember_recent_model, spawn_catalog_refresh, CatalogOutcome,
+    CatalogRefreshReason,
 };
 
 use markdown::{render_markdown, wrap_spans, MarkdownLine};
@@ -192,6 +193,8 @@ pub struct TuiConfig {
     pub auth: Option<TuiAuthConfig>,
     /// Online model catalog settings; `None` in unit tests uses the bundled snapshot.
     pub catalog: Option<CatalogOptions>,
+    /// Recently selected `provider/model` entries, newest first.
+    pub recent_models: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -518,6 +521,8 @@ struct App {
     /// pickers and `/usage` never depend on the process-wide snapshot.
     catalog_snapshot: std::sync::Arc<tcode_core::CatalogSnapshot>,
     catalog_refresh_request: Option<CatalogRefreshReason>,
+    /// Recent model picks as `provider/model`, newest first.
+    recent_models: Vec<String>,
     usage: Usage,
     session_usage: Usage,
     prefix_previous: Option<PrefixInfo>,
@@ -983,6 +988,7 @@ impl App {
             catalog: config.catalog,
             catalog_snapshot: tcode_core::catalog_snapshot(),
             catalog_refresh_request: None,
+            recent_models: config.recent_models,
             usage: Usage::default(),
             session_usage: Usage::default(),
             prefix_previous: None,
