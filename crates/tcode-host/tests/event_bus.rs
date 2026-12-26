@@ -468,18 +468,71 @@ async fn session_switch_hook_fires_for_undo_fork_and_new() {
 
     let calls = calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 3, "{calls:?}");
-    for (index, suffix) in ["-undo-", "-fork-", "-new-"].iter().enumerate() {
-        let (path, blob) = &calls[index];
+    let source_blob = source.with_extension("blobs");
+    assert_eq!(calls[0].0.as_deref(), Some(source.as_path()));
+    assert_eq!(calls[0].1, source_blob);
+    for (index, suffix) in ["-fork-", "-new-"].iter().enumerate() {
+        let (path, blob) = &calls[index + 1];
         let path = path.as_ref().expect("session path");
         assert!(
             path.to_string_lossy().contains(suffix),
-            "call {index}: {} missing {suffix}",
+            "call {}: {} missing {suffix}",
+            index + 1,
             path.display()
         );
         assert_eq!(blob, &path.with_extension("blobs"));
     }
     assert_ne!(calls[0].0, calls[1].0);
     assert_ne!(calls[1].0, calls[2].0);
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn undo_rewinds_the_existing_session_file_in_place() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-undo-in-place-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let source = dir.join("main.jsonl");
+    let (session, messages) = Session::open(&source).unwrap();
+    let provider = Arc::new(MockProvider::new("ok"));
+    let context =
+        ToolContext::new_with_blob_dir(&cwd, &[], source.with_extension("blobs")).unwrap();
+    let (handle, mut events) = LocalHost::spawn_with(
+        provider,
+        AgentConfig::default(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::DenyAll),
+        context,
+        Some(session),
+        messages,
+    );
+
+    handle.prompt("first prompt");
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+    handle.prompt("second prompt");
+    assert_eq!(wait_for_run_finished(&mut events).await, RunEnd::Completed);
+    handle.undo();
+    wait_for_session_reason(&mut events, "undo").await;
+
+    let jsonl: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    assert_eq!(jsonl, vec![source.clone()], "undo created a session copy");
+    let (_, messages) = Session::peek(&source).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].text(), "first prompt");
+
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -539,9 +592,8 @@ async fn session_switch_hook_fires_for_leaf_and_retry() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0].0.as_deref(), Some(source.as_path()));
     assert_eq!(calls[0].1, source.with_extension("blobs"));
-    let retry_path = calls[1].0.as_ref().expect("retry path");
-    assert!(retry_path.to_string_lossy().contains("-retry-"));
-    assert_eq!(calls[1].1, retry_path.with_extension("blobs"));
+    assert_eq!(calls[1].0.as_deref(), Some(source.as_path()));
+    assert_eq!(calls[1].1, source.with_extension("blobs"));
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

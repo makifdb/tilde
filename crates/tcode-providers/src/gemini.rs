@@ -12,6 +12,7 @@ use tcode_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments::{plan_attachments, AttachmentDecision, Omissions};
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
 use crate::transport::{build_client, next_chunk, send_with_retry};
@@ -191,7 +192,9 @@ fn build_request(request: &CompletionRequest) -> Value {
         }
     }
     let mut contents: Vec<Value> = Vec::new();
-    for message in &request.messages {
+    let planned = plan_attachments(&request.messages, true, true);
+    for (message_index, message) in request.messages.iter().enumerate() {
+        let decisions = &planned[message_index];
         match message.role {
             Role::System => {
                 let text = message.text();
@@ -201,14 +204,32 @@ fn build_request(request: &CompletionRequest) -> Value {
             }
             Role::User => {
                 let mut parts = Vec::new();
+                let mut omissions = Omissions::default();
+                let mut attachment_index = 0usize;
                 for block in &message.blocks {
                     match block {
                         ContentBlock::Text(text) => parts.push(json!({"text": text.as_ref()})),
                         ContentBlock::Attachment(attachment) => {
-                            parts.push(attachment_part(attachment));
+                            let decision = decisions
+                                .get(attachment_index)
+                                .copied()
+                                .unwrap_or(AttachmentDecision::Keep);
+                            attachment_index += 1;
+                            match decision {
+                                AttachmentDecision::Keep => {
+                                    parts.push(attachment_part(attachment));
+                                }
+                                AttachmentDecision::OmitUnsupported
+                                | AttachmentDecision::OmitBudget => {
+                                    omissions.record(attachment.modality(), decision);
+                                }
+                            }
                         }
                         _ => {}
                     }
+                }
+                if let Some(note) = omissions.note() {
+                    parts.push(json!({"text": note}));
                 }
                 if parts.is_empty() {
                     parts.push(json!({"text": "(empty)"}));
@@ -243,6 +264,8 @@ fn build_request(request: &CompletionRequest) -> Value {
             }
             Role::Tool => {
                 let mut parts = Vec::new();
+                let mut omissions = Omissions::default();
+                let mut attachment_index = 0usize;
                 for result in message.tool_results() {
                     let name = call_names
                         .get(result.call_id.as_ref())
@@ -258,8 +281,24 @@ fn build_request(request: &CompletionRequest) -> Value {
                         }
                     }));
                     for attachment in &result.attachments {
-                        parts.push(attachment_part(attachment));
+                        let decision = decisions
+                            .get(attachment_index)
+                            .copied()
+                            .unwrap_or(AttachmentDecision::Keep);
+                        attachment_index += 1;
+                        match decision {
+                            AttachmentDecision::Keep => {
+                                parts.push(attachment_part(attachment));
+                            }
+                            AttachmentDecision::OmitUnsupported
+                            | AttachmentDecision::OmitBudget => {
+                                omissions.record(attachment.modality(), decision);
+                            }
+                        }
                     }
+                }
+                if let Some(note) = omissions.note() {
+                    parts.push(json!({"text": note}));
                 }
                 if !parts.is_empty() {
                     push_content(&mut contents, "user", parts);
@@ -409,7 +448,7 @@ fn encode_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tcode_core::{Message, ToolCall, ToolResult};
+    use tcode_core::{AttachmentBlock, Message, ToolCall, ToolResult};
 
     #[tokio::test]
     async fn streams_thoughts_function_calls_and_usage() {
@@ -528,6 +567,41 @@ mod tests {
         }
         server.join().unwrap();
         assert_eq!(text, "ok");
+    }
+
+    #[test]
+    fn request_budget_omits_old_images_with_a_note() {
+        let attachment = AttachmentBlock {
+            mime: "image/png".into(),
+            data: "QUJD".into(),
+            name: Some("shot.png".into()),
+            width: Some(1),
+            height: Some(1),
+            bytes: 3,
+        };
+        let messages = vec![Message::user_with_attachments(
+            "many",
+            (0..18).map(|_| attachment.clone()).collect(),
+        )];
+        let request = CompletionRequest {
+            model: "gemini-test".to_string(),
+            messages,
+            ..CompletionRequest::default()
+        };
+        let body = build_request(&request);
+        let images = body["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+            .filter(|part| part.get("inlineData").is_some())
+            .count();
+        assert_eq!(images, 16);
+        let text = body.to_string();
+        assert!(
+            text.contains("2 images omitted: request image budget reached"),
+            "{text}"
+        );
     }
 
     #[test]

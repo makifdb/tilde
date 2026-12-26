@@ -103,6 +103,8 @@ pub struct Session {
     file: File,
     next_id: u64,
     leaf: Option<u64>,
+    /// True once a `Leaf` record set or cleared the active leaf.
+    leaf_set: bool,
     title: Option<String>,
     first_user: Option<String>,
     message_count: usize,
@@ -183,6 +185,7 @@ impl Session {
             file,
             next_id: scan.max_id + 1,
             leaf: scan.leaf,
+            leaf_set: scan.leaf_set,
             title: scan.title.clone(),
             first_user,
             message_count,
@@ -253,6 +256,7 @@ impl Session {
             tail_len: tail_len as u64,
             tail_hash,
             leaf: self.leaf,
+            leaf_set: self.leaf_set,
             max_id: self.next_id.saturating_sub(1),
             title: self.title.clone(),
             first_user: self.first_user.clone(),
@@ -654,6 +658,7 @@ impl Session {
             start -= 1;
         }
         let mut messages = Vec::with_capacity(end - start);
+        let blob_dir = self.blob_dir();
         for &id in &branch[start..end] {
             let meta = self.index.get(id).ok_or_else(|| {
                 std::io::Error::new(
@@ -661,7 +666,7 @@ impl Session {
                     "session index is missing an entry",
                 )
             })?;
-            messages.push(read_entry_message(&mut file, meta)?);
+            messages.push(read_entry_message_hydrated(&mut file, meta, &blob_dir)?);
         }
         Ok(HistoryPage {
             messages,
@@ -700,7 +705,7 @@ impl Session {
         let record = SessionRecord::Message {
             id,
             parent,
-            message: message.clone(),
+            message: externalize_message_attachments(message, &self.blob_dir()),
             ts_ms: Some(now_ms()),
             duration_ms,
         };
@@ -720,8 +725,9 @@ impl Session {
         duration_ms: Option<u64>,
     ) -> std::io::Result<u64> {
         let id = self.append_message_node(parent, message, duration_ms)?;
-        self.append_record(&SessionRecord::Leaf { id })?;
+        self.append_record(&SessionRecord::Leaf { id: Some(id) })?;
         self.leaf = Some(id);
+        self.leaf_set = true;
         self.message_count += 1;
         if self.first_user.is_none() && message.role == Role::User && !message.is_synthetic() {
             let text = message.text();
@@ -829,8 +835,11 @@ impl Session {
             compacted_len,
         })?;
         if kept_from.is_none() {
-            self.append_record(&SessionRecord::Leaf { id: summary_id })?;
+            self.append_record(&SessionRecord::Leaf {
+                id: Some(summary_id),
+            })?;
             self.leaf = Some(summary_id);
+            self.leaf_set = true;
         }
         self.checkpoints.push(CheckpointMeta {
             summary_id,
@@ -902,7 +911,7 @@ impl Session {
                 )
             })?;
         let messages = read_branch_messages(&path, &scan.index, &ids)?;
-        let bytes = encode_record(&SessionRecord::Leaf { id: leaf })?;
+        let bytes = encode_record(&SessionRecord::Leaf { id: Some(leaf) })?;
         file.write_all(&bytes)?;
         file.flush()?;
         let first_user = scan
@@ -918,6 +927,7 @@ impl Session {
             file,
             next_id: scan.max_id + 1,
             leaf: Some(leaf),
+            leaf_set: true,
             title: scan.title.clone(),
             first_user,
             message_count,
@@ -1063,13 +1073,72 @@ impl Session {
                 )
             })?;
         let messages = read_branch_messages(&self.path, &self.index, &ids)?;
-        self.append_record(&SessionRecord::Leaf { id: leaf })?;
+        self.append_record(&SessionRecord::Leaf { id: Some(leaf) })?;
         self.leaf = Some(leaf);
+        self.leaf_set = true;
         self.compaction_boundary = compaction_boundary;
         self.first_user = first_user_text(&messages).or_else(|| self.first_user.clone());
         self.message_count = messages.len();
         self.goal = goal_at_leaf(&self.goals, Some(leaf), &self.index);
         self.todos = todos_at_leaf(&self.todo_records, Some(leaf), &self.index);
+        self.persist_sidecar()?;
+        Ok(messages)
+    }
+
+    /// Rewinds the active leaf so only the first `keep_len` visible messages
+    /// remain, without creating a new session file or copying history. The
+    /// previous branch stays in the append-only log and can be revisited with
+    /// [`Session::switch_leaf`].
+    pub fn rewind_leaf(&mut self, keep_len: usize) -> std::io::Result<Vec<Message>> {
+        let active_ids = match self.leaf {
+            Some(leaf) => resolve_branch(leaf, &self.index, &self.checkpoints)
+                .map(|(ids, _)| ids)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("active leaf {leaf} has a broken parent chain"),
+                    )
+                })?,
+            None => Vec::new(),
+        };
+        if keep_len > active_ids.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot rewind to {keep_len} messages: active branch has {}",
+                    active_ids.len()
+                ),
+            ));
+        }
+        let target_leaf = keep_len.checked_sub(1).map(|index| active_ids[index]);
+        let (messages, boundary) = match target_leaf {
+            Some(leaf) => {
+                let (resolved, boundary) = resolve_branch(leaf, &self.index, &self.checkpoints)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("target leaf {leaf} has a broken parent chain"),
+                        )
+                    })?;
+                if resolved != active_ids[..keep_len] {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "cannot rewind inside a compacted message prefix",
+                    ));
+                }
+                let messages = read_branch_messages(&self.path, &self.index, &resolved)?;
+                (messages, boundary)
+            }
+            None => (Vec::new(), None),
+        };
+        self.append_record(&SessionRecord::Leaf { id: target_leaf })?;
+        self.leaf = target_leaf;
+        self.leaf_set = true;
+        self.compaction_boundary = boundary;
+        self.message_count = messages.len();
+        self.first_user = first_user_text(&messages);
+        self.goal = goal_at_leaf(&self.goals, self.leaf, &self.index);
+        self.todos = todos_at_leaf(&self.todo_records, self.leaf, &self.index);
         self.persist_sidecar()?;
         Ok(messages)
     }

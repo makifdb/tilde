@@ -1,4 +1,5 @@
 pub mod anthropic;
+mod attachments;
 pub mod auth;
 pub mod catalog;
 pub mod flyrouter;

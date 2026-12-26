@@ -7,6 +7,7 @@ pub(super) fn read_branch_messages(
     index: &SessionIndex,
     ids: &[u64],
 ) -> std::io::Result<Vec<Message>> {
+    let blob_dir = path.with_extension("blobs");
     let mut file = File::open(path)?;
     let mut messages = Vec::with_capacity(ids.len());
     for &id in ids {
@@ -16,9 +17,20 @@ pub(super) fn read_branch_messages(
                 "session index is missing an entry",
             )
         })?;
-        messages.push(read_entry_message(&mut file, meta)?);
+        messages.push(read_entry_message_hydrated(&mut file, meta, &blob_dir)?);
     }
     Ok(messages)
+}
+
+/// Reads one message record and resolves any externalized attachment blobs.
+pub(super) fn read_entry_message_hydrated(
+    file: &mut File,
+    meta: &EntryMeta,
+    blob_dir: &Path,
+) -> std::io::Result<Message> {
+    let mut message = read_entry_message(file, meta)?;
+    hydrate_message_attachments(&mut message, blob_dir)?;
+    Ok(message)
 }
 
 fn apply_checkpoints(
@@ -109,7 +121,7 @@ pub(super) fn todos_at_leaf(
 
 fn active_path_state(scan: &SessionScan) -> std::io::Result<(Vec<u64>, Option<usize>)> {
     match scan.leaf {
-        None if scan.index.is_empty() => Ok((Vec::new(), None)),
+        None if scan.index.is_empty() || scan.leaf_set => Ok((Vec::new(), None)),
         None => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "session has messages but no active leaf",

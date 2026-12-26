@@ -40,7 +40,8 @@ pub(super) enum SessionRecord {
         duration_ms: Option<u64>,
     },
     Leaf {
-        id: u64,
+        #[serde(default)]
+        id: Option<u64>,
     },
     Title {
         title: String,
@@ -158,7 +159,8 @@ pub(super) enum IndexRecord {
         parent: Option<u64>,
     },
     Leaf {
-        id: u64,
+        #[serde(default)]
+        id: Option<u64>,
     },
     Title {
         title: String,
@@ -225,6 +227,8 @@ pub(super) enum IndexRecord {
 pub(super) struct SessionScan {
     pub(super) index: SessionIndex,
     pub(super) leaf: Option<u64>,
+    /// True when a `Leaf` record (including an explicit reset to `None`) was seen.
+    pub(super) leaf_set: bool,
     pub(super) max_id: u64,
     pub(super) title: Option<String>,
     pub(super) tools: HashSet<String>,

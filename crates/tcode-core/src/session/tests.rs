@@ -501,6 +501,88 @@ fn tool_result_attachments_survive_reopen() {
 }
 
 #[test]
+fn large_attachments_externalize_survive_reopen_fork_and_gc() {
+    use crate::message::{AttachmentBlock, ContentBlock, ToolResult};
+    use base64::Engine;
+
+    let source = std::env::temp_dir().join(format!(
+        "tcode-session-blob-attachment-{}.jsonl",
+        std::process::id()
+    ));
+    let target = std::env::temp_dir().join(format!(
+        "tcode-session-blob-attachment-fork-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_dir_all(source.with_extension("blobs"));
+    let _ = std::fs::remove_dir_all(target.with_extension("blobs"));
+
+    let raw = vec![0x5au8; 4096];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let hash = blake3::hash(&raw).to_hex().to_string();
+    let attachment = AttachmentBlock {
+        mime: std::sync::Arc::from("image/png"),
+        data: std::sync::Arc::from(encoded.as_str()),
+        name: Some(std::sync::Arc::from("shot.png")),
+        width: Some(32),
+        height: Some(32),
+        bytes: raw.len() as u64,
+    };
+    {
+        let (mut session, _) = Session::open(&source).unwrap();
+        session
+            .append(&Message::user_with_attachments(
+                "describe",
+                vec![attachment.clone()],
+            ))
+            .unwrap();
+        session
+            .append(&Message::tool(ToolResult {
+                call_id: std::sync::Arc::from("call_1"),
+                content: "Read image file [image/png]".to_string(),
+                is_error: false,
+                usage: None,
+                attachments: vec![attachment.clone()],
+            }))
+            .unwrap();
+    }
+
+    let blob_dir = source.with_extension("blobs");
+    assert_eq!(std::fs::read(blob_dir.join(&hash)).unwrap(), raw);
+    let log = std::fs::read_to_string(&source).unwrap();
+    assert!(!log.contains(&encoded), "inline base64 leaked into the log");
+    assert!(log.contains(&format!("blob://{hash}")));
+
+    let (session, messages) = Session::open(&source).unwrap();
+    assert_eq!(session.gc_blobs_all().unwrap(), 0);
+    assert!(blob_dir.join(&hash).exists());
+    assert!(matches!(
+        messages[0].blocks.last(),
+        Some(ContentBlock::Attachment(loaded)) if loaded.data.as_ref() == encoded
+    ));
+    let tool_attachment = &messages[1].tool_results().next().unwrap().attachments[0];
+    assert_eq!(tool_attachment.data.as_ref(), encoded);
+
+    let (fork, fork_messages) = Session::fork(&source, &target, Some(1)).unwrap();
+    assert_eq!(fork_messages.len(), 1);
+    assert_eq!(
+        fork_messages[0].attachments().next().unwrap().data.as_ref(),
+        encoded
+    );
+    assert_eq!(
+        std::fs::read(target.with_extension("blobs").join(&hash)).unwrap(),
+        raw
+    );
+    assert_eq!(fork.gc_blobs_all().unwrap(), 0);
+
+    let _ = std::fs::remove_dir_all(blob_dir);
+    let _ = std::fs::remove_dir_all(target.with_extension("blobs"));
+    let _ = std::fs::remove_file(source);
+    let _ = std::fs::remove_file(target);
+}
+
+#[test]
 fn blob_gc_keeps_referenced_and_removes_orphans() {
     let path = std::env::temp_dir().join(format!("tcode-session-gc-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -844,7 +926,7 @@ fn legacy_compacted_log_recovers_original_first_user() {
             ts_ms: None,
             duration_ms: None,
         },
-        SessionRecord::Leaf { id: 1 },
+        SessionRecord::Leaf { id: Some(1) },
         SessionRecord::Message {
             id: 2,
             parent: Some(1),
@@ -852,7 +934,7 @@ fn legacy_compacted_log_recovers_original_first_user() {
             ts_ms: None,
             duration_ms: None,
         },
-        SessionRecord::Leaf { id: 2 },
+        SessionRecord::Leaf { id: Some(2) },
         SessionRecord::Message {
             id: 3,
             parent: None,
@@ -860,7 +942,7 @@ fn legacy_compacted_log_recovers_original_first_user() {
             ts_ms: None,
             duration_ms: None,
         },
-        SessionRecord::Leaf { id: 3 },
+        SessionRecord::Leaf { id: Some(3) },
     ];
     for record in &records {
         serde_json::to_writer(&mut file, record).unwrap();
@@ -1909,6 +1991,65 @@ fn goal_survives_session_fork() {
 }
 
 #[test]
+fn rewind_leaf_reuses_log_and_supports_leaf_reset() {
+    let path = std::env::temp_dir().join(format!(
+        "tcode-session-rewind-{}-{}.jsonl",
+        std::process::id(),
+        crate::storage::random_token()
+    ));
+    {
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.append(&Message::user("first")).unwrap();
+        session
+            .append(&Message::assistant(
+                "answer one",
+                Usage::default(),
+                StopReason::Stop,
+            ))
+            .unwrap();
+        session.append(&Message::user("second")).unwrap();
+        session
+            .append(&Message::assistant(
+                "answer two",
+                Usage::default(),
+                StopReason::Stop,
+            ))
+            .unwrap();
+    }
+    let full_len = std::fs::metadata(&path).unwrap().len();
+    let (mut session, _) = Session::open(&path).unwrap();
+    let kept = session.rewind_leaf(2).unwrap();
+    assert_eq!(
+        kept.iter().map(Message::text).collect::<Vec<_>>(),
+        vec!["first", "answer one"]
+    );
+    let rewound_len = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        rewound_len - full_len < 512,
+        "rewind copied history: {full_len} -> {rewound_len}"
+    );
+
+    assert!(session.rewind_leaf(0).unwrap().is_empty());
+    drop(session);
+    let (mut session, messages) = Session::open(&path).unwrap();
+    assert!(messages.is_empty());
+    assert_eq!(session.goal(), None);
+
+    // Appending after an explicit leaf reset starts a new root branch while
+    // the old messages stay reachable in the same append-only log.
+    session.append(&Message::user("fresh")).unwrap();
+    drop(session);
+    let (reopened, messages) = Session::open(&path).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text(), "fresh");
+    drop(reopened);
+    let (_old, old_messages) = Session::open_at(&path, 1).unwrap();
+    assert_eq!(old_messages[0].text(), "first");
+
+    let _ = crate::session::remove_session_files(&path);
+}
+
+#[test]
 fn append_record_serializes_and_writes_in_one_call() {
     struct CountingWriter {
         bytes: Vec<u8>,
@@ -1928,7 +2069,7 @@ fn append_record_serializes_and_writes_in_one_call() {
         bytes: Vec::new(),
         writes: 0,
     };
-    write_record(&mut writer, &SessionRecord::Leaf { id: 7 }).unwrap();
+    write_record(&mut writer, &SessionRecord::Leaf { id: Some(7) }).unwrap();
     assert_eq!(writer.writes, 1);
     assert!(writer.bytes.ends_with(b"\n"));
     let value: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();

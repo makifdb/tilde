@@ -652,15 +652,16 @@ async fn fork_and_rotated_sessions_keep_undo_history() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
 
     handle.fork();
-    let _fork_path = wait_session_reason(&mut events, "fork").await;
+    let fork_path = wait_session_reason(&mut events, "fork").await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
 
     handle.undo();
     let undo_path = wait_session_reason(&mut events, "undo").await;
-    assert!(undo_path.to_string_lossy().contains("-undo-"));
+    assert_eq!(undo_path, fork_path);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
     handle.undo();
-    let _undo_path = wait_session_reason(&mut events, "undo").await;
+    let undo_path = wait_session_reason(&mut events, "undo").await;
+    assert_eq!(undo_path, fork_path);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "zero");
 
     handle.shutdown();

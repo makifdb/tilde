@@ -153,6 +153,11 @@ pub struct Agent {
     prompt_sent: Option<crate::prompt::PromptSections>,
     goal_runtime: GoalRuntime,
     todo_snapshot: Vec<TodoItem>,
+    /// Background speculative compaction summary in flight or ready to apply.
+    pending_compaction: Option<compaction::PendingCompaction>,
+    /// Message count at which a speculative summary failed, so idle ticks do
+    /// not retry until the history changes.
+    speculative_failed_len: Option<usize>,
 }
 
 enum StreamFailure {
@@ -271,6 +276,8 @@ impl Agent {
             prompt_sent: None,
             goal_runtime: GoalRuntime::default(),
             todo_snapshot: Vec::new(),
+            pending_compaction: None,
+            speculative_failed_len: None,
         }
     }
 
@@ -552,6 +559,8 @@ impl Agent {
     }
 
     pub fn reset_session(&mut self, session: Option<Session>) {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         self.hooks_started = false;
         self.messages.clear();
         self.subagent_usage = session
@@ -582,6 +591,8 @@ impl Agent {
     /// Switches the active leaf on the live session without reopening or
     /// re-locking the session file; returns the messages on that branch.
     pub fn switch_leaf(&mut self, leaf: u64) -> std::io::Result<Vec<Message>> {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         let Some(session) = self.session.as_mut() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -605,7 +616,38 @@ impl Agent {
         Ok(messages)
     }
 
+    /// Rewinds the live session leaf to the current in-memory history after
+    /// an undo/retry truncation, re-anchoring goal/todo snapshots to the new
+    /// leaf instead of copying the transcript into a new session file.
+    pub fn rewind_session(&mut self) -> std::io::Result<()> {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
+        let keep_len = self.messages.len();
+        let live_goal = self.tool_context.with_state(|state| state.goal.clone());
+        let live_todos = self.tool_context.with_state(|state| state.todos.clone());
+        let (compaction_boundary, prompt_baseline, prompt_sent) = {
+            let Some(session) = self.session.as_mut() else {
+                return Ok(());
+            };
+            session.rewind_leaf(keep_len)?;
+            session.record_goal(live_goal.as_ref())?;
+            session.record_todos(&live_todos)?;
+            (
+                session.compaction_boundary(),
+                session.prompt_baseline().cloned(),
+                session.prompt_sent().cloned(),
+            )
+        };
+        self.last_compaction_at = compaction_boundary;
+        self.prompt_baseline = prompt_baseline;
+        self.prompt_sent = prompt_sent;
+        self.review_context = None;
+        Ok(())
+    }
+
     pub fn replace_session(&mut self, session: Option<Session>, messages: Vec<Message>) {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         self.messages = messages;
         self.subagent_usage = session
             .as_ref()
@@ -635,6 +677,8 @@ impl Agent {
     /// Attaches a freshly opened session file and writes any messages already
     /// held in memory into it.
     pub fn attach_session(&mut self, mut session: Session) -> std::io::Result<()> {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         let existing_goal = self.goal_snapshot();
         for message in &self.messages {
             session.append(message)?;
@@ -872,6 +916,8 @@ impl Agent {
     }
 
     pub fn undo_last_turn(&mut self) -> bool {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         let Some(index) = self
             .messages
             .iter()
@@ -893,6 +939,8 @@ impl Agent {
 
     /// Changes the model used by subsequent provider turns.
     pub fn set_model(&mut self, model: impl Into<String>) {
+        self.clear_pending_compaction();
+        self.speculative_failed_len = None;
         self.config.model = model.into();
         if !self.config.context_window_pinned {
             self.config.context_window_tokens = crate::models::context_window_tokens(

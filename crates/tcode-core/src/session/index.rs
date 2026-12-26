@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) const SIDECAR_VERSION: u32 = 9;
+pub(super) const SIDECAR_VERSION: u32 = 10;
 
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
@@ -15,6 +15,8 @@ pub(super) struct SidecarIndex {
     pub(super) tail_len: u64,
     pub(super) tail_hash: String,
     pub(super) leaf: Option<u64>,
+    #[serde(default)]
+    pub(super) leaf_set: bool,
     pub(super) max_id: u64,
     pub(super) title: Option<String>,
     #[serde(default)]
@@ -106,7 +108,10 @@ fn apply_index_record(
             scan.max_id = scan.max_id.max(id);
             scan.index.insert(id, parent, offset, line_len);
         }
-        IndexRecord::Leaf { id } => scan.leaf = Some(id),
+        IndexRecord::Leaf { id } => {
+            scan.leaf = id;
+            scan.leaf_set = true;
+        }
         IndexRecord::Title { title } => scan.title = Some(title),
         IndexRecord::ToolSet { added, removed } => {
             for name in removed {
@@ -177,6 +182,7 @@ fn scan_from_sidecar(sidecar: SidecarIndex) -> Option<SessionScan> {
     }
     Some(SessionScan {
         index,
+        leaf_set: sidecar.leaf_set || sidecar.leaf.is_some(),
         leaf: sidecar.leaf,
         max_id,
         title: sidecar.title,

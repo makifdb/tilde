@@ -275,6 +275,23 @@ pub(crate) fn rotate_session(
     true
 }
 
+pub(crate) fn rewind_or_rotate(
+    agent: &mut Agent,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    suffix: &str,
+) -> bool {
+    match agent.rewind_session() {
+        Ok(()) => true,
+        Err(error) => {
+            emit_notice(
+                events,
+                format!("cannot rewind session in place ({error}); rotating session"),
+            );
+            rotate_session(agent, events, suffix)
+        }
+    }
+}
+
 pub(crate) fn handle_undo(
     agent: &mut Agent,
     events: &mpsc::UnboundedSender<AgentEvent>,
@@ -285,7 +302,7 @@ pub(crate) fn handle_undo(
         emit_notice(events, "nothing to undo");
         return;
     }
-    if !rotate_session(agent, events, "undo") {
+    if !rewind_or_rotate(agent, events, "undo") {
         return;
     }
     notify_session_switch(agent, hook);
@@ -380,7 +397,7 @@ pub(crate) fn handle_retry(
         emit_notice(events, "nothing to retry");
         return None;
     }
-    if !rotate_session(agent, events, "retry") {
+    if !rewind_or_rotate(agent, events, "retry") {
         return None;
     }
     notify_session_switch(agent, hook);

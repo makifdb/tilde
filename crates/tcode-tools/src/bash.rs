@@ -1817,7 +1817,7 @@ mod tests {
         let ctx = ToolContext::new(&workspace, &[]).unwrap();
         let tool = BashTool::default();
         let refused = tool
-            .preflight(&ctx, &json!({"command": "rm -f src/main.rs"}))
+            .preflight(&ctx, &json!({"command": "rm -f Cargo.toml"}))
             .unwrap_err()
             .to_string();
         assert!(refused.contains("re-issue"), "{refused}");
@@ -1825,11 +1825,14 @@ mod tests {
         tool.preflight(
             &ctx,
             &json!({
-                "command": "rm -f src/main.rs",
+                "command": "rm -f Cargo.toml",
                 "justification": "User asked to delete the obsolete entry file"
             }),
         )
         .unwrap();
+        // Ordinary workspace files do not need a justification.
+        tool.preflight(&ctx, &json!({"command": "rm -f src/main.rs"}))
+            .unwrap();
         tool.preflight(&ctx, &json!({"command": "rm -f /tmp/tcode-scratch"}))
             .unwrap();
         let blocked = tool

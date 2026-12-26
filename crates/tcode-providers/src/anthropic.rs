@@ -12,6 +12,7 @@ use tcode_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments::{plan_attachments, AttachmentDecision, Omissions};
 use crate::retry::RetryPolicy;
 use crate::sse::SseDecoder;
 use crate::transport::{build_client, next_chunk, send_with_retry, with_session_header};
@@ -323,7 +324,9 @@ fn build_request(
     let mut system = request.system.clone().unwrap_or_default();
     let mut messages: Vec<Value> = Vec::new();
     let mut last_was_tool = false;
-    for message in &request.messages {
+    let planned = plan_attachments(&request.messages, true, true);
+    for (message_index, message) in request.messages.iter().enumerate() {
+        let decisions = &planned[message_index];
         match message.role {
             Role::System => {
                 let text = message.text();
@@ -336,16 +339,34 @@ fn build_request(
             }
             Role::User => {
                 let mut content = Vec::new();
+                let mut omissions = Omissions::default();
+                let mut attachment_index = 0usize;
                 for block in &message.blocks {
                     match block {
                         ContentBlock::Text(text) => {
                             content.push(json!({"type": "text", "text": text.as_ref()}));
                         }
                         ContentBlock::Attachment(attachment) => {
-                            content.push(attachment_block(attachment));
+                            let decision = decisions
+                                .get(attachment_index)
+                                .copied()
+                                .unwrap_or(AttachmentDecision::Keep);
+                            attachment_index += 1;
+                            match decision {
+                                AttachmentDecision::Keep => {
+                                    content.push(attachment_block(attachment));
+                                }
+                                AttachmentDecision::OmitUnsupported
+                                | AttachmentDecision::OmitBudget => {
+                                    omissions.record(attachment.modality(), decision);
+                                }
+                            }
                         }
                         _ => {}
                     }
+                }
+                if let Some(note) = omissions.note() {
+                    content.push(json!({"type": "text", "text": note}));
                 }
                 if content.is_empty() {
                     content.push(json!({"type": "text", "text": "(empty)"}));
@@ -394,13 +415,31 @@ fn build_request(
             }
             Role::Tool => {
                 let mut content = Vec::new();
+                let mut attachment_index = 0usize;
                 for result in message.tool_results() {
                     let mut tool_content = vec![json!({
                         "type": "text",
                         "text": result.content,
                     })];
+                    let mut omissions = Omissions::default();
                     for attachment in &result.attachments {
-                        tool_content.push(attachment_block(attachment));
+                        let decision = decisions
+                            .get(attachment_index)
+                            .copied()
+                            .unwrap_or(AttachmentDecision::Keep);
+                        attachment_index += 1;
+                        match decision {
+                            AttachmentDecision::Keep => {
+                                tool_content.push(attachment_block(attachment));
+                            }
+                            AttachmentDecision::OmitUnsupported
+                            | AttachmentDecision::OmitBudget => {
+                                omissions.record(attachment.modality(), decision);
+                            }
+                        }
+                    }
+                    if let Some(note) = omissions.note() {
+                        tool_content.push(json!({"type": "text", "text": note}));
                     }
                     content.push(json!({
                         "type": "tool_result",
@@ -608,6 +647,41 @@ fn map_stop(reason: &str) -> StopReason {
 mod tests {
     use super::*;
     use tcode_core::{Message, ToolCall};
+
+    #[test]
+    fn request_budget_omits_old_images_with_a_note() {
+        let attachment = AttachmentBlock {
+            mime: "image/png".into(),
+            data: "QUJD".into(),
+            name: Some("shot.png".into()),
+            width: Some(1),
+            height: Some(1),
+            bytes: 3,
+        };
+        let messages = vec![Message::user_with_attachments(
+            "many",
+            (0..18).map(|_| attachment.clone()).collect(),
+        )];
+        let request = CompletionRequest {
+            model: "claude-test".to_string(),
+            messages,
+            ..CompletionRequest::default()
+        };
+        let body = build_request(&request, MessageOptions::default()).unwrap();
+        let images = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == "image")
+            .count();
+        assert_eq!(images, 16);
+        let text = body.to_string();
+        assert!(
+            text.contains("2 images omitted: request image budget reached"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn thinking_format_follows_the_claude_generation() {

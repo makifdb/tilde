@@ -89,6 +89,12 @@ pub struct AgentConfig {
     /// Output token budget for compaction summaries. Zero scales the budget
     /// from the discarded history (4k-8k tokens).
     pub compact_summary_tokens: usize,
+    /// Optional model id used for compaction summaries instead of `model`.
+    /// Runs through the same provider; leave unset to reuse the session model.
+    pub compaction_model: Option<String>,
+    /// Per-model compaction threshold overrides: exact model ids, `provider/model`
+    /// keys, or glob patterns such as `deepseek-*`.
+    pub compaction_threshold_overrides: BTreeMap<String, f32>,
     /// Generate a session title with the provider after the first completed turn.
     pub auto_title: bool,
     /// Estimated session cost cap in USD (0/None disables).
@@ -123,6 +129,8 @@ impl Default for AgentConfig {
             keep_recent: 2,
             keep_recent_tokens: 20_000,
             compact_summary_tokens: 0,
+            compaction_model: None,
+            compaction_threshold_overrides: BTreeMap::new(),
             auto_title: false,
             max_cost_usd: None,
             max_wall_seconds: None,
@@ -223,12 +231,29 @@ pub struct FileConfig {
     /// Lifecycle hooks; project hooks run only with user trust.
     #[serde(default)]
     pub hooks: HooksConfig,
+    /// Compaction behavior overrides (user config only).
+    #[serde(default)]
+    pub compaction: CompactionConfig,
     /// Allow `.tcode/config.toml` to add hooks (user config only).
     #[serde(default)]
     pub trust_project_hooks: bool,
     /// Language servers used for post-edit diagnostics (user config only).
     #[serde(default)]
     pub lsp: BTreeMap<String, LspServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// Optional separate summarizer model id on the active provider.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Global automatic compaction threshold fraction (0.01..=1.0).
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    /// Per-model threshold overrides keyed by model id, `provider/model`, or glob.
+    #[serde(default)]
+    pub model_thresholds: BTreeMap<String, f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -313,6 +338,7 @@ impl LoadedConfig {
         validate_catalog_url(&mut loaded.user, &mut warnings);
         validate_mode(&mut loaded.user, &mut warnings);
         validate_edit_diff_style(&mut loaded.user, &mut warnings);
+        validate_compaction(&mut loaded.user, &mut warnings);
         loaded.warnings = warnings;
         Ok(loaded)
     }
@@ -371,6 +397,37 @@ impl LoadedConfig {
 
     pub fn max_goal_token_budget(&self) -> Option<u64> {
         self.user.max_goal_token_budget.filter(|limit| *limit > 0)
+    }
+
+    /// Optional separate summarizer model id; runs through the active provider.
+    pub fn compaction_model(&self) -> Option<&str> {
+        self.user
+            .compaction
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+    }
+
+    /// Configured automatic compaction threshold fraction (0.01..=1.0).
+    pub fn compaction_threshold(&self) -> Option<f32> {
+        self.user
+            .compaction
+            .threshold
+            .filter(|threshold| (0.01..=1.0).contains(threshold))
+    }
+
+    /// Per-model compaction threshold overrides, validated and copied.
+    pub fn compaction_threshold_overrides(&self) -> BTreeMap<String, f32> {
+        self.user
+            .compaction
+            .model_thresholds
+            .iter()
+            .filter(|(pattern, threshold)| {
+                !pattern.trim().is_empty() && (0.01..=1.0).contains(*threshold)
+            })
+            .map(|(pattern, threshold)| (pattern.trim().to_string(), *threshold))
+            .collect()
     }
 
     pub fn show_reasoning(&self) -> Option<bool> {
@@ -775,6 +832,10 @@ fn sanitize_project(
         disallowed.push("hooks");
         config.hooks = HooksConfig::default();
     }
+    if config.compaction != CompactionConfig::default() {
+        disallowed.push("compaction");
+        config.compaction = CompactionConfig::default();
+    }
     if config.catalog.url.is_some() {
         disallowed.push("catalog.url");
         config.catalog.url = None;
@@ -830,6 +891,76 @@ fn validate_catalog_url(config: &mut FileConfig, warnings: &mut Vec<String>) {
             ));
         }
     }
+}
+
+fn validate_compaction(config: &mut FileConfig, warnings: &mut Vec<String>) {
+    if let Some(threshold) = config.compaction.threshold.take() {
+        if (0.01..=1.0).contains(&threshold) {
+            config.compaction.threshold = Some(threshold);
+        } else {
+            warnings.push(format!(
+                "compaction.threshold {threshold} is outside 0.01..=1.0; ignoring"
+            ));
+        }
+    }
+    let invalid: Vec<(String, f32)> = config
+        .compaction
+        .model_thresholds
+        .iter()
+        .filter(|(_, threshold)| !(0.01..=1.0).contains(*threshold))
+        .map(|(model, threshold)| (model.clone(), *threshold))
+        .collect();
+    for (model, threshold) in invalid {
+        config.compaction.model_thresholds.remove(&model);
+        warnings.push(format!(
+            "compaction.model_thresholds[{model:?}] = {threshold} is outside 0.01..=1.0; ignoring"
+        ));
+    }
+    if let Some(model) = config.compaction.model.take() {
+        let trimmed = model.trim().to_string();
+        if trimmed.is_empty() {
+            warnings.push("compaction.model is empty; using the session model".to_string());
+        } else {
+            config.compaction.model = Some(trimmed);
+        }
+    }
+}
+
+/// Resolves the automatic compaction threshold for a model: an exact model id
+/// or `provider/model` override wins, then the most specific glob pattern, then
+/// the configured or built-in default.
+pub fn compaction_threshold_for(
+    overrides: &BTreeMap<String, f32>,
+    provider: &str,
+    model: &str,
+    default_threshold: f32,
+) -> f32 {
+    if let Some(threshold) = overrides.get(model) {
+        return *threshold;
+    }
+    let qualified = format!("{provider}/{model}");
+    if let Some(threshold) = overrides.get(&qualified) {
+        return *threshold;
+    }
+    let mut wildcard: Option<(usize, &f32)> = None;
+    for (pattern, threshold) in overrides {
+        if !pattern.contains(['*', '?', '[']) {
+            continue;
+        }
+        let Ok(glob) = globset::Glob::new(pattern) else {
+            continue;
+        };
+        let matcher = glob.compile_matcher();
+        if matcher.is_match(model) || matcher.is_match(&qualified) {
+            let specificity = pattern.len();
+            if wildcard.is_none_or(|(best, _)| specificity > best) {
+                wildcard = Some((specificity, threshold));
+            }
+        }
+    }
+    wildcard
+        .map(|(_, threshold)| *threshold)
+        .unwrap_or(default_threshold)
 }
 
 fn load_one(path: &Path, label: &str) -> Result<Option<FileConfig>, String> {
@@ -1372,6 +1503,59 @@ command = "rm -rf /"
         .unwrap_err();
         assert!(error.contains("invalid config file"), "{error}");
         assert_eq!(std::fs::read_to_string(&user).unwrap(), "model = [");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compaction_config_parses_thresholds_and_separate_model() {
+        let dir = temp_dir("compaction");
+        let user = dir.join("user.toml");
+        let project = dir.join("project.toml");
+        std::fs::write(
+            &user,
+            r#"
+provider = "deepseek"
+model = "deepseek-flash"
+
+[compaction]
+model = "deepseek-mini"
+threshold = 0.7
+
+[compaction.model_thresholds]
+"deepseek-*" = 0.5
+"big-model" = 0.6
+"bad" = 2.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            "[compaction]\nmodel = \"project-model\"\nthreshold = 0.2\n",
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        assert_eq!(loaded.compaction_model(), Some("deepseek-mini"));
+        assert_eq!(loaded.compaction_threshold(), Some(0.7));
+        let overrides = loaded.compaction_threshold_overrides();
+        assert_eq!(overrides.get("big-model"), Some(&0.6));
+        assert!(!overrides.contains_key("bad"));
+        assert_eq!(overrides.get("deepseek-*"), Some(&0.5));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("compaction")));
+        assert_eq!(
+            compaction_threshold_for(&overrides, "deepseek", "deepseek-flash", 0.7),
+            0.5
+        );
+        assert_eq!(
+            compaction_threshold_for(&overrides, "deepseek", "big-model", 0.7),
+            0.6
+        );
+        assert_eq!(
+            compaction_threshold_for(&overrides, "deepseek", "other", 0.7),
+            0.7
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

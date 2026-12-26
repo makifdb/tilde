@@ -2,6 +2,105 @@
 
 use super::*;
 
+/// Start speculative/background summary preparation once context reaches this
+/// fraction of the automatic compaction threshold.
+const SPECULATIVE_COMPACTION_RATIO: f32 = 0.65;
+
+/// Returns the user-message index that started the turn split by `start`, or
+/// `None` when the cut lands on a turn boundary.
+fn split_turn_boundary(messages: &[Message], start: usize) -> Option<usize> {
+    if start == 0
+        || messages
+            .get(start)
+            .is_some_and(|message| message.role == Role::User)
+    {
+        return None;
+    }
+    messages[..start]
+        .iter()
+        .rposition(|message| message.role == Role::User && !message.is_synthetic())
+}
+
+struct PendingCompactionResult {
+    outcome: Result<Option<String>, String>,
+    usage: Usage,
+}
+
+pub(super) struct PendingCompaction {
+    start: usize,
+    prefix_fingerprint: String,
+    result: Arc<Mutex<Option<PendingCompactionResult>>>,
+    cancel: CancellationToken,
+    ready: Option<Option<String>>,
+}
+
+impl Drop for PendingCompaction {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPoll {
+    None,
+    Running,
+    Ready,
+    Failed,
+}
+
+/// Streams a summary request in a background task. Usage is returned even when
+/// the stream fails or is cancelled because the provider may have billed it.
+async fn run_summary_stream(
+    provider: Arc<dyn Provider>,
+    request: CompletionRequest,
+    cancel: CancellationToken,
+    usage_out: &mut Usage,
+    provider_name: &str,
+    model: &str,
+) -> Result<Option<String>, ProviderError> {
+    let stream_fut = provider.stream(request, cancel.clone());
+    let mut stream = tokio::select! {
+        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        result = stream_fut => result?,
+    };
+    let mut summary = String::new();
+    let mut stop = StopReason::Stop;
+    let mut chunk_usage = Usage::default();
+    let mut saw_done = false;
+    let mut saw_tool_call = false;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                usage_out.merge(chunk_usage);
+                return Err(ProviderError::Cancelled);
+            }
+            item = stream.next() => match item {
+                Some(Ok(ProviderEvent::Text(delta))) => summary.push_str(&delta),
+                Some(Ok(ProviderEvent::ToolCallDelta { .. })) => saw_tool_call = true,
+                Some(Ok(ProviderEvent::Usage(usage))) => {
+                    chunk_usage = crate::models::with_estimated_cost(provider_name, model, usage);
+                }
+                Some(Ok(ProviderEvent::Done { stop: done })) => {
+                    stop = done;
+                    saw_done = true;
+                    break;
+                }
+                None => break,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    usage_out.merge(chunk_usage);
+                    return Err(error);
+                }
+            },
+        }
+    }
+    usage_out.merge(chunk_usage);
+    if !saw_done || stop == StopReason::Length || saw_tool_call || summary.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(summary))
+}
+
 impl Agent {
     fn record_compaction_usage(&mut self, usage: Usage) {
         if usage == Usage::default() {
@@ -23,9 +122,18 @@ impl Agent {
     }
 
     pub(super) async fn compact_if_due(&mut self, cancel: &CancellationToken) -> bool {
+        let pending = self.poll_pending_compaction();
         let critical = self.critical_compaction_due();
         if critical || self.compaction_due() {
             let reason = if critical { "critical" } else { "threshold" };
+            if matches!(pending, PendingPoll::Ready) {
+                if let Some((start, summary)) = self.take_pending_ready_summary() {
+                    return self
+                        .apply_speculative_summary(reason, summary, start, cancel)
+                        .await;
+                }
+            }
+            self.clear_pending_compaction();
             // Replaying the pinned prefix lets provider caching price the
             // summary against cached input; pruning old tool output first
             // would mutate that prefix and destroy the cache hit. Prune
@@ -42,6 +150,8 @@ impl Agent {
                     return false;
                 }
             }
+        } else if matches!(pending, PendingPoll::None) {
+            self.start_speculative_compaction();
         }
         true
     }
@@ -244,8 +354,34 @@ impl Agent {
     pub(super) fn compact_threshold_tokens(&self) -> usize {
         crate::config::compact_threshold_tokens(
             self.config.context_window_tokens,
+            self.compaction_threshold(),
+        )
+    }
+
+    /// Effective automatic compaction threshold for the active model, honoring
+    /// exact and glob per-model overrides from config.
+    fn compaction_threshold(&self) -> f32 {
+        crate::config::compaction_threshold_for(
+            &self.config.compaction_threshold_overrides,
+            &self.provider.resolved_name(),
+            &self.config.model,
             self.config.compact_threshold,
         )
+    }
+
+    /// Model used for compaction summaries; falls back to the session model.
+    fn compaction_model(&self) -> String {
+        self.config
+            .compaction_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(&self.config.model)
+            .to_string()
+    }
+
+    fn uses_separate_compaction_model(&self) -> bool {
+        self.compaction_model() != self.config.model
     }
 
     fn should_compact(&self) -> bool {
@@ -476,6 +612,7 @@ impl Agent {
                 kind: message.kind,
             })
             .collect();
+        let split_turn = split_turn_boundary(&self.messages, start);
         let (previous_summary, new_messages) = split_previous_summary(&old);
         let previous_clean = previous_summary
             .as_deref()
@@ -493,9 +630,52 @@ impl Agent {
         };
         let fallback = format!("{}{file_lists}", fallback.trim_end());
         let discarded_tokens: usize = old.iter().map(Self::message_tokens).sum();
+        let summary_budget = self.compaction_summary_budget(discarded_tokens);
         let mut summary_usage = Usage::default();
-        let summary_result = self
-            .summarize_old(
+        let summary_result = if let Some(turn_start) = split_turn {
+            let history_old = &old[..turn_start];
+            let (history_previous, history_new) = split_previous_summary(history_old);
+            let history_clean = history_previous
+                .as_deref()
+                .map(|summary| parse_file_lists(summary).0)
+                .filter(|summary| !summary.trim().is_empty());
+            let history_result = if history_new.is_empty() {
+                Ok(Some(
+                    history_clean.unwrap_or_else(|| "No prior history.".to_string()),
+                ))
+            } else {
+                self.summarize_old(
+                    history_old,
+                    &history_new,
+                    history_clean.as_deref(),
+                    focus,
+                    discarded_tokens,
+                    cancel,
+                    &mut summary_usage,
+                )
+                .await
+            };
+            match history_result {
+                Ok(Some(history)) => self
+                    .summarize_turn_prefix(
+                        &old[turn_start..],
+                        focus,
+                        summary_budget,
+                        cancel,
+                        &mut summary_usage,
+                    )
+                    .await
+                    .map(|prefix| {
+                        prefix.map(|prefix| {
+                            format!(
+                                "{history}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix}"
+                            )
+                        })
+                    }),
+                other => other,
+            }
+        } else {
+            self.summarize_old(
                 &old,
                 &new_messages,
                 previous_clean.as_deref(),
@@ -504,7 +684,8 @@ impl Agent {
                 cancel,
                 &mut summary_usage,
             )
-            .await;
+            .await
+        };
         self.record_compaction_usage(summary_usage);
         if cancel.is_cancelled() {
             return false;
@@ -545,29 +726,78 @@ impl Agent {
             }
         };
         let summary_message = format!("{COMPACTED_SUMMARY_PREFIX}{summary}");
+        let Some(tokens_after) = self.commit_compaction(
+            reason,
+            start,
+            kept_count,
+            &summary_message,
+            tokens_before,
+            fallback_used,
+        ) else {
+            return false;
+        };
+        let post_hook = run_hooks(
+            &self.config.hooks,
+            HookEvent::PostCompact,
+            serde_json::json!({
+                "reason": reason,
+                "trigger": trigger,
+                "model": self.config.model.as_str(),
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "kept": kept_count,
+                "fallback": fallback_used,
+                "session_path": session_path.as_deref(),
+            }),
+            self.tool_context.cwd(),
+            cancel,
+        )
+        .await;
+        self.emit_hook_outcome(&post_hook);
+        true
+    }
+
+    /// Applies a prepared summary: rewrites the in-memory history, writes the
+    /// session checkpoint and emits `CompactionFinished`. Returns the new token
+    /// estimate, or `None` when the checkpoint could not be written.
+    fn commit_compaction(
+        &mut self,
+        reason: &str,
+        start: usize,
+        kept_count: usize,
+        summary_message: &str,
+        tokens_before: usize,
+        fallback_used: bool,
+    ) -> Option<usize> {
+        self.speculative_failed_len = None;
+        self.clear_pending_compaction();
+        let discarded_tokens: usize = self.messages[..start]
+            .iter()
+            .map(Self::message_tokens)
+            .sum();
         let retained_budget = self.retained_user_message_budget(discarded_tokens);
         let retained_indices = self.retained_user_message_indices(start, retained_budget);
         let retained_messages: Vec<Message> = retained_indices
             .iter()
-            .map(|&index| old[index].clone())
+            .map(|&index| self.messages[index].clone())
             .collect();
         if let Some(session) = self.session.as_mut() {
             if let Err(error) =
-                session.checkpoint_with_retained(&summary_message, kept_count, &retained_indices)
+                session.checkpoint_with_retained(summary_message, kept_count, &retained_indices)
             {
                 let notice = format!(
                     "session checkpoint append failed ({}): {error}",
                     session.path().display()
                 );
                 self.emit(AgentEvent::Notice { message: notice });
-                return false;
+                return None;
             }
         }
         let kept = self.messages.split_off(start);
         self.messages.clear();
         self.messages.push(Message::synthetic_user(
             MessageKind::CompactionSummary,
-            summary_message,
+            summary_message.to_string(),
         ));
         self.messages.extend(retained_messages);
         self.messages.extend(kept);
@@ -603,6 +833,266 @@ impl Agent {
             before: tokens_before,
             after: tokens_after,
         });
+        Some(tokens_after)
+    }
+
+    pub(super) fn clear_pending_compaction(&mut self) {
+        if let Some(pending) = self.pending_compaction.take() {
+            pending.cancel.cancel();
+        }
+    }
+
+    /// True when a speculative summary can be started for the current history.
+    fn wants_speculative_compaction(&self) -> bool {
+        if self.pending_compaction.is_some()
+            || self.config.context_window_tokens == 0
+            || !self.can_compact()
+            || self.speculative_failed_len == Some(self.messages.len())
+        {
+            return false;
+        }
+        let lead =
+            ((self.compact_threshold_tokens() as f32) * SPECULATIVE_COMPACTION_RATIO) as usize;
+        self.estimate_tokens() >= lead
+    }
+
+    pub fn has_pending_compaction(&self) -> bool {
+        self.pending_compaction.is_some()
+    }
+
+    /// True when the idle host loop should tick `idle_compaction_tick`.
+    pub fn wants_idle_compaction(&self) -> bool {
+        self.has_pending_compaction() || self.wants_speculative_compaction()
+    }
+
+    /// Builds the one-request summary plan for a background compaction. Only
+    /// turn-boundary cuts are speculated; split-turn and oversized chunked
+    /// histories fall back to the synchronous path at the trigger.
+    fn speculative_compaction_request(&self, start: usize) -> Option<(CompletionRequest, String)> {
+        if split_turn_boundary(&self.messages, start).is_some() {
+            return None;
+        }
+        let old = &self.messages[..start];
+        let (previous_summary, new_messages) = split_previous_summary(old);
+        if new_messages.is_empty() {
+            return None;
+        }
+        let previous_clean = previous_summary
+            .as_deref()
+            .map(|summary| parse_file_lists(summary).0)
+            .filter(|summary| !summary.trim().is_empty());
+        let discarded_tokens: usize = old.iter().map(Self::message_tokens).sum();
+        let budget = self.compaction_summary_budget(discarded_tokens);
+        let detail = format!(
+            "Use up to about {budget} output tokens when the discarded conversation contains that much useful detail. Prefer preserving facts over brevity."
+        );
+        let request = if self.prompt_baseline.is_some() && !self.uses_separate_compaction_model() {
+            self.cached_summary_request(old, previous_clean.as_deref(), None, &detail, budget)?
+        } else {
+            let chunks = transcript_chunks(&new_messages);
+            if chunks.len() != 1 {
+                return None;
+            }
+            let system = if previous_clean.is_some() {
+                COMPACTION_UPDATE_SYSTEM_PROMPT
+            } else {
+                COMPACTION_SYSTEM_PROMPT
+            };
+            let escaped_chunk = escape_summary_boundary_tags(&chunks[0]);
+            let prompt = match previous_clean.as_deref() {
+                Some(previous) => format!(
+                    "The messages below are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n<previous-summary>\n{}\n</previous-summary>\n\n{detail}\n\n{escaped_chunk}",
+                    escape_summary_boundary_tags(previous)
+                ),
+                None => format!("Summarize this conversation:\n\n{detail}\n\n{escaped_chunk}"),
+            };
+            CompletionRequest {
+                model: self.compaction_model(),
+                system: Some(system.to_string()),
+                messages: vec![Message::user(prompt)],
+                tools: Vec::new(),
+                max_tokens: Some(budget as u32),
+                temperature: Some(0.0),
+                reasoning_effort: Some("off".to_string()),
+                json_mode: false,
+                prompt_cache_key: self.prompt_cache_key(),
+            }
+        };
+        Some((request, messages_fingerprint(old)))
+    }
+
+    fn start_speculative_compaction(&mut self) -> bool {
+        if !self.wants_speculative_compaction() {
+            return false;
+        }
+        let Some(start) = self.compaction_start() else {
+            return false;
+        };
+        let Some((request, prefix_fingerprint)) = self.speculative_compaction_request(start) else {
+            return false;
+        };
+        let provider = Arc::clone(&self.provider);
+        let provider_name = self.provider.resolved_name();
+        let model = request.model.clone();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let result: Arc<Mutex<Option<PendingCompactionResult>>> = Arc::new(Mutex::new(None));
+        let task_result = Arc::clone(&result);
+        tokio::spawn(async move {
+            let mut usage = Usage::default();
+            let outcome = run_summary_stream(
+                provider,
+                request,
+                task_cancel,
+                &mut usage,
+                &provider_name,
+                &model,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            let mut slot = task_result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(PendingCompactionResult { outcome, usage });
+        });
+        self.pending_compaction = Some(PendingCompaction {
+            start,
+            prefix_fingerprint,
+            result,
+            cancel,
+            ready: None,
+        });
+        true
+    }
+
+    fn poll_pending_compaction(&mut self) -> PendingPoll {
+        let finished = {
+            let Some(pending) = self.pending_compaction.as_ref() else {
+                return PendingPoll::None;
+            };
+            if pending.ready.is_some() {
+                None
+            } else if let Ok(mut slot) = pending.result.lock() {
+                slot.take()
+            } else {
+                return PendingPoll::Failed;
+            }
+        };
+        if let Some(finished) = finished {
+            self.record_compaction_usage(finished.usage);
+            let summary = match finished.outcome {
+                Ok(Some(summary)) if !summary.trim().is_empty() => Some(summary),
+                _ => None,
+            };
+            if let Some(pending) = self.pending_compaction.as_mut() {
+                pending.ready = Some(summary);
+            }
+        } else if self
+            .pending_compaction
+            .as_ref()
+            .is_some_and(|pending| pending.ready.is_none() && pending.cancel.is_cancelled())
+        {
+            self.clear_pending_compaction();
+            return PendingPoll::Failed;
+        }
+        let Some(pending) = self.pending_compaction.as_ref() else {
+            return PendingPoll::None;
+        };
+        let Some(ready) = pending.ready.as_ref() else {
+            return PendingPoll::Running;
+        };
+        let prefix_valid = pending.start <= self.messages.len()
+            && messages_fingerprint(&self.messages[..pending.start]) == pending.prefix_fingerprint;
+        if ready.is_none() || !prefix_valid {
+            self.speculative_failed_len = Some(self.messages.len());
+            self.clear_pending_compaction();
+            return PendingPoll::Failed;
+        }
+        PendingPoll::Ready
+    }
+
+    fn take_pending_ready_summary(&mut self) -> Option<(usize, String)> {
+        let (start, summary) = {
+            let pending = self.pending_compaction.as_ref()?;
+            let summary = pending.ready.as_ref()?.clone()?;
+            (pending.start, summary)
+        };
+        let tail_tokens: usize = self.messages[start..]
+            .iter()
+            .map(Self::message_tokens)
+            .sum();
+        if tail_tokens > self.compact_threshold_tokens() {
+            self.speculative_failed_len = Some(self.messages.len());
+            self.clear_pending_compaction();
+            return None;
+        }
+        self.clear_pending_compaction();
+        Some((start, summary))
+    }
+
+    /// Applies a ready background summary with the same hooks and session
+    /// checkpoint path as synchronous compaction.
+    async fn apply_speculative_summary(
+        &mut self,
+        reason: &str,
+        summary: String,
+        start: usize,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let tokens_before = self.estimate_tokens();
+        let trigger = if reason == "manual" { "manual" } else { "auto" };
+        let session_path = self
+            .session
+            .as_ref()
+            .map(|session| session.path().display().to_string());
+        let kept_count = self.messages.len().saturating_sub(start);
+        let pre_hook = run_hooks(
+            &self.config.hooks,
+            HookEvent::PreCompact,
+            serde_json::json!({
+                "reason": reason,
+                "trigger": trigger,
+                "model": self.config.model.as_str(),
+                "tokens_before": tokens_before,
+                "messages": self.messages.len(),
+                "kept": kept_count,
+                "session_path": session_path.as_deref(),
+            }),
+            self.tool_context.cwd(),
+            cancel,
+        )
+        .await;
+        self.emit_hook_outcome(&pre_hook);
+        if let Some(deny_reason) = pre_hook.denied {
+            self.speculative_failed_len = Some(self.messages.len());
+            self.emit(AgentEvent::CompactionFailed {
+                reason: reason.to_string(),
+                message: format!("compaction cancelled by pre_compact hook: {deny_reason}"),
+            });
+            return false;
+        }
+        self.emit(AgentEvent::CompactionStarted {
+            reason: reason.to_string(),
+        });
+        let (read_files, modified_files) = {
+            let old = &self.messages[..start];
+            let (previous_summary, new_messages) = split_previous_summary(old);
+            collect_file_lists(previous_summary.as_deref(), &new_messages)
+        };
+        let file_lists = format_file_lists(&read_files, &modified_files);
+        let clean = parse_file_lists(&summary).0;
+        let annotated = format!("{}{file_lists}", clean.trim_end());
+        let summary_message = format!("{COMPACTED_SUMMARY_PREFIX}{annotated}");
+        let Some(tokens_after) = self.commit_compaction(
+            reason,
+            start,
+            kept_count,
+            &summary_message,
+            tokens_before,
+            false,
+        ) else {
+            return false;
+        };
         let post_hook = run_hooks(
             &self.config.hooks,
             HookEvent::PostCompact,
@@ -613,7 +1103,7 @@ impl Agent {
                 "tokens_before": tokens_before,
                 "tokens_after": tokens_after,
                 "kept": kept_count,
-                "fallback": fallback_used,
+                "fallback": false,
                 "session_path": session_path.as_deref(),
             }),
             self.tool_context.cwd(),
@@ -622,6 +1112,23 @@ impl Agent {
         .await;
         self.emit_hook_outcome(&post_hook);
         true
+    }
+
+    /// Idle-host tick: apply a ready speculative summary, or start preparing
+    /// one when the history is approaching the compaction threshold.
+    pub async fn idle_compaction_tick(&mut self, cancel: &CancellationToken) -> bool {
+        match self.poll_pending_compaction() {
+            PendingPoll::Ready => {
+                if let Some((start, summary)) = self.take_pending_ready_summary() {
+                    return self
+                        .apply_speculative_summary("idle", summary, start, cancel)
+                        .await;
+                }
+                self.wants_speculative_compaction() && self.start_speculative_compaction()
+            }
+            PendingPoll::None => self.start_speculative_compaction(),
+            PendingPoll::Running | PendingPoll::Failed => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,7 +1151,7 @@ impl Agent {
             "Use up to about {budget} output tokens when the discarded conversation contains that much useful detail. Prefer preserving facts over brevity."
         );
         let focus = focus.map(str::trim).filter(|focus| !focus.is_empty());
-        if self.prompt_baseline.is_some() {
+        if self.prompt_baseline.is_some() && !self.uses_separate_compaction_model() {
             match self
                 .summarize_cached(
                     full_history,
@@ -690,7 +1197,7 @@ impl Agent {
                 }
             };
             let request = CompletionRequest {
-                model: self.config.model.clone(),
+                model: self.compaction_model(),
                 system: Some(system.to_string()),
                 messages: vec![Message::user(prompt)],
                 tools: Vec::new(),
@@ -709,24 +1216,69 @@ impl Agent {
         Ok(summary_out)
     }
 
-    /// Summarizes by replaying the session's own prompt prefix (stable system
-    /// prompt, same tool catalog, same history messages) so provider prefix
-    /// caching serves the bulky history at the cached-input rate. Only the
-    /// trailing summary instruction is uncached.
-    #[allow(clippy::too_many_arguments)]
-    async fn summarize_cached(
+    /// Summarizes the earlier part of a turn split by the compaction cut.
+    /// The kept tail contains the rest of that turn, so the turn prefix gets a
+    /// dedicated checkpoint instead of being folded into the history summary.
+    async fn summarize_turn_prefix(
+        &self,
+        messages: &[Message],
+        focus: Option<&str>,
+        budget: usize,
+        cancel: &CancellationToken,
+        usage_out: &mut Usage,
+    ) -> Result<Option<String>, ProviderError> {
+        let chunks = transcript_chunks(messages);
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        let focus = focus.map(str::trim).filter(|focus| !focus.is_empty());
+        let mut previous: Option<String> = None;
+        for chunk in chunks {
+            let escaped_chunk = escape_summary_boundary_tags(&chunk);
+            let mut prompt = String::new();
+            if let Some(previous) = previous.as_deref() {
+                prompt.push_str(
+                    "Earlier summary of this turn (preserve its facts while incorporating the next messages):\n<previous-summary>\n",
+                );
+                prompt.push_str(&escape_summary_boundary_tags(previous));
+                prompt.push_str("\n</previous-summary>\n\n");
+            }
+            prompt.push_str("# Conversation\n");
+            prompt.push_str(&escaped_chunk);
+            prompt.push_str("\n\n# Instructions\nSummarize the earlier part of this ongoing turn using the required sections and rules.");
+            if let Some(focus) = focus {
+                prompt.push_str(&format!("\n\nKeep details relevant to: {focus}"));
+            }
+            let request = CompletionRequest {
+                model: self.compaction_model(),
+                system: Some(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT.to_string()),
+                messages: vec![Message::user(prompt)],
+                tools: Vec::new(),
+                max_tokens: Some(budget as u32),
+                temperature: Some(0.0),
+                reasoning_effort: Some("off".to_string()),
+                json_mode: false,
+                prompt_cache_key: self.prompt_cache_key(),
+            };
+            let Some(summary) = self.stream_summary(request, cancel, usage_out).await? else {
+                return Ok(None);
+            };
+            previous = Some(summary);
+        }
+        Ok(previous)
+    }
+
+    /// Builds the cached-prefix summary request; `None` when there is no
+    /// pinned prompt baseline to replay.
+    fn cached_summary_request(
         &self,
         history: &[Message],
         previous_summary: Option<&str>,
         focus: Option<&str>,
         detail: &str,
         budget: usize,
-        cancel: &CancellationToken,
-        usage_out: &mut Usage,
-    ) -> Result<Option<String>, ProviderError> {
-        let Some(baseline) = self.prompt_baseline.as_ref() else {
-            return Ok(None);
-        };
+    ) -> Option<CompletionRequest> {
+        let baseline = self.prompt_baseline.as_ref()?;
         let rules = if previous_summary.is_some() {
             COMPACTION_UPDATE_SYSTEM_PROMPT
         } else {
@@ -758,7 +1310,7 @@ impl Agent {
             } else {
                 budget.saturating_add(SUMMARY_REASONING_HEADROOM)
             };
-        let request = CompletionRequest {
+        Some(CompletionRequest {
             model: self.config.model.clone(),
             system: Some(system),
             messages,
@@ -770,6 +1322,28 @@ impl Agent {
             reasoning_effort: self.config.reasoning_effort.clone(),
             json_mode: false,
             prompt_cache_key: self.prompt_cache_key(),
+        })
+    }
+
+    /// Summarizes by replaying the session's own prompt prefix (stable system
+    /// prompt, same tool catalog, same history messages) so provider prefix
+    /// caching serves the bulky history at the cached-input rate. Only the
+    /// trailing summary instruction is uncached.
+    #[allow(clippy::too_many_arguments)]
+    async fn summarize_cached(
+        &self,
+        history: &[Message],
+        previous_summary: Option<&str>,
+        focus: Option<&str>,
+        detail: &str,
+        budget: usize,
+        cancel: &CancellationToken,
+        usage_out: &mut Usage,
+    ) -> Result<Option<String>, ProviderError> {
+        let Some(request) =
+            self.cached_summary_request(history, previous_summary, focus, detail, budget)
+        else {
+            return Ok(None);
         };
         self.stream_summary(request, cancel, usage_out).await
     }
@@ -780,51 +1354,16 @@ impl Agent {
         cancel: &CancellationToken,
         usage_out: &mut Usage,
     ) -> Result<Option<String>, ProviderError> {
-        let stream_fut = self.provider.stream(request, cancel.clone());
-        let mut stream = tokio::select! {
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = stream_fut => result?,
-        };
-        let mut summary = String::new();
-        let mut stop = StopReason::Stop;
-        let mut chunk_usage = Usage::default();
-        let mut saw_done = false;
-        let mut saw_tool_call = false;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    usage_out.merge(chunk_usage);
-                    return Err(ProviderError::Cancelled);
-                }
-                item = stream.next() => match item {
-                    Some(Ok(ProviderEvent::Text(delta))) => summary.push_str(&delta),
-                    Some(Ok(ProviderEvent::ToolCallDelta { .. })) => saw_tool_call = true,
-                    Some(Ok(ProviderEvent::Usage(usage))) => {
-                        chunk_usage = crate::models::with_estimated_cost(
-                            &self.provider.resolved_name(),
-                            &self.config.model,
-                            usage,
-                        );
-                    }
-                    Some(Ok(ProviderEvent::Done { stop: done })) => {
-                        stop = done;
-                        saw_done = true;
-                        break;
-                    }
-                    None => break,
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        usage_out.merge(chunk_usage);
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        usage_out.merge(chunk_usage);
-        // A tool call or a truncated/empty stream is not a usable summary.
-        if !saw_done || stop == StopReason::Length || saw_tool_call || summary.trim().is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(summary))
+        let provider_name = self.provider.resolved_name();
+        let model = self.compaction_model();
+        run_summary_stream(
+            Arc::clone(&self.provider),
+            request,
+            cancel.clone(),
+            usage_out,
+            &provider_name,
+            &model,
+        )
+        .await
     }
 }

@@ -149,9 +149,15 @@ token per six discarded tokens, clamped to 4k-8k, and can be fixed with
 and the deterministic fallback is used instead. Summaries are structured
 checkpoints (Goal, Constraints & Preferences, Progress, Key Decisions, Critical
 Context, Next Steps) that preserve exact file paths and `path:line` references,
-working URLs, commands and results, decisions and open work; later compactions
-update the previous checkpoint instead of restarting it, and append cumulative
-`<read-files>` / `<modified-files>` lists. When a session prompt prefix is
+working URLs, commands and results, decisions and open work; when the cut
+splits an in-progress turn, the history summary is combined with a dedicated
+turn-prefix checkpoint (`Original Request`, `Progress So Far`, `Context Needed
+to Continue`) so the kept tail can continue the turn without repeating work.
+Later compactions update the previous checkpoint instead of restarting it, and
+append cumulative `<read-files>` / `<modified-files>` lists. `[compaction]` in
+the user config can route summaries through a separate `model` on the active
+provider and override the compaction `threshold` globally or per model/glob via
+`model_thresholds`. When a session prompt prefix is
 already pinned, compaction replays that same system prompt, tool catalog and
 unpruned history prefix and appends the summary instruction, so the provider's
 prefix cache serves the discarded history at cached-input rates; cache-relevant
@@ -162,8 +168,12 @@ the full-history request fails, chunked transcript summarization is used
 instead. Old tool output is stubbed
 to a head plus a `blob://` handle only when no prefix can be replayed (fresh or
 resumed session, or nothing compactable), because mutating old messages would
-invalidate the cached prefix. `/compact <focus>` summarizes with that focus,
-and `/context` reports the last compaction's token reduction.
+invalidate the cached prefix. Near the threshold (65% of the trigger),
+automatic compaction prepares the summary in the background; it is applied
+only when the trigger fires or an idle host loop completes it, and is
+discarded if the summarized prefix changed or the kept tail grew past the
+threshold while it ran. `/compact <focus>` summarizes with that focus, and
+`/context` reports the last compaction's token reduction.
 
 ## Tool output budget
 
@@ -213,7 +223,14 @@ as a parentless summary message plus a `checkpoint` record that references the k
 tail by entry ID (`kept_from`, `compacted_len`), so kept messages are never
 copied or given fresh IDs. Session resume, history paging, leaf switching, tree
 inspection and entry forks resolve the active view through checkpoint records;
-the old branch and all original entries remain intact.
+the old branch and all original entries remain intact. `/undo` and `/retry` move
+the active leaf backward in the same log (including an explicit empty-leaf
+reset) instead of copying the transcript into a sibling session file. Image and
+file attachments larger than 1 KB base64 are stored as content-addressed files
+under `<session>.blobs/` and referenced as `blob://<hash>` in the JSONL (raw
+bytes, deduplicated by BLAKE3); they are hydrated transparently on load, the
+same blobs are copied on forks, and blob GC keeps anything referenced by an
+attachment. Older logs with inline base64 attachments still load unchanged.
 
 ## Branches
 

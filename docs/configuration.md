@@ -27,8 +27,8 @@ guidance are still appended after these files.
 
 Project config may only narrow behavior: `model`, `variant`, `thinking` and
 `catalog.offline = true`. Provider, `auth_store`, `api_key_helper`, `mode`,
-`show_reasoning`, `notify`, `max_goal_token_budget`, `edit_diff_style`, `lsp`
-and catalog URL overrides are ignored with a warning.
+`show_reasoning`, `notify`, `max_goal_token_budget`, `edit_diff_style`, `lsp`,
+`compaction` and catalog URL overrides are ignored with a warning.
 Project `[hooks]` require `trust_project_hooks = true` in the user config or
 `--trust-project-hooks`.
 
@@ -53,6 +53,14 @@ trust_project_hooks = false
 url = "https://models.dev/experimental/v2.0"
 ttl_secs = 21600
 offline = false
+
+[compaction]
+model = "deepseek-flash"   # optional separate summarizer model on the active provider
+threshold = 0.8           # automatic compaction threshold fraction (0.01..=1.0)
+
+[compaction.model_thresholds]
+"deepseek-*" = 0.7        # exact model id, provider/model, or glob pattern
+"large-model-id" = 0.6
 
 [hooks]
 session_start = ["echo session started >> .tcode/hooks.log"]
@@ -79,6 +87,12 @@ Interactive clients write `model`, `variant`, `thinking`, `mode`,
 `show_reasoning`, `notify` and `edit_diff_style` to the user config as they
 change. `/settings` opens the TUI settings picker; edit diff styles can also be
 selected there with a live preview. `default` is the default.
+
+`[compaction]` is user-config only. `model` routes compaction summaries through
+a different model id on the active provider (the session model is used when
+unset). `threshold` overrides the global automatic compaction threshold, and
+`model_thresholds` overrides it per exact model id, `provider/model`, or glob
+pattern (`deepseek-*`); the most specific matching override wins.
 
 Environment overrides:
 

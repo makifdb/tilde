@@ -629,7 +629,21 @@ pub(crate) async fn run_loop(
 
         let command = match state.inbox.pop_front() {
             Some(command) => Some(command),
-            None => commands.recv().await,
+            None => loop {
+                if state.agent.wants_idle_compaction() {
+                    state
+                        .agent
+                        .idle_compaction_tick(&CancellationToken::new())
+                        .await;
+                    if state.agent.has_pending_compaction() {
+                        tokio::select! {
+                            command = commands.recv() => break command,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
+                }
+                break commands.recv().await;
+            },
         };
         if state
             .handle_command(command, &mut commands, &event_tx, lazy_session)

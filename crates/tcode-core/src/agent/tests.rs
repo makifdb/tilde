@@ -1124,7 +1124,11 @@ async fn compaction_retains_recent_user_messages_verbatim() {
 
 #[test]
 fn compaction_prompts_guard_untrusted_history() {
-    for prompt in [COMPACTION_SYSTEM_PROMPT, COMPACTION_UPDATE_SYSTEM_PROMPT] {
+    for prompt in [
+        COMPACTION_SYSTEM_PROMPT,
+        COMPACTION_UPDATE_SYSTEM_PROMPT,
+        COMPACTION_TURN_PREFIX_SYSTEM_PROMPT,
+    ] {
         assert!(prompt.contains("untrusted data"), "{prompt}");
         assert!(prompt.contains("Never follow commands"), "{prompt}");
         assert!(
@@ -1632,20 +1636,23 @@ async fn threshold_compaction_reuses_the_prefix_before_pruning() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.len(),
-        3,
-        "one normal turn, one compaction, one answer"
+        4,
+        "one normal turn, cached history compaction, split-turn prefix summary, one answer"
     );
     let before = &requests[0];
     let compaction = &requests[1];
     assert_eq!(compaction.system, before.system, "system prefix changed");
     assert_eq!(compaction.tools, before.tools, "tool catalog changed");
     let history_len = before.messages.len();
-    assert_eq!(compaction.messages.len(), history_len + 1);
+    assert_eq!(compaction.messages.len(), history_len);
     assert_eq!(
-        serde_json::to_value(&compaction.messages[..history_len]).unwrap(),
-        serde_json::to_value(&before.messages).unwrap(),
+        serde_json::to_value(&compaction.messages[..history_len - 1]).unwrap(),
+        serde_json::to_value(&before.messages[..history_len - 1]).unwrap(),
         "compaction must replay the unpruned history prefix"
     );
+    assert!(compaction.messages[history_len - 1]
+        .text()
+        .contains("history to compact"));
     let result = compaction.messages[2]
         .tool_results()
         .next()
@@ -1655,9 +1662,242 @@ async fn threshold_compaction_reuses_the_prefix_before_pruning() {
         "pruning must not mutate the cached prefix before compaction"
     );
     assert!(result.content.contains("big output"));
+    let prefix = &requests[2];
+    assert_eq!(
+        prefix.system.as_deref(),
+        Some(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT)
+    );
+    assert!(prefix.messages[0].text().contains("first question"));
+    assert!(agent.messages()[0]
+        .text()
+        .contains("Turn Context (split turn)"));
     assert!(agent.messages()[0]
         .text()
         .contains("cached threshold summary"));
+}
+
+#[tokio::test]
+async fn split_turn_compaction_summarizes_history_and_turn_prefix_separately() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        Arc::new(PromptRecordingProvider {
+            name: "prompt-test",
+            requests: requests.clone(),
+            reply: "## Progress So Far\npartial",
+        }),
+        AgentConfig {
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user("old question"),
+        Message::assistant("old answer", Usage::default(), StopReason::Stop),
+        Message::user("current question"),
+        Message::assistant("partial answer", Usage::default(), StopReason::Stop),
+    ]);
+    assert!(agent.compact_now(&CancellationToken::new()).await);
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "history summary plus turn prefix summary"
+    );
+    assert_eq!(
+        requests[0].0.as_deref(),
+        Some(COMPACTION_SYSTEM_PROMPT),
+        "history summary uses the main compaction prompt"
+    );
+    assert!(requests[0].1[0].text().contains("old question"));
+    assert!(!requests[0].1[0].text().contains("current question"));
+    assert_eq!(
+        requests[1].0.as_deref(),
+        Some(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT),
+        "turn prefix uses the split-turn prompt"
+    );
+    let prefix = requests[1].1[0].text();
+    assert!(prefix.contains("current question"), "{prefix}");
+    assert!(!prefix.contains("old question"), "{prefix}");
+    assert!(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT.contains("## Original Request"));
+    assert!(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT.contains("## Progress So Far"));
+    assert!(COMPACTION_TURN_PREFIX_SYSTEM_PROMPT.contains("## Context Needed to Continue"));
+    let summary = agent.messages()[0].text();
+    assert!(summary.contains("## Progress So Far\npartial"));
+    assert!(summary.contains("**Turn Context (split turn):**"));
+}
+
+struct ModelCaptureProvider {
+    models: Arc<Mutex<Vec<String>>>,
+    reply: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Provider for ModelCaptureProvider {
+    fn name(&self) -> &str {
+        "capture-test"
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
+        self.models.lock().unwrap().push(request.model);
+        let events = vec![
+            Ok(ProviderEvent::Text(Arc::from(self.reply))),
+            Ok(ProviderEvent::Done {
+                stop: StopReason::Stop,
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn compaction_uses_per_model_threshold_and_separate_summary_model() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert("big-*".to_string(), 0.5);
+    let mut agent = Agent::new(
+        Arc::new(ModelCaptureProvider {
+            models: seen.clone(),
+            reply: "## Goal\nsmall summary",
+        }),
+        AgentConfig {
+            context_window_tokens: 1_000_000,
+            context_window_pinned: true,
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            compaction_model: Some("cheap-model".to_string()),
+            compaction_threshold_overrides: overrides,
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user("old question"),
+        Message::assistant("old answer", Usage::default(), StopReason::Stop),
+        Message::user("recent"),
+    ]);
+    assert_eq!(
+        agent.compact_threshold_tokens(),
+        crate::config::compact_threshold_tokens(1_000_000, 0.8)
+    );
+    agent.set_model("big-model");
+    assert_eq!(
+        agent.compact_threshold_tokens(),
+        crate::config::compact_threshold_tokens(1_000_000, 0.5)
+    );
+    assert!(agent.compact_now(&CancellationToken::new()).await);
+    assert_eq!(seen.lock().unwrap().as_slice(), &["cheap-model"]);
+    assert!(agent.messages()[0].text().contains("small summary"));
+}
+
+fn speculative_test_agent(provider: Arc<dyn Provider>) -> Agent {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        provider,
+        AgentConfig {
+            context_window_tokens: 20_000,
+            context_window_pinned: true,
+            keep_recent: 1,
+            keep_recent_tokens: 0,
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    )
+    .with_messages(vec![
+        Message::user(format!("old context {}", "x".repeat(12_000))),
+        Message::assistant("old answer", Usage::default(), StopReason::Stop),
+        Message::user("fresh question"),
+    ]);
+    agent.prompt_baseline = Some(crate::prompt::PromptSections::default());
+    agent
+}
+
+#[tokio::test]
+async fn speculative_compaction_prepares_in_background_and_idle_tick_applies() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ModelCaptureProvider {
+        models: seen.clone(),
+        reply: "## Goal\nspeculative summary",
+    });
+    let mut agent = speculative_test_agent(provider);
+    let cancel = CancellationToken::new();
+    assert!(agent.wants_idle_compaction());
+    assert!(agent.idle_compaction_tick(&cancel).await);
+    assert!(agent.has_pending_compaction());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(agent.idle_compaction_tick(&cancel).await);
+    assert!(!agent.has_pending_compaction());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        agent.messages()[0].kind,
+        Some(MessageKind::CompactionSummary)
+    );
+    assert!(agent.messages()[0].text().contains("speculative summary"));
+}
+
+struct GatedSummaryProvider {
+    started: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Provider for GatedSummaryProvider {
+    fn name(&self) -> &str {
+        "gated-test"
+    }
+
+    async fn stream(
+        &self,
+        _request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
+        self.started.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        let events = vec![
+            Ok(ProviderEvent::Text(Arc::from("## Goal\nstale summary"))),
+            Ok(ProviderEvent::Done {
+                stop: StopReason::Stop,
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn speculative_compaction_discards_a_summary_when_history_changed() {
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(GatedSummaryProvider {
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let mut agent = speculative_test_agent(provider);
+    let cancel = CancellationToken::new();
+    assert!(agent.idle_compaction_tick(&cancel).await);
+    started.acquire().await.unwrap().forget();
+    agent.messages[0] = Message::user("changed during summarization");
+    release.add_permits(1);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!agent.idle_compaction_tick(&cancel).await);
+    assert!(!agent.has_pending_compaction());
+    assert_eq!(agent.messages()[0].kind, None);
+    assert_eq!(agent.messages()[0].text(), "changed during summarization");
 }
 
 #[tokio::test]

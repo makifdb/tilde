@@ -1035,7 +1035,13 @@ fn check_destructive_target(
         return;
     }
     let resolved = resolve_destructive_target(raw, cwd);
-    if is_scratch_target(&resolved, cwd) {
+    if resolved == lexical_normalize(cwd) {
+        reasons.push(format!(
+            "destructive operation targets the working directory `{raw}`"
+        ));
+        return;
+    }
+    if is_destructive_target_allowed(&resolved, cwd) {
         return;
     }
     if overwrite_redirect && std::fs::symlink_metadata(&resolved).is_err() {
@@ -1054,6 +1060,20 @@ fn check_destructive_target(
     }
 }
 
+/// Destructive targets the agent may handle without reflection: scratch/build
+/// paths, and ordinary workspace files. The workspace root itself and protected
+/// metadata paths (`.git`, `.tcode`, agent/build config files) still require a
+/// substantive justification.
+fn is_destructive_target_allowed(path: &Path, cwd: &Path) -> bool {
+    if is_scratch_target(path, cwd) {
+        return true;
+    }
+    let Ok(relative) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    !relative.as_os_str().is_empty() && !tcode_core::is_protected_path(path)
+}
+
 /// A target with a runtime expansion or glob is still safe when the static
 /// directory prefix before it stays inside a scratch root.
 fn expansion_prefix_is_scratch(raw: &str, cwd: &Path) -> bool {
@@ -1068,7 +1088,7 @@ fn expansion_prefix_is_scratch(raw: &str, cwd: &Path) -> bool {
     if directory.is_empty() {
         return false;
     }
-    is_scratch_target(&resolve_destructive_target(directory, cwd), cwd)
+    is_destructive_target_allowed(&resolve_destructive_target(directory, cwd), cwd)
 }
 
 enum DestructiveOp {
@@ -2355,9 +2375,17 @@ mod tests {
     #[test]
     fn destructive_commands_need_a_substantive_justification() {
         let cwd = Path::new("/workspace/tcode");
-        assert!(reflection_prompt("rm -f src/main.rs", cwd, None).is_some());
-        assert!(reflection_prompt("rm -rf crates/engine", cwd, None).is_some());
-        assert!(reflection_prompt("git rm crates/world/src/biome.rs", cwd, None).is_some());
+        // Ordinary workspace files are the agent's working domain.
+        assert!(reflection_prompt("rm -f src/main.rs", cwd, None).is_none());
+        assert!(reflection_prompt("rm -rf crates/engine", cwd, None).is_none());
+        assert!(reflection_prompt("git rm crates/world/src/biome.rs", cwd, None).is_none());
+        // Outside the workspace still requires reflection.
+        assert!(reflection_prompt("rm -f ../other/src/main.rs", cwd, None).is_some());
+        assert!(reflection_prompt("rm -rf /workspace/other/crates/engine", cwd, None).is_some());
+        assert!(reflection_prompt("git rm /workspace/other/src/biome.rs", cwd, None).is_some());
+        assert!(reflection_prompt("rm -rf .", cwd, None).is_some());
+        // Protected metadata inside the workspace still needs a justification.
+        assert!(reflection_prompt("rm -rf .git", cwd, None).is_some());
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(reflection_prompt("echo x > Cargo.toml", workspace, None).is_some());
         // Creating a new file with a redirect overwrites nothing.
@@ -2368,7 +2396,7 @@ mod tests {
         )
         .is_none());
         // Runtime expansions still need reflection unless their directory is scratch.
-        assert!(reflection_prompt("echo x > src/$NAME", cwd, None).is_some());
+        assert!(reflection_prompt("echo x > ../other/$NAME", cwd, None).is_some());
         assert!(reflection_prompt(
             "for key in a b; do ./target/release/run >/tmp/al-test/$key.log 2>&1; done",
             cwd,
@@ -2379,7 +2407,7 @@ mod tests {
         assert!(reflection_prompt("rm -rf", cwd, None).is_some());
         assert!(reflection_prompt("git reset --hard", cwd, None).is_some());
         assert!(reflection_prompt(
-            "rm -f src/main.rs",
+            "rm -f ../other/src/main.rs",
             cwd,
             Some("User asked to remove the obsolete main entry file")
         )
@@ -2429,22 +2457,32 @@ mod tests {
 
     #[test]
     fn real_redirection_and_nested_shells_still_need_reflection() {
-        // The package directory has a real `src/lib.rs`, so redirecting into it
-        // overwrites existing data while `src/other.rs` would only create a file.
+        // Protected workspace metadata still requires reflection even though
+        // ordinary workspace files do not.
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         for command in [
-            "echo hi > src/lib.rs",
-            "cat > src/lib.rs <<'EOF'\nfn main() {}\nEOF",
-            "bash -c 'rm -f src/lib.rs'",
-            "sh -c \"echo hi > src/lib.rs\"",
-            "bash <<'EOF'\nrm -f src/lib.rs\nEOF",
-            "bash <<< 'rm -f src/lib.rs'",
-            "find src -name '*.rs' -exec rm -f {} \\;",
+            "echo hi > Cargo.toml",
+            "cat > Cargo.toml <<'EOF'\nfn main() {}\nEOF",
+            "bash -c 'rm -f Cargo.toml'",
+            "sh -c \"echo hi > Cargo.toml\"",
+            "bash <<'EOF'\nrm -f Cargo.toml\nEOF",
+            "bash <<< 'rm -f Cargo.toml'",
             "find . -type d -name __pycache__ -exec rm -r {} +",
+            "rm -rf .git",
         ] {
             assert!(
                 reflection_prompt(command, cwd, None).is_some(),
                 "should trigger reflection: {command}"
+            );
+        }
+        for command in [
+            "echo hi > src/lib.rs",
+            "bash -c 'rm -f src/lib.rs'",
+            "find src -name '*.rs' -exec rm -f {} \\;",
+        ] {
+            assert!(
+                reflection_prompt(command, cwd, None).is_none(),
+                "ordinary workspace files should not trigger reflection: {command}"
             );
         }
         for command in [

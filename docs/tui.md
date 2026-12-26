@@ -227,10 +227,11 @@ Session commands in the TUI:
   modified or deleted by `write`, `edit` or `bash` are restored, newly created
   files and empty directories are removed, and symlinks are restored.
   Gitignored files fall back to `write`/`edit` pre-images. Only the latest 20
-  turn checkpoints are kept. With an active session it writes the remaining
-  messages to a sibling `*-undo-<timestamp>.jsonl`.
-- `/retry` removes the latest turn, restores its workspace checkpoint, and
-  reruns its user prompt in a fresh sibling session; the old answer is not
+  turn checkpoints are kept. With an active session the active leaf is rewound
+  in the existing session log (no sibling copy is created); the undone branch
+  stays reachable through `/leaf` and `/tree`.
+- `/retry` removes the latest turn, restores its workspace checkpoint, rewinds
+  the active leaf in place, and reruns its user prompt; the old answer is not
   duplicated in the transcript.
 - `/fork` copies the current conversation into a sibling `*-fork-<timestamp>.jsonl`
   session and switches to it; the title gets a `(fork)` suffix.
