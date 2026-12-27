@@ -28,9 +28,9 @@ pub struct LineLink {
 /// Clipboard metadata for one rendered row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CopyMeta {
-    /// Decoration-only row (for example a code frame border): skip when copying.
+    /// Decoration-only row (for example a code language label): skip when copying.
     pub skip_row: bool,
-    /// Leading display columns owned by decoration (quote/list/code frame).
+    /// Leading display columns owned by decoration (quote/list markers).
     pub skip_cols: usize,
     /// Soft continuation of the previous row: join without a newline on copy.
     pub join_prev: bool,
@@ -1057,26 +1057,20 @@ impl Renderer {
         let content = self.code.strip_suffix('\n').unwrap_or(&self.code);
         let lang = self.code_lang.take();
         let quote = self.quote_prefix();
-        let mut top = quote.clone();
-        top.push(Span::styled("┌─", theme::muted()));
         if let Some(lang) = lang.as_deref() {
-            top.push(Span::raw(" "));
-            top.push(Span::styled(
-                lang.to_string(),
-                Style::default().fg(theme::MUTED),
-            ));
+            let mut label = quote.clone();
+            label.push(Span::styled(lang.to_string(), theme::muted()));
+            self.out.push(MarkdownLine {
+                spans: label,
+                bg: None,
+                links: Vec::new(),
+                copy: CopyMeta {
+                    skip_row: true,
+                    ..CopyMeta::default()
+                },
+            });
         }
-        self.out.push(MarkdownLine {
-            spans: top,
-            bg: None,
-            links: Vec::new(),
-            copy: CopyMeta {
-                skip_row: true,
-                ..CopyMeta::default()
-            },
-        });
-        let mut prefix = quote.clone();
-        prefix.push(Span::styled("│ ", theme::muted()));
+        let prefix = quote;
         let prefix_width = span_width(&prefix);
         let inner = self.width.saturating_sub(prefix_width).max(1);
         let code_copy = |join_prev: bool| CopyMeta {
@@ -1138,17 +1132,6 @@ impl Renderer {
                 }
             }
         }
-        let mut bottom = quote;
-        bottom.push(Span::styled("└─", theme::muted()));
-        self.out.push(MarkdownLine {
-            spans: bottom,
-            bg: None,
-            links: Vec::new(),
-            copy: CopyMeta {
-                skip_row: true,
-                ..CopyMeta::default()
-            },
-        });
     }
 
     fn blank_line(&mut self) {
@@ -1777,9 +1760,10 @@ mod tests {
         let lines = render_markdown("```rust\nfn main() {}\n```", 80);
         let text = all_text(&lines);
         assert!(
-            text.lines().any(|line| line.trim() == "┌─ rust"),
+            text.lines().any(|line| line.trim() == "rust"),
             "text={text:?}"
         );
+        assert!(!text.contains('┌') && !text.contains('└'), "text={text:?}");
         let keyword = lines
             .iter()
             .flat_map(|line| &line.spans)
@@ -1968,13 +1952,16 @@ mod tests {
     fn preserves_indented_code_blocks_and_projects_tabs() {
         let lines = render_markdown("        deeper\n    indented", 40);
         let text = all_text(&lines);
-        assert!(text.contains("│     deeper"), "text={text:?}");
-        assert!(text.contains("│ indented"), "text={text:?}");
+        assert!(
+            text.lines().any(|line| line == "    deeper"),
+            "text={text:?}"
+        );
+        assert!(text.lines().any(|line| line == "indented"), "text={text:?}");
 
         let tabbed = render_markdown("```\n\tx\n```", 20);
         let text = all_text(&tabbed);
         assert!(
-            text.lines().any(|line| line == "│       x"),
+            text.lines().any(|line| line == "        x"),
             "text={text:?}"
         );
     }
@@ -2041,7 +2028,10 @@ mod tests {
         assert!(text.contains('┌'), "text={text:?}");
         assert!(text.contains("│ a │ b │"), "text={text:?}");
         assert!(!text.contains("```"), "text={text:?}");
-        assert!(!text.contains("┌─ md"), "text={text:?}");
+        assert!(
+            !text.lines().any(|line| line.trim() == "md"),
+            "text={text:?}"
+        );
     }
 
     #[test]
@@ -2152,20 +2142,17 @@ mod tests {
     }
 
     #[test]
-    fn code_blocks_use_a_frame_and_copy_metadata() {
+    fn code_blocks_copy_without_a_frame() {
         let lines = render_markdown("```rust\nlet x = 1;\n```", 40);
         let text = all_text(&lines);
-        assert!(text.contains("┌─ rust"), "text={text:?}");
-        assert!(text.contains("└─"), "text={text:?}");
+        assert!(!text.contains('┌') && !text.contains('└'), "text={text:?}");
         assert!(lines.first().unwrap().copy.skip_row);
-        assert!(lines.last().unwrap().copy.skip_row);
         let code_line = lines
             .iter()
             .find(|line| line.bg == Some(CODE_BG))
             .expect("code line");
-        let code_text = text_of(code_line);
-        assert!(code_text.starts_with("│ "), "code={code_text:?}");
-        assert_eq!(code_line.copy.skip_cols, 2);
+        assert_eq!(text_of(code_line), "let x = 1;");
+        assert_eq!(code_line.copy.skip_cols, 0);
         assert!(!code_line.copy.join_prev);
 
         let wrapped = render_markdown("```\nalpha beta gamma delta\n```", 12);
@@ -2176,9 +2163,7 @@ mod tests {
         assert!(rows.len() > 1, "expected wrapped code rows: {wrapped:?}");
         assert!(!rows[0].copy.join_prev);
         assert!(rows[1].copy.join_prev);
-        // Joining the wrapped rows without frame/prefix reconstructs the source line.
         let joined = rows.iter().map(|row| text_of(row)).collect::<String>();
-        let joined = joined.replace("│ ", "");
         assert_eq!(joined, "alpha beta gamma delta", "joined={joined:?}");
     }
 

@@ -498,12 +498,11 @@ async fn submitting_prompt_returns_to_the_latest_output() {
 }
 
 #[test]
-fn selection_copy_skips_code_frame_and_joins_wrapped_rows() {
+fn selection_copy_skips_code_label_and_joins_wrapped_rows() {
     let rows = vec![
-        "┌─ rust              ".to_string(),
-        "│ alpha be           ".to_string(),
-        "│ ta gamma           ".to_string(),
-        "└─                   ".to_string(),
+        "rust                ".to_string(),
+        "alpha be            ".to_string(),
+        "ta gamma            ".to_string(),
     ];
     let copy = vec![
         CopyMeta {
@@ -513,28 +512,23 @@ fn selection_copy_skips_code_frame_and_joins_wrapped_rows() {
         },
         CopyMeta {
             skip_row: false,
-            skip_cols: 2,
+            skip_cols: 0,
             join_prev: false,
         },
         CopyMeta {
             skip_row: false,
-            skip_cols: 2,
+            skip_cols: 0,
             join_prev: true,
         },
-        CopyMeta {
-            skip_row: true,
-            skip_cols: 0,
-            join_prev: false,
-        },
     ];
-    let area = Rect::new(0, 0, 21, 4);
+    let area = Rect::new(0, 0, 20, 3);
     let text = selected_text(
         &rows,
         &copy,
         area,
         TextSelection {
             anchor: (0, 0),
-            focus: (20, 3),
+            focus: (19, 2),
         },
     )
     .unwrap();
