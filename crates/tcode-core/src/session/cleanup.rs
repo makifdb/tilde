@@ -103,9 +103,41 @@ pub struct SessionCleanupReport {
 
 /// Prunes old and message-less sessions across every project bucket under the
 /// user's sessions root. Kept sessions get unreferenced blobs swept when
-/// `apply` is true. Active locked sessions are always left alone.
+/// `apply` is true. Active locked sessions are always left alone. Legacy
+/// `blobs.undo-*` stores left in the data root by older releases are swept
+/// too: current undo snapshots live beside each session file.
 pub fn cleanup_sessions(options: SessionCleanupOptions) -> std::io::Result<SessionCleanupReport> {
-    cleanup_sessions_at(&sessions_root(), options)
+    let mut report = cleanup_sessions_at(&sessions_root(), options)?;
+    sweep_legacy_undo_stores(&crate::storage::data_root(), &options, &mut report)?;
+    Ok(report)
+}
+
+pub(super) fn sweep_legacy_undo_stores(
+    dir: &Path,
+    options: &SessionCleanupOptions,
+    report: &mut SessionCleanupReport,
+) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with("blobs.undo-")
+            || !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = path_bytes(&path);
+        if options.apply && std::fs::remove_dir_all(&path).is_err() {
+            continue;
+        }
+        report.derived_removed += 1;
+        report.bytes_reclaimed += bytes;
+    }
+    Ok(())
 }
 
 /// Same as [`cleanup_sessions`] against an explicit sessions root.

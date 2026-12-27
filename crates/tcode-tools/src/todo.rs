@@ -16,6 +16,35 @@ struct TodoArgs {
     ops: Vec<TodoOp>,
 }
 
+/// Parses `ops` one entry at a time so a malformed op names its index and
+/// action instead of failing with a bare serde error.
+fn parse_todo_args(args: Value) -> Result<TodoArgs, ToolError> {
+    #[derive(Deserialize)]
+    struct RawArgs {
+        ops: Vec<Value>,
+    }
+    let raw: RawArgs = parse_args(args)?;
+    let mut ops = Vec::with_capacity(raw.ops.len());
+    for (index, value) in raw.ops.into_iter().enumerate() {
+        let action = value.get("op").and_then(Value::as_str).map(str::to_string);
+        match serde_json::from_value::<TodoOp>(value) {
+            Ok(op) => ops.push(op),
+            Err(error) => {
+                let hint = match action.as_deref() {
+                    Some("update") => " (each update needs an `id` from the current list)",
+                    Some("remove") => " (each remove needs an `id` from the current list)",
+                    _ => "",
+                };
+                return Err(ToolError::Message(format!(
+                    "invalid args: ops[{index}] ({}): {error}{hint}",
+                    action.as_deref().unwrap_or("unknown")
+                )));
+            }
+        }
+    }
+    Ok(TodoArgs { ops })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum TodoOp {
@@ -148,7 +177,7 @@ impl Tool for TodoTool {
         args: Value,
         _cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        let args: TodoArgs = parse_args(args)?;
+        let args = parse_todo_args(args)?;
         let items = ctx.with_state(|state| {
             let mut items = state.todos.clone();
             let mut next_id = state.next_todo_id.max(
@@ -328,4 +357,31 @@ fn render(items: &[TodoItem]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_update_id_reports_the_offending_op() {
+        let error = parse_todo_args(json!({
+            "ops": [
+                {"op": "add", "text": "first"},
+                {"op": "update", "status": "done"}
+            ]
+        }))
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("ops[1] (update)"), "{message}");
+        assert!(message.contains("id"), "{message}");
+        assert!(message.contains("each update needs an `id`"), "{message}");
+    }
+
+    #[test]
+    fn valid_ops_still_parse() {
+        let args = parse_todo_args(json!({"ops": [{"op": "add", "text": "first"}]})).unwrap();
+        assert_eq!(args.ops.len(), 1);
+    }
 }

@@ -471,17 +471,24 @@ async fn session_switch_hook_fires_for_undo_fork_and_new() {
     let source_blob = source.with_extension("blobs");
     assert_eq!(calls[0].0.as_deref(), Some(source.as_path()));
     assert_eq!(calls[0].1, source_blob);
-    for (index, suffix) in ["-fork-", "-new-"].iter().enumerate() {
-        let (path, blob) = &calls[index + 1];
-        let path = path.as_ref().expect("session path");
-        assert!(
-            path.to_string_lossy().contains(suffix),
-            "call {}: {} missing {suffix}",
-            index + 1,
-            path.display()
-        );
-        assert_eq!(blob, &path.with_extension("blobs"));
-    }
+    let fork_path = calls[1].0.as_ref().expect("fork session path");
+    assert!(
+        fork_path.to_string_lossy().contains("-fork-"),
+        "fork path missing -fork-: {}",
+        fork_path.display()
+    );
+    assert_eq!(calls[1].1, fork_path.with_extension("blobs"));
+    let new_path = calls[2].0.as_ref().expect("new session path");
+    let new_name = new_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("new session file name");
+    assert!(
+        new_name.starts_with("session-") && !new_name.contains("-new-"),
+        "new session should use a fresh path, got {}",
+        new_path.display()
+    );
+    assert_eq!(calls[2].1, new_path.with_extension("blobs"));
     assert_ne!(calls[0].0, calls[1].0);
     assert_ne!(calls[1].0, calls[2].0);
     handle.shutdown();

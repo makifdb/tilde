@@ -114,9 +114,14 @@ pub fn latest_session(cwd: &Path) -> Option<PathBuf> {
 
 /// A fresh auto-save path inside the project bucket.
 pub fn new_session_path(cwd: &Path) -> PathBuf {
+    new_session_path_in(&project_session_dir(cwd))
+}
+
+/// A fresh timestamped session path inside `dir`.
+pub fn new_session_path_in(dir: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    project_session_dir(cwd).join(format!("session-{stamp}.jsonl"))
+    dir.join(format!("session-{stamp}.jsonl"))
 }

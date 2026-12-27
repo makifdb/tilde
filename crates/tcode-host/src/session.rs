@@ -129,12 +129,35 @@ pub(crate) fn emit_notice(events: &mpsc::UnboundedSender<AgentEvent>, message: i
     });
 }
 
+/// Suffixes used by derived session files. Derived paths are built from the
+/// base stem only, so repeated switches never chain names past NAME_MAX.
+const DERIVED_SESSION_MARKERS: [&str; 5] = ["-new-", "-fork-", "-btw-", "-undo-", "-retry-"];
+
+fn base_session_stem(stem: &str) -> &str {
+    let cut = DERIVED_SESSION_MARKERS
+        .iter()
+        .filter_map(|marker| stem.find(marker))
+        .filter(|position| *position > 0)
+        .min();
+    match cut {
+        Some(position) => &stem[..position],
+        None => stem,
+    }
+}
+
+/// A fresh timestamped session path beside `path`, used by `/new`.
+pub(crate) fn fresh_session_path_near(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    tcode_core::session::new_session_path_in(parent)
+}
+
 pub(crate) fn sibling_session_path(path: &Path, suffix: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("session");
+    let stem = base_session_stem(stem);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -188,9 +211,7 @@ pub(crate) fn handle_lazy_new_session(
     events: &mpsc::UnboundedSender<AgentEvent>,
     hook: Option<&SessionSwitchHook>,
 ) -> Option<std::path::PathBuf> {
-    let target = agent
-        .session_path()
-        .map(|path| sibling_session_path(path, "new"));
+    let target = agent.session_path().map(fresh_session_path_near);
     agent.reset_session(None);
     notify_session_switch(agent, hook);
     emit_session_changed(agent, events, "new");
@@ -202,9 +223,7 @@ pub(crate) fn handle_new_session(
     events: &mpsc::UnboundedSender<AgentEvent>,
     hook: Option<&SessionSwitchHook>,
 ) {
-    let target = agent
-        .session_path()
-        .map(|path| sibling_session_path(path, "new"));
+    let target = agent.session_path().map(fresh_session_path_near);
     let session = match target {
         Some(path) => match Session::open(&path) {
             Ok((session, _)) => Some(session),
@@ -549,4 +568,30 @@ pub(crate) fn export_markdown(agent: &Agent) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_paths_strip_previously_chained_stems() {
+        let fork = sibling_session_path(Path::new("/tmp/session-1-new-2-new-3.jsonl"), "fork");
+        let name = fork.file_name().and_then(|name| name.to_str()).unwrap();
+        assert!(name.starts_with("session-1-fork-"), "{name}");
+        assert!(!name.contains("-new-"), "{name}");
+
+        let btw = sibling_session_path(Path::new("/tmp/session-1-undo-2-btw-3.jsonl"), "btw");
+        let name = btw.file_name().and_then(|name| name.to_str()).unwrap();
+        assert!(name.starts_with("session-1-btw-"), "{name}");
+        assert!(!name.contains("-undo-"), "{name}");
+    }
+
+    #[test]
+    fn fresh_session_path_never_extends_the_current_stem() {
+        let fresh = fresh_session_path_near(Path::new("/tmp/session-1-new-2-new-3.jsonl"));
+        let name = fresh.file_name().and_then(|name| name.to_str()).unwrap();
+        assert!(name.starts_with("session-"), "{name}");
+        assert!(!name.contains("-new-"), "{name}");
+    }
 }

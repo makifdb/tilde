@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -104,6 +104,9 @@ struct Inner {
     next_id: u64,
     sandbox: Option<Sandbox>,
     awaited: HashMap<u64, usize>,
+    /// Jobs explicitly cancelled by the agent: their terminal state was
+    /// already reported by the cancel result, so no completion notice follows.
+    silenced: HashSet<u64>,
     listener: Option<Arc<dyn Fn(JobNotice) + Send + Sync>>,
 }
 
@@ -230,6 +233,7 @@ impl JobManager {
                 next_id: 1,
                 sandbox,
                 awaited: HashMap::new(),
+                silenced: HashSet::new(),
                 listener: None,
             })),
         }
@@ -636,23 +640,27 @@ impl JobManager {
     }
 
     pub fn kill(&self, id: u64) -> Result<(), String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "job manager lock poisoned".to_string())?;
-        let job = guard
-            .jobs
-            .get(&id)
-            .ok_or_else(|| format!("job {id} not found"))?;
-        let mut state = job
-            .state
+        let (pid, job_state) = {
+            let job = guard
+                .jobs
+                .get(&id)
+                .ok_or_else(|| format!("job {id} not found"))?;
+            (job.pid, Arc::clone(&job.state))
+        };
+        let mut state = job_state
             .lock()
             .map_err(|_| "job status lock poisoned".to_string())?;
         if !state.is_running() {
             return Err(format!("job {id} is {}", state.status.label()));
         }
-        kill_group(job.pid);
+        kill_group(pid);
         state.finish(JobStatus::Killed);
+        drop(state);
+        guard.silenced.insert(id);
         Ok(())
     }
 
@@ -696,6 +704,7 @@ impl JobManager {
         for id in &remove {
             guard.jobs.remove(id);
             guard.awaited.remove(id);
+            guard.silenced.remove(id);
         }
         remove.len()
     }
@@ -740,7 +749,7 @@ async fn monitor_job(
             Ok(mut guard) => {
                 prune_finished(&mut guard);
                 let awaited = guard.awaited.get(&id).copied().unwrap_or(0) > 0;
-                if awaited {
+                if awaited || guard.silenced.contains(&id) {
                     None
                 } else {
                     guard.listener.clone().map(|listener| {
@@ -830,6 +839,7 @@ fn prune_finished(inner: &mut Inner) {
     for (id, _) in finished.into_iter().take(excess) {
         inner.jobs.remove(&id);
         inner.awaited.remove(&id);
+        inner.silenced.remove(&id);
     }
 }
 
@@ -1440,6 +1450,26 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!seen.lock().unwrap().contains(&awaited));
         drop(watcher);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_job_does_not_fire_completion_listener() {
+        let dir = std::env::temp_dir();
+        let manager = JobManager::new(None);
+        let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        manager.set_listener(Arc::new(move |notice| {
+            seen_clone.lock().unwrap().push(notice.id);
+        }));
+        let id = manager.start(&dir, "sleep 5").unwrap();
+        manager.kill(id).unwrap();
+        wait_until_exited(&manager, id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !seen.lock().unwrap().contains(&id),
+            "cancelled job must not send a completion notice"
+        );
     }
 
     #[tokio::test]

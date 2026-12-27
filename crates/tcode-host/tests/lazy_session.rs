@@ -175,10 +175,15 @@ async fn lazy_new_session_clears_and_creates_sibling_on_next_prompt() {
     .expect("lazy session after /new timed out");
     let attached_path = Path::new(&attached);
     assert_eq!(attached_path.parent(), Some(sessions.as_path()));
+    let attached_name = attached_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("attached file name");
     assert!(
-        attached_path.to_string_lossy().contains("-new-"),
-        "expected sibling path, got {attached}"
+        attached_name.starts_with("session-") && !attached_name.contains("-new-"),
+        "expected fresh session path, got {attached}"
     );
+    assert_ne!(attached_path, original_path.as_path());
     handle.shutdown();
     while events.recv().await.is_some() {}
 

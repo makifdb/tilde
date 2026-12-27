@@ -4,6 +4,13 @@ use super::*;
 
 pub(super) const SESSION_CATALOG_FILE: &str = ".tcode-session-catalog";
 
+/// Catalogs at least this large are candidates for compaction.
+const CATALOG_COMPACT_MIN_BYTES: u64 = 64 * 1024;
+/// Compact only when records outnumber live sessions by this factor (+ slack),
+/// so a healthy catalog is left untouched.
+const CATALOG_COMPACT_STALE_FACTOR: usize = 2;
+const CATALOG_COMPACT_SLACK: usize = 16;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CatalogRecord {
     pub(super) name: String,
@@ -91,9 +98,60 @@ pub(super) fn append_catalog_record(
     };
     let mut encoded = serde_json::to_vec(&record)?;
     encoded.push(b'\n');
-    let mut file = crate::storage::open_private_append(&dir.join(SESSION_CATALOG_FILE))?;
+    let path = dir.join(SESSION_CATALOG_FILE);
+    let mut file = crate::storage::open_private_append(&path)?;
     file.write_all(&encoded)?;
-    file.flush()
+    file.flush()?;
+    let size = file.metadata()?.len();
+    drop(file);
+    if size >= CATALOG_COMPACT_MIN_BYTES {
+        compact_catalog_if_stale(&path)?;
+    }
+    Ok(())
+}
+
+/// Rewrites an append-only catalog down to the latest record per session when
+/// stale or tombstoned records dominate, mirroring the prompt-history
+/// compaction pattern (threshold, dedupe, temp file + atomic rename).
+fn compact_catalog_if_stale(path: &Path) -> std::io::Result<()> {
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
+    let mut latest: HashMap<String, CatalogRecord> = HashMap::new();
+    let mut records = 0usize;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<CatalogRecord>(&line) else {
+            continue;
+        };
+        records += 1;
+        latest.insert(record.name.clone(), record);
+    }
+    latest.retain(|_, record| record.file_len != u64::MAX);
+    if records <= latest.len() * CATALOG_COMPACT_STALE_FACTOR + CATALOG_COMPACT_SLACK {
+        return Ok(());
+    }
+    let mut rows: Vec<&CatalogRecord> = latest.values().collect();
+    rows.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut encoded = Vec::new();
+    for record in rows {
+        serde_json::to_writer(&mut encoded, record)?;
+        encoded.push(b'\n');
+    }
+    let temp = path.with_extension(format!(
+        "catalog.tmp-{}-{}",
+        std::process::id(),
+        crate::storage::random_token()
+    ));
+    crate::storage::write_private_new_file(&temp, &encoded)?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(super) fn append_catalog_removal(path: &Path) {

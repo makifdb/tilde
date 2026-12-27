@@ -1292,8 +1292,8 @@ pub use cleanup::{
 pub use index::sidecar_path;
 use index::*;
 pub use paths::{
-    latest_session, new_session_path, new_sessionless_dir, project_session_dir, sessionless_root,
-    sessions_root, SESSIONLESS_DIR, SESSION_DIR_ENV,
+    latest_session, new_session_path, new_session_path_in, new_sessionless_dir,
+    project_session_dir, sessionless_root, sessions_root, SESSIONLESS_DIR, SESSION_DIR_ENV,
 };
 #[cfg(test)]
 use paths::{project_dir_name, sessions_root_from};

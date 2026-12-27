@@ -360,6 +360,88 @@ fn session_catalog_tracks_metadata_and_removal() {
 }
 
 #[test]
+fn catalog_compacts_when_stale_records_dominate() {
+    use super::catalog::{append_catalog_record, append_catalog_removal, SESSION_CATALOG_FILE};
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-session-catalog-compact-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("topic.jsonl");
+    let catalog_path = dir.join(SESSION_CATALOG_FILE);
+
+    for i in 1..=700u64 {
+        append_catalog_record(&path, i, Some("Catalog Topic"), Some("first"), 1, i).unwrap();
+    }
+    let size = std::fs::metadata(&catalog_path).unwrap().len();
+    assert!(size < 64 * 1024, "catalog grew unbounded: {size} bytes");
+    let catalog = read_session_catalog(&dir);
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(
+        catalog.get("topic.jsonl").map(|entry| entry.file_len),
+        Some(700)
+    );
+
+    append_catalog_removal(&path);
+    let other_path = dir.join("other.jsonl");
+    for i in 701..=1400u64 {
+        append_catalog_record(&other_path, i, Some("Other Topic"), Some("first"), 1, i).unwrap();
+    }
+    let catalog = read_session_catalog(&dir);
+    assert!(
+        !catalog.contains_key("topic.jsonl"),
+        "compaction must drop tombstoned entries"
+    );
+    assert_eq!(
+        catalog
+            .get("other.jsonl")
+            .and_then(|entry| entry.metadata.title.as_deref()),
+        Some("Other Topic")
+    );
+    let size = std::fs::metadata(&catalog_path).unwrap().len();
+    assert!(size < 64 * 1024, "catalog grew unbounded: {size} bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cleanup_sweeps_legacy_root_undo_stores() {
+    let root = std::env::temp_dir().join(format!(
+        "tcode-legacy-undo-gc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let legacy = root.join("blobs.undo-0123456789abcdef");
+    let turn = legacy.join("turn-000001");
+    std::fs::create_dir_all(&turn).unwrap();
+    std::fs::write(turn.join("manifest.json"), vec![b'x'; 4096]).unwrap();
+    let current = root.join("blobs");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(current.join("live"), b"keep").unwrap();
+
+    let dry = SessionCleanupOptions::default();
+    let mut report = SessionCleanupReport::default();
+    super::cleanup::sweep_legacy_undo_stores(&root, &dry, &mut report).unwrap();
+    assert_eq!(report.derived_removed, 1);
+    assert!(report.bytes_reclaimed >= 4096);
+    assert!(legacy.exists(), "dry run must keep legacy stores");
+
+    let apply = SessionCleanupOptions { apply: true, ..dry };
+    let mut report = SessionCleanupReport::default();
+    super::cleanup::sweep_legacy_undo_stores(&root, &apply, &mut report).unwrap();
+    assert_eq!(report.derived_removed, 1);
+    assert!(!legacy.exists());
+    assert!(current.join("live").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn remove_session_cleans_derived_files_and_refuses_locked_logs() {
     let dir = std::env::temp_dir().join(format!(
         "tcode-session-delete-{}-{}",
