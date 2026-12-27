@@ -64,7 +64,7 @@ OUT=bench/multi-agent.json ./scripts/eval_multi_agent.sh deepseek deepseek-flash
 `.github/workflows/ci.yml`:
 
 - **ubuntu**: `cargo fmt --check`, strict `clippy -D warnings`, workspace tests,
-  release build, binary size gate (20 MiB), deterministic task eval with JSON
+  release build, binary size gate (25 MiB), deterministic task eval with JSON
   metrics gate, PTY smoke tests and PTY latency.
 - **macos**: format, strict clippy, workspace tests, release build, size gate
   and PTY smokes.
@@ -107,7 +107,7 @@ OPENROUTER_API_KEY=... ./scripts/eval_tasks.sh openrouter openai/gpt-4o-mini
 time, tool-call counts, token usage and cost
 (`EVAL_JSON=path`, gate with `python3 scripts/eval_report_gate.py`). Nightly
 GitHub Actions runs DeepSeek/OpenRouter real-model evals, and CI enforces the
-binary-size budget (`scripts/check_binary_size.sh`, 20 MiB).
+binary-size budget (`scripts/check_binary_size.sh`, 25 MiB).
 
 Multi-agent workflow eval (real model, `--json` event metrics, no API key stored):
 

@@ -7,7 +7,7 @@ if [[ ! -f "$BIN" ]]; then
   cargo build --release -p tcode
 fi
 BYTES=$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN")
-BUDGET=${BINARY_SIZE_BUDGET_BYTES:-20971520}
+BUDGET=${BINARY_SIZE_BUDGET_BYTES:-26214400}
 HUMAN=$(python3 - "$BYTES" <<'PY'
 import sys
 print(f"{int(sys.argv[1]) / (1024 * 1024):.2f} MiB")

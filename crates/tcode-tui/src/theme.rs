@@ -48,6 +48,10 @@ pub const SYNTAX_TYPE: Color = Color::LightBlue;
 pub const SYNTAX_NUMBER: Color = Color::LightYellow;
 pub const SYNTAX_CONSTANT: Color = Color::LightMagenta;
 pub const SYNTAX_ATTRIBUTE: Color = Color::LightCyan;
+pub const SYNTAX_OPERATOR: Color = Color::LightRed;
+pub const SYNTAX_PROPERTY: Color = Color::Cyan;
+pub const SYNTAX_PUNCTUATION: Color = Color::Gray;
+pub const SYNTAX_LABEL: Color = Color::LightCyan;
 /// Elevated surface and foreground of the `/btw` modal.
 pub const OVERLAY_BG: Color = Color::Indexed(237);
 pub const OVERLAY_FG: Color = Color::Indexed(252);

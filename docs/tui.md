@@ -81,7 +81,9 @@ growing at six rows: the `↑`/`↓` counters show how many rows are scrolled ou
 Assistant Markdown renders styled: headings, bold/italic, inline and fenced code,
 lists, quotes, tables and links show without raw `**`, backticks, pipe rows or
 fence markers. Fenced code blocks show a dim language label and are syntax
-highlighted (Rust, Python, JavaScript/JSX, TypeScript/TSX, Go and Bash).
+highlighted by Syntect's bundled TextMate grammars (200+ languages, including
+Rust, Python, JavaScript/JSX, TypeScript/TSX, Go, Bash, JSON, TOML, YAML, HTML,
+CSS, SQL, C/C++, Java, Ruby, PHP and C#).
 Thinking/reasoning blocks render as muted italic Markdown, so their headings,
 lists, inline code and fenced code blocks render normally (code blocks keep
 their background, language label and highlighting instead of being italicized

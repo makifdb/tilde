@@ -1,7 +1,9 @@
-//! Tree-sitter syntax highlighting for fenced code blocks and diff rows.
+//! Syntax highlighting for fenced code blocks and diff rows.
 //!
-//! Uses the grammar crates already linked by `tcode-tools`; unknown languages
-//! and oversized blocks fall back to plain text.
+//! Uses syntect's TextMate/Sublime grammars (the same model as `bat`, and the
+//! Rust counterpart to Pi's highlight.js setup): every syntax emits standard
+//! scopes and one shared scope-to-palette table maps them to the TUI theme.
+//! Unknown languages and oversized blocks fall back to plain text.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -11,8 +13,13 @@ use std::sync::OnceLock;
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
-use tree_sitter::Language;
-use tree_sitter_highlight::{Highlight, HighlightConfiguration, HighlightEvent, Highlighter};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{
+    Color as SyntectColor, ScopeSelectors, Style as SyntectStyle, StyleModifier, Theme, ThemeItem,
+    ThemeSettings,
+};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::util::LinesWithEndings;
 
 use crate::diff::DiffHunk;
 use crate::theme;
@@ -21,150 +28,258 @@ use crate::theme;
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_LINES: usize = 400;
 
-/// Recognized capture names, in the order `Highlight` indexes refer to.
-const CAPTURE_NAMES: &[&str] = &[
-    "comment",
-    "string",
-    "escape",
-    "keyword",
-    "function",
-    "type",
-    "constructor",
-    "module",
-    "number",
-    "boolean",
-    "constant",
-    "attribute",
-    "tag",
-    "property",
-    "operator",
-    "punctuation",
-    "variable",
+/// Palette slots encoded as sentinel RGB values in the syntect theme. Scope
+/// matching stays entirely inside syntect; only the final palette lookup is
+/// ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Palette {
+    Default = 0,
+    Comment = 1,
+    String = 2,
+    Special = 3,
+    Escape = 4,
+    Keyword = 5,
+    Function = 6,
+    Type = 7,
+    Property = 8,
+    Number = 9,
+    Constant = 10,
+    Attribute = 11,
+    Operator = 12,
+    Punctuation = 13,
+    Label = 14,
+}
+
+/// Shared scope-to-palette table, modeled on the highlight.js class list Pi
+/// maps to its theme. Syntect resolves the most specific matching scope, so
+/// narrow entries (`keyword.operator`, `constant.character.escape`) win over
+/// broad prefixes (`keyword`, `constant`).
+const SCOPE_RULES: &[(&str, Palette)] = &[
+    ("comment, punctuation.definition.comment", Palette::Comment),
+    (
+        "string.regexp, string.special, constant.other.color, support.constant.color",
+        Palette::Special,
+    ),
+    ("string, punctuation.definition.string", Palette::String),
+    ("constant.character.escape", Palette::Escape),
+    (
+        "constant.numeric, constant.language, constant.character.numeric",
+        Palette::Number,
+    ),
+    ("constant, support.constant", Palette::Constant),
+    ("variable.language", Palette::Constant),
+    (
+        "variable.other.property, variable.other.member, variable.other.object.property, variable.other.enummember, variable.other.key, support.type.property-name, support.type.vendored.property-name, meta.object-literal.key",
+        Palette::Property,
+    ),
+    (
+        "meta.mapping.key string, meta.mapping.key punctuation.definition.string",
+        Palette::Property,
+    ),
+    (
+        "entity.other.attribute-name, meta.attribute, entity.other.attribute",
+        Palette::Attribute,
+    ),
+    ("entity.name.tag, support.class.component", Palette::Type),
+    (
+        "entity.name.function, support.function, variable.function, entity.name.function-call, meta.function-call.generic",
+        Palette::Function,
+    ),
+    (
+        "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, entity.name.interface, entity.name.trait, entity.name.impl, entity.other.inherited-class, support.type, support.class, entity.name.namespace, entity.name.module, storage.type.primitive",
+        Palette::Type,
+    ),
+    (
+        "keyword, storage, keyword.control, keyword.declaration",
+        Palette::Keyword,
+    ),
+    (
+        "keyword.operator, keyword.operator.assignment, keyword.operator.arithmetic, keyword.operator.logical",
+        Palette::Operator,
+    ),
+    (
+        "entity.name.label, constant.other.label, entity.other.label, storage.modifier.lifetime",
+        Palette::Label,
+    ),
+    (
+        "meta.preprocessor, meta.import, meta.include",
+        Palette::Keyword,
+    ),
+    (
+        "punctuation, meta.brace, meta.delimiter",
+        Palette::Punctuation,
+    ),
 ];
 
-fn capture_style(name: &str) -> Style {
-    match name {
-        "comment" => Style::default()
-            .fg(theme::MUTED)
-            .add_modifier(Modifier::ITALIC),
-        "string" => Style::default().fg(theme::SYNTAX_STRING),
-        "escape" => Style::default().fg(theme::SYNTAX_NUMBER),
-        "keyword" => Style::default().fg(theme::SYNTAX_KEYWORD),
-        "function" => Style::default().fg(theme::SYNTAX_FUNCTION),
-        "type" | "constructor" | "module" | "property" => Style::default().fg(theme::SYNTAX_TYPE),
-        "number" | "boolean" => Style::default().fg(theme::SYNTAX_NUMBER),
-        "constant" => Style::default().fg(theme::SYNTAX_CONSTANT),
-        "attribute" | "tag" => Style::default().fg(theme::SYNTAX_ATTRIBUTE),
-        _ => Style::default(),
+impl Palette {
+    fn from_color(color: SyntectColor) -> Self {
+        match color.r {
+            1 => Self::Comment,
+            2 => Self::String,
+            3 => Self::Special,
+            4 => Self::Escape,
+            5 => Self::Keyword,
+            6 => Self::Function,
+            7 => Self::Type,
+            8 => Self::Property,
+            9 => Self::Number,
+            10 => Self::Constant,
+            11 => Self::Attribute,
+            12 => Self::Operator,
+            13 => Self::Punctuation,
+            14 => Self::Label,
+            _ => Self::Default,
+        }
     }
-}
 
-fn style_for_capture(index: usize) -> Style {
-    CAPTURE_NAMES
-        .get(index)
-        .copied()
-        .map(capture_style)
-        .unwrap_or_default()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LanguageId {
-    Rust,
-    Python,
-    JavaScript,
-    TypeScript,
-    Tsx,
-    Go,
-    Bash,
-}
-
-fn language_word(word: &str) -> Option<LanguageId> {
-    match word {
-        "rs" | "rust" => Some(LanguageId::Rust),
-        "py" | "python" => Some(LanguageId::Python),
-        "js" | "javascript" | "jsx" | "mjs" | "cjs" => Some(LanguageId::JavaScript),
-        "ts" | "typescript" => Some(LanguageId::TypeScript),
-        "tsx" => Some(LanguageId::Tsx),
-        "go" | "golang" => Some(LanguageId::Go),
-        "sh" | "bash" | "zsh" | "shell" => Some(LanguageId::Bash),
-        _ => None,
+    fn color(self) -> SyntectColor {
+        SyntectColor {
+            r: self as u8,
+            g: 0,
+            b: 0,
+            a: 255,
+        }
     }
-}
 
-/// Resolves a fence language token or a file path to a supported grammar.
-fn resolve(spec: &str) -> Option<LanguageId> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let token = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let lower = token.to_ascii_lowercase();
-    if let Some(id) = lower.split_whitespace().next().and_then(language_word) {
-        return Some(id);
-    }
-    let extension = lower.rsplit('.').next()?;
-    language_word(extension)
-}
-
-fn build(language: Language, name: &str, query: &str) -> Option<HighlightConfiguration> {
-    let mut config = HighlightConfiguration::new(language, name, query, "", "").ok()?;
-    config.configure(CAPTURE_NAMES);
-    Some(config)
-}
-
-macro_rules! language_config {
-    ($language:expr, $name:expr, $query:expr) => {{
-        static CONFIG: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
-        CONFIG
-            .get_or_init(|| build($language, $name, $query))
-            .as_ref()
-    }};
-}
-
-impl LanguageId {
-    fn config(self) -> Option<&'static HighlightConfiguration> {
+    fn style(self) -> Style {
         match self {
-            Self::Rust => language_config!(
-                tree_sitter_rust::LANGUAGE.into(),
-                "rust",
-                tree_sitter_rust::HIGHLIGHTS_QUERY
-            ),
-            Self::Python => language_config!(
-                tree_sitter_python::LANGUAGE.into(),
-                "python",
-                tree_sitter_python::HIGHLIGHTS_QUERY
-            ),
-            Self::JavaScript => language_config!(
-                tree_sitter_javascript::LANGUAGE.into(),
-                "javascript",
-                tree_sitter_javascript::HIGHLIGHT_QUERY
-            ),
-            Self::TypeScript => language_config!(
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                "typescript",
-                tree_sitter_typescript::HIGHLIGHTS_QUERY
-            ),
-            Self::Tsx => language_config!(
-                tree_sitter_typescript::LANGUAGE_TSX.into(),
-                "tsx",
-                tree_sitter_typescript::HIGHLIGHTS_QUERY
-            ),
-            Self::Go => language_config!(
-                tree_sitter_go::LANGUAGE.into(),
-                "go",
-                tree_sitter_go::HIGHLIGHTS_QUERY
-            ),
-            Self::Bash => language_config!(
-                tree_sitter_bash::LANGUAGE.into(),
-                "bash",
-                tree_sitter_bash::HIGHLIGHT_QUERY
-            ),
+            Self::Default => Style::default(),
+            Self::Comment => Style::default()
+                .fg(theme::MUTED)
+                .add_modifier(Modifier::ITALIC),
+            Self::String => Style::default().fg(theme::SYNTAX_STRING),
+            Self::Special => Style::default().fg(theme::SYNTAX_ATTRIBUTE),
+            Self::Escape | Self::Label => Style::default().fg(theme::SYNTAX_LABEL),
+            Self::Keyword => Style::default().fg(theme::SYNTAX_KEYWORD),
+            Self::Function => Style::default().fg(theme::SYNTAX_FUNCTION),
+            Self::Type => Style::default().fg(theme::SYNTAX_TYPE),
+            Self::Property => Style::default().fg(theme::SYNTAX_PROPERTY),
+            Self::Number => Style::default().fg(theme::SYNTAX_NUMBER),
+            Self::Constant => Style::default().fg(theme::SYNTAX_CONSTANT),
+            Self::Attribute => Style::default().fg(theme::SYNTAX_ATTRIBUTE),
+            Self::Operator => Style::default().fg(theme::SYNTAX_OPERATOR),
+            Self::Punctuation => Style::default().fg(theme::SYNTAX_PUNCTUATION),
         }
     }
 }
 
-thread_local! {
-    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+fn syntax_set() -> &'static SyntaxSet {
+    static SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SET.get_or_init(two_face::syntax::extra_newlines)
+}
+
+fn highlight_theme() -> &'static Theme {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    THEME.get_or_init(|| {
+        let scopes = SCOPE_RULES
+            .iter()
+            .map(|(selectors, palette)| ThemeItem {
+                scope: selectors
+                    .parse::<ScopeSelectors>()
+                    .expect("valid highlight scope selectors"),
+                style: StyleModifier {
+                    foreground: Some(palette.color()),
+                    background: None,
+                    font_style: None,
+                },
+            })
+            .collect();
+        Theme {
+            name: Some("tcode".to_string()),
+            author: None,
+            settings: ThemeSettings {
+                foreground: Some(Palette::Default.color()),
+                background: Some(Palette::Default.color()),
+                ..ThemeSettings::default()
+            },
+            scopes,
+        }
+    })
+}
+
+fn syntax_token(word: &str) -> &str {
+    match word {
+        "rs" => "rust",
+        "py" => "python",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "golang" => "go",
+        "sh" | "zsh" | "shell" => "bash",
+        "jsonc" | "json5" => "json",
+        "htm" | "xhtml" => "html",
+        "yml" => "yaml",
+        "md" => "markdown",
+        "c++" => "cpp",
+        "c#" | "csharp" => "cs",
+        "rb" => "ruby",
+        "kt" => "kotlin",
+        "proto" => "protobuf",
+        "tf" => "terraform",
+        "make" => "makefile",
+        _ => word,
+    }
+}
+
+/// Resolves a fence language token or a file path to a bundled syntax.
+fn resolve(spec: &str) -> Option<&'static SyntaxReference> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let set = syntax_set();
+    let token = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    if let Some(syntax) = set.find_syntax_by_token(syntax_token(first)) {
+        return Some(syntax);
+    }
+    let extension = lower.rsplit('.').next()?;
+    if extension != lower {
+        return set.find_syntax_by_token(syntax_token(extension));
+    }
+    None
+}
+
+fn map_style(style: SyntectStyle) -> Style {
+    Palette::from_color(style.foreground).style()
+}
+
+fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push_str(text);
+            return;
+        }
+    }
+    spans.push(Span::styled(text.to_string(), style));
+}
+
+fn run_highlight(syntax: &SyntaxReference, text: &str) -> Option<Vec<Vec<Span<'static>>>> {
+    let set = syntax_set();
+    let theme = highlight_theme();
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    for line in LinesWithEndings::from(text) {
+        let ranges = highlighter.highlight_line(line, set).ok()?;
+        for (style, piece) in ranges {
+            let style = map_style(style);
+            let mut parts = piece.split('\n');
+            if let Some(first) = parts.next() {
+                push_span(&mut current, first, style);
+            }
+            for part in parts {
+                lines.push(std::mem::take(&mut current));
+                push_span(&mut current, part, style);
+            }
+        }
+    }
+    lines.push(current);
+    Some(lines)
 }
 
 const CACHE_CAPACITY: usize = 32;
@@ -173,7 +288,7 @@ type HighlightCache = RefCell<VecDeque<(u64, String, Vec<Vec<Span<'static>>>)>>;
 
 thread_local! {
     /// Small per-thread LRU of highlighted blocks keyed by language + source.
-    /// Resize, scroll and repeated frames then reuse the tree-sitter work.
+    /// Resize, scroll and repeated frames then reuse the syntax work.
     static HIGHLIGHT_CACHE: HighlightCache = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -210,61 +325,17 @@ fn cache_store(hash: u64, key: String, lines: &[Vec<Span<'static>>]) {
     });
 }
 
-fn run_highlight(config: &HighlightConfiguration, text: &str) -> Option<Vec<Vec<Span<'static>>>> {
-    HIGHLIGHTER.with(|cell| {
-        let mut highlighter = cell.borrow_mut();
-        let events = highlighter
-            .highlight(config, text.as_bytes(), None, |_| None)
-            .ok()?;
-        let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
-        let mut stack: Vec<Style> = Vec::new();
-        for event in events {
-            match event.ok()? {
-                HighlightEvent::HighlightStart(Highlight(index)) => {
-                    stack.push(style_for_capture(index));
-                }
-                HighlightEvent::HighlightEnd => {
-                    stack.pop();
-                }
-                HighlightEvent::Source { start, end } => {
-                    let source = text.get(start..end)?;
-                    let style = stack.last().copied().unwrap_or_default();
-                    let mut parts = source.split('\n');
-                    if let Some(first) = parts.next() {
-                        if !first.is_empty() {
-                            lines
-                                .last_mut()
-                                .expect("lines is never empty")
-                                .push(Span::styled(first.to_string(), style));
-                        }
-                    }
-                    for part in parts {
-                        lines.push(Vec::new());
-                        if !part.is_empty() {
-                            lines
-                                .last_mut()
-                                .expect("lines is never empty")
-                                .push(Span::styled(part.to_string(), style));
-                        }
-                    }
-                }
-            }
-        }
-        Some(lines)
-    })
-}
-
 /// Highlights `text` and returns one styled span list per source line.
 /// Returns `None` when the language is unsupported or the block is too large.
 pub(crate) fn highlight_lines(
     text: &str,
     language: Option<&str>,
 ) -> Option<Vec<Vec<Span<'static>>>> {
-    let config = language.and_then(resolve).and_then(LanguageId::config)?;
+    let syntax = language.and_then(resolve)?;
     if text.len() > MAX_BYTES || text.lines().count() > MAX_LINES {
         return None;
     }
-    run_highlight(config, text)
+    run_highlight(syntax, text)
 }
 
 /// Like [`highlight_lines`] but never gives up on a large block: the prefix
@@ -274,7 +345,7 @@ pub(crate) fn highlight_code_lines(
     text: &str,
     language: Option<&str>,
 ) -> Option<Vec<Vec<Span<'static>>>> {
-    let config = language.and_then(resolve).and_then(LanguageId::config)?;
+    let syntax = language.and_then(resolve)?;
     let normalized = language.unwrap_or("").trim().to_ascii_lowercase();
     let all_lines: Vec<&str> = text.split('\n').collect();
     let mut take = all_lines.len().min(MAX_LINES);
@@ -292,7 +363,7 @@ pub(crate) fn highlight_code_lines(
     let mut lines = match cache_lookup(hash, &key) {
         Some(lines) => lines,
         None => {
-            let lines = run_highlight(config, &prefix)?;
+            let lines = run_highlight(syntax, &prefix)?;
             if lines.len() != take {
                 return None;
             }
@@ -340,41 +411,64 @@ mod tests {
     use super::*;
     use crate::diff::{parse_detail, ParsedDetail};
 
+    fn span_color(lines: &[Vec<Span<'static>>], token: &str) -> Option<ratatui::style::Color> {
+        lines
+            .iter()
+            .flatten()
+            .find(|span| span.content.contains(token))
+            .and_then(|span| span.style.fg)
+    }
+
     #[test]
     fn highlights_rust_keywords_and_strings() {
         let lines = highlight_lines("fn main() {\n    let s = \"hi\";\n}", Some("rust"))
             .expect("highlight");
         assert_eq!(lines.len(), 3);
-        let fg = |line: usize, needle: &str| {
-            lines[line]
-                .iter()
-                .find(|span| span.content.contains(needle))
-                .and_then(|span| span.style.fg)
-        };
-        assert_eq!(fg(0, "fn"), Some(theme::SYNTAX_KEYWORD));
-        assert_eq!(fg(1, "let"), Some(theme::SYNTAX_KEYWORD));
-        assert_eq!(fg(1, "\"hi\""), Some(theme::SYNTAX_STRING));
+        assert_eq!(span_color(&lines, "fn"), Some(theme::SYNTAX_KEYWORD));
+        assert_eq!(span_color(&lines, "let"), Some(theme::SYNTAX_KEYWORD));
+        assert_eq!(span_color(&lines, "\"hi\""), Some(theme::SYNTAX_STRING));
     }
 
     #[test]
     fn resolves_extensions_and_fence_tokens() {
-        assert_eq!(resolve("rust"), Some(LanguageId::Rust));
-        assert_eq!(resolve("crates/x/src/lib.rs"), Some(LanguageId::Rust));
-        assert_eq!(resolve("src/app.tsx"), Some(LanguageId::Tsx));
-        assert_eq!(resolve("bash"), Some(LanguageId::Bash));
-        assert_eq!(resolve("unknown-lang"), None);
+        let name = |spec: &str| resolve(spec).map(|syntax| syntax.name.as_str());
+        assert_eq!(name("rust"), Some("Rust"));
+        assert_eq!(name("crates/x/src/lib.rs"), Some("Rust"));
+        assert_eq!(name("src/app.tsx"), Some("TypeScript"));
+        assert_eq!(name("bash"), Some("Bourne Again Shell (bash)"));
+        assert_eq!(name("Cargo.toml"), Some("TOML"));
+        assert_eq!(name("package.json"), Some("JSON"));
+        assert_eq!(name("index.html"), Some("HTML"));
+        assert_eq!(name("styles.css"), Some("CSS"));
+        assert_eq!(name("config.yml"), Some("YAML"));
+        assert_eq!(name("unknown-lang"), None);
     }
 
     #[test]
-    fn every_supported_language_builds_a_config() {
+    fn every_supported_language_highlights() {
         for (token, source) in [
             ("rust", "fn main() {}"),
             ("python", "def f():\n    return 1"),
             ("javascript", "function f() { return 1; }"),
+            ("jsx", "const x = <div>hi</div>;"),
             ("typescript", "function f(x: number): number { return x; }"),
             ("tsx", "const x = <div>hi</div>;"),
             ("go", "func main() {}"),
             ("bash", "echo hi"),
+            ("json", "{\"a\": 1}"),
+            ("toml", "name = \"x\""),
+            ("html", "<div class=\"x\">hi</div>"),
+            ("css", "a { color: red; }"),
+            ("yaml", "name: value\nitems:\n  - one"),
+            ("markdown", "# Title\n\n**bold**"),
+            ("sql", "SELECT id FROM users WHERE id = 1;"),
+            ("java", "class A { int f() { return 1; } }"),
+            ("c", "int main(void) { return 0; }"),
+            ("cpp", "int main() { return 0; }"),
+            ("csharp", "class A { int F() => 1; }"),
+            ("ruby", "def f\n  1\nend"),
+            ("php", "<?php echo \"hi\";"),
+            ("dockerfile", "FROM alpine\nRUN echo hi"),
         ] {
             let lines = highlight_lines(source, Some(token))
                 .unwrap_or_else(|| panic!("missing highlighter for {token}"));
@@ -421,5 +515,94 @@ mod tests {
         assert!(first[449].iter().all(|span| span.style.fg.is_none()));
         let cached = highlight_code_lines(&source, Some("rust")).expect("cached");
         assert_eq!(cached, first);
+    }
+
+    #[test]
+    fn styles_operators_punctuation_properties_and_labels() {
+        let source = "fn f<'a>(s: &'a S) -> i32 {\n    let x = s.field + 1;\n    x\n}";
+        let lines = highlight_lines(source, Some("rust")).expect("highlight");
+        let color = |token: &str| {
+            lines
+                .iter()
+                .flatten()
+                .find(|span| span.content == token)
+                .and_then(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing token {token:?}"))
+        };
+        assert_eq!(color("fn"), theme::SYNTAX_KEYWORD);
+        assert_eq!(color("f"), theme::SYNTAX_FUNCTION);
+        assert_eq!(color("'a"), theme::SYNTAX_LABEL);
+        assert_eq!(color("+"), theme::SYNTAX_OPERATOR);
+        assert_eq!(color("="), theme::SYNTAX_OPERATOR);
+        assert_eq!(color("{"), theme::SYNTAX_PUNCTUATION);
+        assert_eq!(color("1"), theme::SYNTAX_NUMBER);
+    }
+
+    #[test]
+    fn typescript_highlights_js_constructs() {
+        let lines = highlight_lines(
+            "const total: number = 1 + 2; // note\nconst s = \"hi\";",
+            Some("typescript"),
+        )
+        .expect("highlight");
+        let find = |token: &str| {
+            lines
+                .iter()
+                .flatten()
+                .find(|span| span.content.contains(token))
+                .unwrap_or_else(|| panic!("missing token {token:?}"))
+        };
+        assert_eq!(find("const").style.fg, Some(theme::SYNTAX_KEYWORD));
+        assert_eq!(find("=").style.fg, Some(theme::SYNTAX_OPERATOR));
+        assert_eq!(find("1").style.fg, Some(theme::SYNTAX_NUMBER));
+        assert_eq!(find("\"hi\"").style.fg, Some(theme::SYNTAX_STRING));
+        assert_eq!(find("// note").style.fg, Some(theme::MUTED));
+    }
+
+    #[test]
+    fn json_styles_keys_values_and_punctuation() {
+        let lines =
+            highlight_lines("{\"key\": \"value\", \"n\": 1}", Some("json")).expect("highlight");
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .flatten()
+                .find(|span| span.content.contains(needle))
+                .unwrap_or_else(|| panic!("missing token {needle:?}"))
+        };
+        assert_eq!(find("\"key\"").style.fg, Some(theme::SYNTAX_PROPERTY));
+        assert_eq!(find("\"value\"").style.fg, Some(theme::SYNTAX_STRING));
+        assert_eq!(find("{").style.fg, Some(theme::SYNTAX_PUNCTUATION));
+        assert_eq!(find("1").style.fg, Some(theme::SYNTAX_NUMBER));
+    }
+
+    #[test]
+    fn css_and_html_use_semantic_scopes() {
+        let css = highlight_lines("a.x { color: red; margin: 2px; }", Some("css"))
+            .expect("css highlight");
+        let color = |token: &str| {
+            css.iter()
+                .flatten()
+                .find(|span| span.content.contains(token))
+                .and_then(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing css token {token:?}"))
+        };
+        assert_eq!(color("a"), theme::SYNTAX_TYPE);
+        assert_eq!(color("x"), theme::SYNTAX_ATTRIBUTE);
+        assert_eq!(color("color"), theme::SYNTAX_PROPERTY);
+        assert_eq!(color("2"), theme::SYNTAX_NUMBER);
+
+        let html =
+            highlight_lines("<div class=\"x\">hi</div>", Some("html")).expect("html highlight");
+        let color = |token: &str| {
+            html.iter()
+                .flatten()
+                .find(|span| span.content.contains(token))
+                .and_then(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing html token {token:?}"))
+        };
+        assert_eq!(color("div"), theme::SYNTAX_TYPE);
+        assert_eq!(color("class"), theme::SYNTAX_ATTRIBUTE);
+        assert_eq!(color("x"), theme::SYNTAX_STRING);
     }
 }
