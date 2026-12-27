@@ -541,6 +541,9 @@ impl App {
             }
             segments.push((label, 2));
         }
+        if let Some(context) = self.context_status_segment() {
+            segments.push((format!(" · {context}"), 4));
+        }
         if let Some(git) = self.git_status_segment() {
             segments.push((format!(" · {git}"), 4));
         }

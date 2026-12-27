@@ -1339,16 +1339,45 @@ impl App {
         out.trim_end().to_string()
     }
 
+    pub(crate) fn effective_context_window(&self) -> usize {
+        if self.context_window_pinned {
+            self.context_window
+        } else {
+            tcode_core::context_window_tokens(&self.provider, &self.model, None)
+        }
+    }
+
+    /// Compact status-bar indicator: percent of the window in use, plus the
+    /// remaining headroom only once compaction is within
+    /// `CONTEXT_COMPACT_HINT_MARGIN_PCT` percent of the window. `None` when
+    /// compaction is off.
+    pub(crate) fn context_status_segment(&self) -> Option<String> {
+        const CONTEXT_COMPACT_HINT_MARGIN_PCT: u32 = 10;
+        let window = self.effective_context_window();
+        if window == 0 {
+            return None;
+        }
+        let threshold = tcode_core::compact_threshold_tokens(window, self.compact_threshold);
+        let used = self.usage.input.min(window as u64) as usize;
+        let percent = |tokens: usize| ((tokens as f32 / window as f32) * 100.0).round() as u32;
+        let used_pct = percent(used);
+        let remaining = threshold.saturating_sub(used);
+        let remaining_pct = percent(remaining);
+        Some(if remaining == 0 {
+            format!("ctx {used_pct}% · compact due")
+        } else if remaining_pct <= CONTEXT_COMPACT_HINT_MARGIN_PCT {
+            format!("ctx {used_pct}% · {remaining_pct}% to compact")
+        } else {
+            format!("ctx {used_pct}%")
+        })
+    }
+
     pub(crate) fn context_text(&self) -> String {
         let model_window = self
             .catalog_model(&self.provider, &self.model)
             .map(|model| model.context_window as usize)
             .filter(|window| *window > 0);
-        let window = if self.context_window_pinned {
-            self.context_window
-        } else {
-            tcode_core::context_window_tokens(&self.provider, &self.model, None)
-        };
+        let window = self.effective_context_window();
         let threshold = tcode_core::compact_threshold_tokens(window, self.compact_threshold);
         let used = if window == 0 {
             0.0

@@ -207,6 +207,44 @@ async fn context_text_follows_catalog_window_unless_pinned() {
 }
 
 #[tokio::test]
+async fn context_status_segment_shows_usage_and_compaction_headroom() {
+    let mut app = image_test_app("deepseek", "deepseek-flash");
+    assert!(
+        app.status_parts().1.contains("ctx 0%"),
+        "{}",
+        app.status_parts().1
+    );
+    assert!(!app.status_parts().1.contains("to compact"));
+    app.on_event(AgentEvent::Usage(Usage {
+        input: 300_000,
+        ..Default::default()
+    }));
+    assert!(
+        app.status_parts().1.contains("ctx 29%"),
+        "{}",
+        app.status_parts().1
+    );
+    assert!(!app.status_parts().1.contains("to compact"));
+    app.context_window = 128_000;
+    app.context_window_pinned = true;
+    app.usage.input = 32_000;
+    assert_eq!(app.context_status_segment().as_deref(), Some("ctx 25%"));
+    app.usage.input = 92_160;
+    assert_eq!(
+        app.context_status_segment().as_deref(),
+        Some("ctx 72% · 8% to compact")
+    );
+    app.usage.input = 102_400;
+    assert_eq!(
+        app.context_status_segment().as_deref(),
+        Some("ctx 80% · compact due")
+    );
+    app.context_window = 0;
+    assert_eq!(app.context_status_segment(), None);
+    assert!(!app.status_parts().1.contains("ctx "));
+}
+
+#[tokio::test]
 async fn automatic_catalog_refresh_stays_quiet_unless_it_fails() {
     let report = |outcome: CatalogRefreshOutcome, errors: Vec<String>| {
         let mut snapshot = tcode_core::CatalogSnapshot::default();
