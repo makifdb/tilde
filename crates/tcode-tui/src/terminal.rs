@@ -204,3 +204,83 @@ impl TerminationSignals {
         std::future::pending().await
     }
 }
+
+/// Whether the terminal renders OSC 8 hyperlinks. Conservative: unknown
+/// terminals keep the visible ` (url)` link suffix instead of a label-only link
+/// that would swallow the URL.
+pub(crate) fn hyperlinks_supported() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(detect_hyperlinks)
+}
+
+fn detect_hyperlinks() -> bool {
+    if let Ok(value) = std::env::var("TCODE_HYPERLINKS") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let term = env("TERM").unwrap_or_default().to_ascii_lowercase();
+    if env("TMUX").is_some() || term.starts_with("tmux") {
+        return tmux_forwards_hyperlinks();
+    }
+    if term.starts_with("screen") {
+        return false;
+    }
+    let program = env("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+    if matches!(
+        program.as_str(),
+        "kitty"
+            | "ghostty"
+            | "wezterm"
+            | "warpterminal"
+            | "iterm.app"
+            | "vscode"
+            | "zed"
+            | "alacritty"
+            | "herdr"
+            | "rex"
+    ) {
+        return true;
+    }
+    if env("KITTY_WINDOW_ID").is_some()
+        || env("GHOSTTY_RESOURCES_DIR").is_some()
+        || env("WEZTERM_PANE").is_some()
+        || env("WARP_SESSION_ID").is_some()
+        || env("ITERM_SESSION_ID").is_some()
+        || env("WT_SESSION").is_some()
+        || env("ALACRITTY_WINDOW_ID").is_some()
+        || env("KONSOLE_VERSION").is_some()
+    {
+        return true;
+    }
+    if term.contains("kitty")
+        || term.contains("ghostty")
+        || term.contains("wezterm")
+        || term.contains("alacritty")
+    {
+        return true;
+    }
+    if env("VTE_VERSION")
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|version| version >= 5000)
+    {
+        return true;
+    }
+    false
+}
+
+fn tmux_forwards_hyperlinks() -> bool {
+    let Ok(output) = Command::new("tmux")
+        .args(["display-message", "-p", "#{client_termfeatures}"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split(',')
+        .any(|feature| feature.trim() == "hyperlinks")
+}

@@ -1,8 +1,13 @@
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Parser, Tag,
+    TagEnd,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme;
@@ -11,13 +16,44 @@ use crate::wrap::{display_cells, display_width, wrap_preformatted_from};
 const CODE_BG: Color = theme::CODE_BG;
 const INLINE_CODE_BG: Color = theme::INLINE_CODE_BG;
 
+/// Display column range linked to a destination URL (columns relative to the
+/// start of the rendered line, prefix included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLink {
+    pub start: usize,
+    pub end: usize,
+    pub dest: String,
+}
+
+/// Clipboard metadata for one rendered row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CopyMeta {
+    /// Decoration-only row (for example a code frame border): skip when copying.
+    pub skip_row: bool,
+    /// Leading display columns owned by decoration (quote/list/code frame).
+    pub skip_cols: usize,
+    /// Soft continuation of the previous row: join without a newline on copy.
+    pub join_prev: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarkdownLine {
     pub spans: Vec<Span<'static>>,
     pub bg: Option<Color>,
+    pub links: Vec<LineLink>,
+    pub copy: CopyMeta,
 }
 
 impl MarkdownLine {
+    pub fn new(spans: Vec<Span<'static>>, bg: Option<Color>) -> Self {
+        Self {
+            spans,
+            bg,
+            links: Vec::new(),
+            copy: CopyMeta::default(),
+        }
+    }
+
     pub fn width(&self) -> usize {
         self.spans
             .iter()
@@ -31,13 +67,20 @@ struct Cell {
     text: String,
     width: usize,
     style: Style,
+    /// Hyperlink destination carried per-cell so wrapping and tables keep it.
+    link: Option<Arc<str>>,
 }
 
 impl Cell {
     fn new(text: impl Into<String>, style: Style) -> Self {
         let text = text.into();
         let width = display_width(&text);
-        Self { text, width, style }
+        Self {
+            text,
+            width,
+            style,
+            link: None,
+        }
     }
 
     fn space(style: Style) -> Self {
@@ -45,6 +88,7 @@ impl Cell {
             text: " ".to_string(),
             width: 1,
             style,
+            link: None,
         }
     }
 
@@ -84,7 +128,7 @@ struct TableState {
 }
 
 /// Per-call Markdown rendering options.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MarkdownOptions {
     /// Base style merged into prose spans (thinking blocks use muted italic).
     /// Code blocks and inline code keep their own styling.
@@ -92,6 +136,12 @@ pub struct MarkdownOptions {
     /// Turn single newlines inside paragraphs into line breaks instead of
     /// spaces. Used for thinking blocks, which rely on line structure.
     pub preserve_soft_breaks: bool,
+    /// Omit ` (url)` after links and keep only the clickable label metadata,
+    /// for terminals that render OSC 8 hyperlinks.
+    pub hyperlinks: bool,
+    /// The source is still streaming: trim an incomplete closing fence so the
+    /// open code block does not flicker while the fence is typed.
+    pub streaming: bool,
 }
 
 struct Renderer {
@@ -113,6 +163,8 @@ struct Renderer {
     strike: usize,
     link: Option<LinkState>,
     table: Option<TableState>,
+    footnote_depth: usize,
+    in_html_comment: bool,
 }
 
 /// Renders CommonMark/GFM-ish text into display-width wrapped styled lines.
@@ -131,15 +183,180 @@ pub fn render_markdown_with(
     if text.is_empty() {
         return Vec::new();
     }
-    let mut parser_options = Options::empty();
-    parser_options.insert(Options::ENABLE_STRIKETHROUGH);
-    parser_options.insert(Options::ENABLE_TASKLISTS);
-    parser_options.insert(Options::ENABLE_TABLES);
+    let text = if options.streaming {
+        trim_partial_closing_fence(text)
+    } else {
+        text
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let normalized = unwrap_markdown_fences(text);
+    let parser_options = parser_options();
     let mut renderer = Renderer::new(width.max(1), options);
-    for event in Parser::new_ext(text, parser_options) {
+    for event in Parser::new_ext(normalized.as_ref(), parser_options) {
         renderer.event(event);
     }
     renderer.finish()
+}
+
+/// Parser extensions enabled for every render (CommonMark plus the GFM
+/// features tcode displays).
+pub(crate) fn parser_options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_GFM);
+    options.insert(Options::ENABLE_SMART_PUNCTUATION);
+    options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    options
+}
+
+/// Caches the rendered stable prefix of a streaming Markdown document so each
+/// delta only re-renders the last top-level block (codex StreamingRender and
+/// jcode IncrementalMarkdownRenderer pattern). Reference link definitions force
+/// a full re-render because an earlier link can resolve against a later block.
+#[derive(Debug, Clone, Default)]
+pub struct StreamingMarkdown {
+    width: usize,
+    options: MarkdownOptions,
+    stable_source_len: usize,
+    stable_hash: u64,
+    stable_lines: Vec<MarkdownLine>,
+}
+
+impl StreamingMarkdown {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Renders `text` at `width`, reusing the cached stable prefix. Callers
+    /// pass the complete accumulated source on each streaming delta.
+    pub fn render(
+        &mut self,
+        text: &str,
+        width: usize,
+        options: MarkdownOptions,
+    ) -> Vec<MarkdownLine> {
+        let width = width.max(1);
+        if self.width != width
+            || self.options != options
+            || text.len() < self.stable_source_len
+            || hash_prefix(text, self.stable_source_len) != self.stable_hash
+        {
+            self.width = width;
+            self.options = options;
+            self.stable_source_len = 0;
+            self.stable_hash = hash_prefix(text, 0);
+            self.stable_lines.clear();
+        }
+        let split = if has_reference_link_definitions(text) {
+            0
+        } else {
+            last_top_level_block_start(text, parser_options())
+        };
+        if split < self.stable_source_len {
+            self.stable_source_len = 0;
+            self.stable_hash = hash_prefix(text, 0);
+            self.stable_lines.clear();
+        }
+        if split > self.stable_source_len {
+            let chunk = &text[self.stable_source_len..split];
+            let mut lines = render_markdown_with(
+                chunk,
+                width,
+                MarkdownOptions {
+                    streaming: false,
+                    ..options
+                },
+            );
+            append_markdown_lines(&mut self.stable_lines, &mut lines);
+            self.stable_source_len = split;
+            self.stable_hash = hash_prefix(text, split);
+        }
+        let tail = &text[self.stable_source_len..];
+        let mut tail_lines = render_markdown_with(tail, width, options);
+        let mut out = self.stable_lines.clone();
+        append_markdown_lines(&mut out, &mut tail_lines);
+        out
+    }
+}
+
+fn hash_prefix(text: &str, len: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.as_bytes()[..len.min(text.len())].hash(&mut hasher);
+    hasher.finish()
+}
+
+fn append_markdown_lines(out: &mut Vec<MarkdownLine>, lines: &mut Vec<MarkdownLine>) {
+    if out.is_empty() {
+        out.append(lines);
+        return;
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let needs_blank = !out
+        .last()
+        .map(|line| line.spans.is_empty())
+        .unwrap_or(false)
+        && !lines
+            .first()
+            .map(|line| line.spans.is_empty())
+            .unwrap_or(false);
+    if needs_blank {
+        out.push(MarkdownLine::new(Vec::new(), None));
+    }
+    out.append(lines);
+}
+
+fn last_top_level_block_start(text: &str, options: Options) -> usize {
+    let mut depth = 0usize;
+    let mut last_start = 0usize;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        let is_start = matches!(event, MdEvent::Start(_));
+        let is_end = matches!(event, MdEvent::End(_));
+        if depth == 0 && !is_end && range.start > 0 {
+            last_start = range.start;
+        }
+        if is_start {
+            depth += 1;
+        } else if is_end {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    last_start
+}
+
+fn has_reference_link_definitions(text: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        if let Some((marker, count)) = fence {
+            if is_closing_fence(line, marker, count) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((marker, count, _)) = opening_fence(line) {
+            fence = Some((marker, count));
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if line.len() - trimmed.len() <= 3 && trimmed.starts_with('[') {
+            if let Some(position) = trimmed.find("]:") {
+                if position > 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Wraps already styled spans without parsing Markdown. Used for styled lines
@@ -166,6 +383,7 @@ pub fn wrap_spans_from(
                 text: cell.text,
                 width: cell.width,
                 style: span.style,
+                link: None,
             });
         }
     }
@@ -196,6 +414,8 @@ impl Renderer {
             strike: 0,
             link: None,
             table: None,
+            footnote_depth: 0,
+            in_html_comment: false,
         }
     }
 
@@ -207,12 +427,23 @@ impl Renderer {
                 if self.in_code {
                     self.code.push_str(&text);
                 } else {
-                    if let Some(link) = self.link.as_mut() {
+                    let image = if let Some(link) = self.link.as_mut() {
                         link.text.push_str(&text);
+                        link.image
+                    } else {
+                        false
+                    };
+                    if !image {
+                        let style = self.inline_style();
+                        self.push_text(&text, style);
                     }
-                    let style = self.inline_style();
-                    self.push_text(&text, style);
                 }
+            }
+            MdEvent::FootnoteReference(name) => {
+                let style = Style::default()
+                    .fg(theme::LINK)
+                    .add_modifier(Modifier::UNDERLINED);
+                self.push_text(&format!("[^{name}]"), style);
             }
             MdEvent::Code(text) => {
                 let mut style = self
@@ -253,15 +484,30 @@ impl Renderer {
                 let rule = "─".repeat(self.width.saturating_sub(used).max(1));
                 let mut spans = prefix;
                 spans.push(Span::styled(rule, theme::muted()));
-                self.out.push(MarkdownLine { spans, bg: None });
+                self.out.push(MarkdownLine::new(spans, None));
                 self.blank_line();
             }
             MdEvent::TaskListMarker(checked) => {
                 let marker = if checked { "☑ " } else { "☐ " };
-                self.push_text(marker, self.inline_style().fg(theme::ACCENT));
+                let style = if self.options.prose_style.fg.is_some() {
+                    self.options.prose_style
+                } else {
+                    theme::accent()
+                };
+                let (first, cont) = self.item_marker_prefixes(marker, style);
+                if let Some(item) = self.items.last_mut() {
+                    item.first = first.clone();
+                    item.cont = cont.clone();
+                }
+                if !self.items.is_empty() {
+                    self.prefix = first;
+                    self.cont_prefix = cont;
+                }
             }
             MdEvent::InlineHtml(text) => {
-                if is_break_tag(&text) {
+                if self.take_html_comment(&text) {
+                    // Comments are hidden; nothing to render.
+                } else if is_break_tag(&text) {
                     if self.in_table_cell() {
                         self.push_space(self.inline_style());
                     } else {
@@ -274,10 +520,29 @@ impl Renderer {
                 }
             }
             MdEvent::Html(text) => {
+                if self.take_html_comment(&text) {
+                    return;
+                }
                 self.push_text(&text, theme::muted());
             }
             _ => {}
         }
+    }
+
+    /// Hides HTML comments, including multi-event blocks and unclosed comments
+    /// seen while streaming. Returns true when the event was consumed.
+    fn take_html_comment(&mut self, text: &str) -> bool {
+        if self.in_html_comment {
+            if text.contains("-->") {
+                self.in_html_comment = false;
+            }
+            return true;
+        }
+        if let Some(position) = text.find("<!--") {
+            self.in_html_comment = !text[position..].contains("-->");
+            return true;
+        }
+        false
     }
 
     fn start(&mut self, tag: Tag<'_>) {
@@ -291,6 +556,8 @@ impl Renderer {
                         item.first.clone()
                     };
                     self.cont_prefix = item.cont.clone();
+                } else if self.footnote_depth > 0 {
+                    // Footnote paragraphs keep the `[^n]: ` prefix set at start.
                 } else {
                     self.reset_block_prefix();
                 }
@@ -300,11 +567,39 @@ impl Renderer {
                 self.heading = Some(level);
                 self.reset_block_prefix();
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.flush();
                 self.blank_line();
                 self.quote_depth += 1;
                 self.reset_block_prefix();
+                if let Some(kind) = kind {
+                    let (label, color) = match kind {
+                        BlockQuoteKind::Note => ("NOTE", theme::ACCENT),
+                        BlockQuoteKind::Tip => ("TIP", theme::ACCENT),
+                        BlockQuoteKind::Important => ("IMPORTANT", theme::ACCENT),
+                        BlockQuoteKind::Warning => ("WARNING", theme::WARN),
+                        BlockQuoteKind::Caution => ("CAUTION", theme::WARN),
+                    };
+                    let mut spans = self.quote_prefix();
+                    spans.push(Span::styled(
+                        label.to_string(),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ));
+                    self.out.push(MarkdownLine::new(spans, None));
+                }
+            }
+            Tag::FootnoteDefinition(name) => {
+                self.flush();
+                self.blank_line();
+                self.footnote_depth += 1;
+                let label = format!("[^{name}]: ");
+                let label_width = UnicodeWidthStr::width(label.as_str());
+                let mut first = self.quote_prefix();
+                first.push(Span::styled(label, theme::muted()));
+                let mut cont = self.quote_prefix();
+                cont.push(Span::raw(" ".repeat(label_width)));
+                self.prefix = first;
+                self.cont_prefix = cont;
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
@@ -353,7 +648,6 @@ impl Renderer {
                     text: String::new(),
                     image: true,
                 });
-                self.push_text("[image] ", theme::muted());
             }
             Tag::HtmlBlock => {
                 self.flush();
@@ -395,7 +689,9 @@ impl Renderer {
         match tag {
             TagEnd::Paragraph => {
                 self.flush();
-                if self.items.is_empty() {
+                if self.footnote_depth > 0 {
+                    self.prefix = self.cont_prefix.clone();
+                } else if self.items.is_empty() {
                     self.blank_line();
                 } else if let Some(item) = self.items.last() {
                     self.prefix = item.cont.clone();
@@ -449,10 +745,24 @@ impl Renderer {
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
             TagEnd::Link | TagEnd::Image => {
                 if let Some(link) = self.link.take() {
-                    let text = link.text.trim();
-                    if self.table.is_none()
+                    let text = link.text.trim().to_string();
+                    if link.image {
+                        let label = if text.is_empty() {
+                            "[image]".to_string()
+                        } else {
+                            format!("[image: {text}]")
+                        };
+                        self.push_text(&label, theme::muted());
+                        if self.table.is_none() && !link.dest.is_empty() {
+                            let style = theme::muted();
+                            self.push_text(" (", style);
+                            self.push_text(&link.dest, style);
+                            self.push_text(")", style);
+                        }
+                    } else if self.table.is_none()
                         && !link.dest.is_empty()
-                        && (link.image || text != link.dest)
+                        && text != link.dest
+                        && !(self.options.hyperlinks && is_clickable_link(&link.dest))
                     {
                         let style = theme::muted();
                         self.push_text(" (", style);
@@ -460,6 +770,12 @@ impl Renderer {
                         self.push_text(")", style);
                     }
                 }
+            }
+            TagEnd::FootnoteDefinition => {
+                self.flush();
+                self.footnote_depth = self.footnote_depth.saturating_sub(1);
+                self.blank_line();
+                self.reset_block_prefix();
             }
             TagEnd::HtmlBlock => {
                 self.flush();
@@ -507,6 +823,9 @@ impl Renderer {
                 style = style.fg(heading_color(level));
             }
             style = style.add_modifier(Modifier::BOLD);
+            if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
         }
         if self.bold > 0 {
             style = style.add_modifier(Modifier::BOLD);
@@ -543,6 +862,11 @@ impl Renderer {
     }
 
     fn push_text(&mut self, text: &str, style: Style) {
+        let link = self
+            .link
+            .as_ref()
+            .filter(|link| !link.image)
+            .map(|link| Arc::<str>::from(link.dest.as_str()));
         if let Some(table) = self.table.as_mut() {
             if table.in_cell {
                 for (index, part) in text.split('\n').enumerate() {
@@ -554,6 +878,7 @@ impl Renderer {
                             text: cell.text,
                             width: cell.width,
                             style,
+                            link: link.clone(),
                         });
                     }
                 }
@@ -569,6 +894,7 @@ impl Renderer {
                     text: cell.text,
                     width: cell.width,
                     style,
+                    link: link.clone(),
                 });
             }
         }
@@ -662,34 +988,67 @@ impl Renderer {
         rows: &[Vec<Vec<Cell>>],
         header_rows: usize,
         prefix: &[Span<'static>],
-        available: usize,
+        _available: usize,
     ) {
         let border = theme::muted();
-        for (index, row) in rows.iter().enumerate() {
-            let header = index < header_rows;
-            let mut cells = Vec::new();
-            for (col, cell) in row.iter().enumerate() {
-                if col > 0 {
-                    cells.extend([
-                        Cell::space(border),
-                        Cell::new("│", border),
-                        Cell::space(border),
-                    ]);
-                }
-                for cell in cell {
-                    let mut cell = cell.clone();
-                    if header {
-                        cell.style = header_style(cell.style);
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let header_cells = (header_rows > 0).then(|| rows.first()).flatten();
+        let has_body = rows.len() > header_rows;
+        if cols < 2 || !has_body {
+            // Header-only or single-column tables keep the compact inline layout.
+            for (index, row) in rows.iter().enumerate() {
+                let header = index < header_rows;
+                let mut cells = Vec::new();
+                for (col, cell) in row.iter().enumerate() {
+                    if col > 0 {
+                        cells.extend([
+                            Cell::space(border),
+                            Cell::new("│", border),
+                            Cell::space(border),
+                        ]);
                     }
-                    cells.push(cell);
+                    for cell in cell {
+                        let mut cell = cell.clone();
+                        if header {
+                            cell.style = header_style(cell.style);
+                        }
+                        cells.push(cell);
+                    }
+                }
+                self.out
+                    .extend(wrap_cells(cells, prefix, prefix, self.width));
+                if header && index + 1 == header_rows && header_rows < rows.len() {
+                    let mut spans = prefix.to_vec();
+                    spans.push(Span::styled("─".repeat(_available.max(1)), border));
+                    self.out.push(MarkdownLine::new(spans, None));
                 }
             }
-            self.out
-                .extend(wrap_cells(cells, prefix, prefix, self.width));
-            if header && index + 1 == header_rows && header_rows < rows.len() {
-                let mut spans = prefix.to_vec();
-                spans.push(Span::styled("─".repeat(available.max(1)), border));
-                self.out.push(MarkdownLine { spans, bg: None });
+            return;
+        }
+        // Narrow multi-column tables become key/value records using the header
+        // row as labels, like codex's table fallback.
+        let key_style = Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD);
+        let body = &rows[header_rows..];
+        for (row_index, row) in body.iter().enumerate() {
+            if row_index > 0 {
+                self.out.push(MarkdownLine::new(Vec::new(), None));
+            }
+            for (col, cell) in row.iter().enumerate() {
+                let key = header_cells
+                    .and_then(|cells| cells.get(col))
+                    .map(|cells| cells.iter().map(|c| c.text.as_str()).collect::<String>())
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| format!("col {}", col + 1));
+                let key_width = display_width(&key);
+                let mut cells = vec![Cell::new(key.clone(), key_style), Cell::new(": ", border)];
+                cells.extend(cell.iter().cloned());
+                let mut cont_prefix = prefix.to_vec();
+                cont_prefix.push(Span::raw(" ".repeat(key_width + 2)));
+                self.out
+                    .extend(wrap_cells(cells, prefix, &cont_prefix, self.width));
             }
         }
     }
@@ -697,26 +1056,41 @@ impl Renderer {
     fn emit_code(&mut self) {
         let content = self.code.strip_suffix('\n').unwrap_or(&self.code);
         let lang = self.code_lang.take();
-        let highlighted = crate::highlight::highlight_lines(content, lang.as_deref());
-        let mut prefix = self.quote_prefix();
-        prefix.push(Span::raw("  "));
-        let prefix_width = span_width(&prefix);
-        let inner = self.width.saturating_sub(prefix_width).max(1);
+        let quote = self.quote_prefix();
+        let mut top = quote.clone();
+        top.push(Span::styled("┌─", theme::muted()));
         if let Some(lang) = lang.as_deref() {
-            let mut spans = self.quote_prefix();
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
+            top.push(Span::raw(" "));
+            top.push(Span::styled(
                 lang.to_string(),
                 Style::default().fg(theme::MUTED),
             ));
-            self.out.push(MarkdownLine { spans, bg: None });
         }
+        self.out.push(MarkdownLine {
+            spans: top,
+            bg: None,
+            links: Vec::new(),
+            copy: CopyMeta {
+                skip_row: true,
+                ..CopyMeta::default()
+            },
+        });
+        let mut prefix = quote.clone();
+        prefix.push(Span::styled("│ ", theme::muted()));
+        let prefix_width = span_width(&prefix);
+        let inner = self.width.saturating_sub(prefix_width).max(1);
+        let code_copy = |join_prev: bool| CopyMeta {
+            skip_row: false,
+            skip_cols: prefix_width,
+            join_prev,
+        };
         let lines: Vec<&str> = if content.is_empty() {
             vec![""]
         } else {
             content.split('\n').collect()
         };
-        if let Some(styled_lines) = highlighted {
+        if let Some(styled_lines) = crate::highlight::highlight_code_lines(content, lang.as_deref())
+        {
             for (index, raw) in lines.iter().enumerate() {
                 let line_spans = styled_lines
                     .get(index)
@@ -726,21 +1100,31 @@ impl Renderer {
                     self.out.push(MarkdownLine {
                         spans: prefix.clone(),
                         bg: Some(CODE_BG),
+                        links: Vec::new(),
+                        copy: code_copy(false),
                     });
                     continue;
                 }
-                for wrapped in wrap_spans_from(&line_spans, inner, prefix_width) {
+                for (row, wrapped) in wrap_spans_from(&line_spans, inner, prefix_width)
+                    .into_iter()
+                    .enumerate()
+                {
                     let mut spans = prefix.clone();
                     spans.extend(wrapped);
                     self.out.push(MarkdownLine {
                         spans,
                         bg: Some(CODE_BG),
+                        links: Vec::new(),
+                        copy: code_copy(row > 0),
                     });
                 }
             }
         } else {
             for raw in lines {
-                for wrapped in wrap_preformatted_from(raw, inner, prefix_width) {
+                for (row, wrapped) in wrap_preformatted_from(raw, inner, prefix_width)
+                    .into_iter()
+                    .enumerate()
+                {
                     let mut spans = prefix.clone();
                     if !wrapped.is_empty() {
                         spans.push(Span::styled(wrapped, Style::default()));
@@ -748,10 +1132,23 @@ impl Renderer {
                     self.out.push(MarkdownLine {
                         spans,
                         bg: Some(CODE_BG),
+                        links: Vec::new(),
+                        copy: code_copy(row > 0),
                     });
                 }
             }
         }
+        let mut bottom = quote;
+        bottom.push(Span::styled("└─", theme::muted()));
+        self.out.push(MarkdownLine {
+            spans: bottom,
+            bg: None,
+            links: Vec::new(),
+            copy: CopyMeta {
+                skip_row: true,
+                ..CopyMeta::default()
+            },
+        });
     }
 
     fn blank_line(&mut self) {
@@ -766,10 +1163,7 @@ impl Renderer {
         {
             return;
         }
-        self.out.push(MarkdownLine {
-            spans: Vec::new(),
-            bg: None,
-        });
+        self.out.push(MarkdownLine::new(Vec::new(), None));
     }
 
     fn reset_block_prefix(&mut self) {
@@ -787,8 +1181,6 @@ impl Renderer {
     }
 
     fn item_prefixes(&mut self) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-        let indent = "  ".repeat(self.lists.len().saturating_sub(1));
-        let indent_width = UnicodeWidthStr::width(indent.as_str());
         let marker = {
             let Some(list) = self.lists.last_mut() else {
                 return (Vec::new(), Vec::new());
@@ -801,15 +1193,25 @@ impl Renderer {
                 "• ".to_string()
             }
         };
-        let marker_width = UnicodeWidthStr::width(marker.as_str());
         let marker_style = if self.options.prose_style.fg.is_some() {
             self.options.prose_style
         } else {
             theme::accent()
         };
+        self.item_marker_prefixes(&marker, marker_style)
+    }
+
+    fn item_marker_prefixes(
+        &self,
+        marker: &str,
+        marker_style: Style,
+    ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+        let indent = "  ".repeat(self.lists.len().saturating_sub(1));
+        let indent_width = UnicodeWidthStr::width(indent.as_str());
+        let marker_width = UnicodeWidthStr::width(marker);
         let mut first = self.quote_prefix();
-        first.push(Span::raw(indent.clone()));
-        first.push(Span::styled(marker, marker_style));
+        first.push(Span::raw(indent));
+        first.push(Span::styled(marker.to_string(), marker_style));
         let mut cont = self.quote_prefix();
         cont.push(Span::raw(" ".repeat(indent_width + marker_width)));
         (first, cont)
@@ -908,7 +1310,7 @@ fn table_border(
     }
     line.push_str(right);
     spans.push(Span::styled(line, style));
-    MarkdownLine { spans, bg: None }
+    MarkdownLine::new(spans, None)
 }
 
 fn table_row_lines(
@@ -931,10 +1333,7 @@ fn table_row_lines(
             }
             let mut lines = wrap_cells(cells, &[], &[], widths[index]);
             if lines.is_empty() {
-                lines.push(MarkdownLine {
-                    spans: Vec::new(),
-                    bg: None,
-                });
+                lines.push(MarkdownLine::new(Vec::new(), None));
             }
             lines
         })
@@ -943,6 +1342,7 @@ fn table_row_lines(
     let mut out = Vec::with_capacity(height);
     for line_index in 0..height {
         let mut spans = prefix.to_vec();
+        let mut links = Vec::new();
         spans.push(Span::styled("│", border));
         for (index, width) in widths.iter().enumerate() {
             let line = wrapped[index].get(line_index);
@@ -958,6 +1358,14 @@ fn table_row_lines(
                 spans.push(Span::raw(" ".repeat(left_pad)));
             }
             if let Some(line) = line {
+                let base = span_width(&spans);
+                for link in &line.links {
+                    links.push(LineLink {
+                        start: link.start + base,
+                        end: link.end + base,
+                        dest: link.dest.clone(),
+                    });
+                }
                 spans.extend(line.spans.iter().cloned());
             }
             if right_pad > 0 {
@@ -966,7 +1374,12 @@ fn table_row_lines(
             spans.push(Span::raw(" "));
             spans.push(Span::styled("│", border));
         }
-        out.push(MarkdownLine { spans, bg: None });
+        out.push(MarkdownLine {
+            spans,
+            bg: None,
+            links,
+            copy: CopyMeta::default(),
+        });
     }
     out
 }
@@ -1018,7 +1431,13 @@ fn wrap_cells(
         }
         if !current.is_empty() {
             let style = current.last().map(|cell| cell.style).unwrap_or_default();
-            current.push(Cell::space(style));
+            let link = current.last().and_then(|cell| cell.link.clone());
+            current.push(Cell {
+                text: " ".to_string(),
+                width: 1,
+                style,
+                link,
+            });
             used += 1;
         }
         if used + word_width <= width {
@@ -1068,6 +1487,25 @@ fn wrap_cells_hard(cells: Vec<Cell>, width: usize) -> Vec<MarkdownLine> {
 }
 
 fn line_from(cells: Vec<Cell>, mut spans: Vec<Span<'static>>, bg: Option<Color>) -> MarkdownLine {
+    let mut links: Vec<LineLink> = Vec::new();
+    let mut column = span_width(&spans);
+    for cell in &cells {
+        if let Some(link) = &cell.link {
+            let start = column;
+            let end = column + cell.width;
+            match links.last_mut() {
+                Some(last) if last.dest.as_str() == link.as_ref() && last.end == start => {
+                    last.end = end;
+                }
+                _ => links.push(LineLink {
+                    start,
+                    end,
+                    dest: link.to_string(),
+                }),
+            }
+        }
+        column += cell.width;
+    }
     let mut text = String::new();
     let mut style = None;
     for cell in cells {
@@ -1087,7 +1525,181 @@ fn line_from(cells: Vec<Cell>, mut spans: Vec<Span<'static>>, bg: Option<Color>)
     if !text.is_empty() {
         spans.push(Span::styled(text, style.unwrap_or_default()));
     }
-    MarkdownLine { spans, bg }
+    MarkdownLine {
+        spans,
+        bg,
+        links,
+        copy: CopyMeta::default(),
+    }
+}
+
+/// Destination schemes safe to wrap in an OSC 8 hyperlink.
+pub(crate) fn is_clickable_link(dest: &str) -> bool {
+    let dest = dest.trim();
+    if dest.is_empty() || dest.len() > 8192 || dest.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = dest.to_ascii_lowercase();
+    ["http://", "https://", "mailto:", "file://"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+}
+
+fn opening_fence(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|ch| *ch == marker).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, count, info))
+}
+
+fn is_closing_fence(line: &str, marker: char, count: usize) -> bool {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let run = trimmed.chars().take_while(|ch| *ch == marker).count();
+    run >= count && trimmed[run..].trim().is_empty()
+}
+
+fn looks_like_table_delimiter(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('-') {
+        return false;
+    }
+    let inner = trimmed.trim_matches('|');
+    let mut cells = 0usize;
+    for cell in inner.split('|') {
+        let cell = cell.trim();
+        if cell.is_empty() {
+            return false;
+        }
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        if cell.is_empty() || !cell.chars().all(|ch| ch == '-') {
+            return false;
+        }
+        cells += 1;
+    }
+    cells > 0
+}
+
+fn has_gfm_table(lines: &[&str]) -> bool {
+    lines
+        .windows(2)
+        .any(|pair| pair[0].contains('|') && looks_like_table_delimiter(pair[1]))
+}
+
+/// Unwraps `md`/`markdown` fences that contain a GFM table so models that wrap
+/// tables in a markdown code fence still get a rendered table.
+fn unwrap_markdown_fences(text: &str) -> Cow<'_, str> {
+    if !text.contains("```") && !text.contains("~~~") {
+        return Cow::Borrowed(text);
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let raw = lines[index];
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        if let Some((marker, count, info)) = opening_fence(line) {
+            let lang = info
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|ch| ch == '{' || ch == '}')
+                .to_ascii_lowercase();
+            if lang == "md" || lang == "markdown" {
+                let mut close = None;
+                let mut cursor = index + 1;
+                while cursor < lines.len() {
+                    let candidate = lines[cursor].strip_suffix('\n').unwrap_or(lines[cursor]);
+                    if is_closing_fence(candidate, marker, count) {
+                        close = Some(cursor);
+                        break;
+                    }
+                    cursor += 1;
+                }
+                if let Some(close) = close {
+                    let content: Vec<&str> = lines[index + 1..close]
+                        .iter()
+                        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+                        .collect();
+                    if has_gfm_table(&content) {
+                        for line in &lines[index + 1..close] {
+                            out.push_str(line);
+                        }
+                        index = close + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(raw);
+        index += 1;
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Drops a trailing partial closing fence while a code block is streaming, so
+/// the block does not shrink/flicker as the fence characters arrive.
+fn trim_partial_closing_fence(text: &str) -> &str {
+    let mut open: Option<(char, usize)> = None;
+    let mut last_line: Option<(usize, &str)> = None;
+    let mut offset = 0usize;
+    for piece in text.split_inclusive('\n') {
+        let line = piece.strip_suffix('\n').unwrap_or(piece);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((marker, count)) = open {
+            if is_closing_fence(line, marker, count) {
+                open = None;
+            }
+        } else if let Some((marker, count, _)) = opening_fence(line) {
+            open = Some((marker, count));
+        }
+        last_line = Some((offset, line));
+        offset += piece.len();
+    }
+    let Some((marker, count)) = open else {
+        return text;
+    };
+    let Some((start, line)) = last_line else {
+        return text;
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || start + line.len() != text.len()
+        || trimmed.len() >= count
+        || !trimmed.chars().all(|ch| ch == marker)
+    {
+        return text;
+    }
+    let mut end = start;
+    if let Some(prefix) = text[..end].strip_suffix('\n') {
+        end = prefix.len();
+    }
+    if let Some(prefix) = text[..end].strip_suffix('\r') {
+        end = prefix.len();
+    }
+    &text[..end]
 }
 
 #[cfg(test)]
@@ -1103,6 +1715,19 @@ mod tests {
 
     fn all_text(lines: &[MarkdownLine]) -> String {
         lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    }
+
+    fn display_slice(text: &str, start: usize, end: usize) -> String {
+        let mut out = String::new();
+        let mut column = 0usize;
+        for ch in text.chars() {
+            let width = UnicodeWidthStr::width(ch.to_string().as_str());
+            if column >= start && column + width <= end {
+                out.push(ch);
+            }
+            column += width;
+        }
+        out
     }
 
     #[test]
@@ -1152,7 +1777,7 @@ mod tests {
         let lines = render_markdown("```rust\nfn main() {}\n```", 80);
         let text = all_text(&lines);
         assert!(
-            text.lines().any(|line| line.trim() == "rust"),
+            text.lines().any(|line| line.trim() == "┌─ rust"),
             "text={text:?}"
         );
         let keyword = lines
@@ -1170,6 +1795,7 @@ mod tests {
                 .fg(theme::MUTED)
                 .add_modifier(Modifier::ITALIC),
             preserve_soft_breaks: true,
+            ..MarkdownOptions::default()
         };
         let lines = render_markdown_with(
             "first line\nsecond line\n\n```rust\nlet x = 1;\n```",
@@ -1342,13 +1968,13 @@ mod tests {
     fn preserves_indented_code_blocks_and_projects_tabs() {
         let lines = render_markdown("        deeper\n    indented", 40);
         let text = all_text(&lines);
-        assert!(text.contains("      deeper"), "text={text:?}");
-        assert!(text.contains("  indented"), "text={text:?}");
+        assert!(text.contains("│     deeper"), "text={text:?}");
+        assert!(text.contains("│ indented"), "text={text:?}");
 
         let tabbed = render_markdown("```\n\tx\n```", 20);
         let text = all_text(&tabbed);
         assert!(
-            text.lines().any(|line| line == "        x"),
+            text.lines().any(|line| line == "│       x"),
             "text={text:?}"
         );
     }
@@ -1371,5 +1997,263 @@ mod tests {
             .iter()
             .flatten()
             .all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+    }
+    #[test]
+    fn task_lists_replace_the_bullet_with_a_checkbox() {
+        let lines = render_markdown("- [ ] todo\n- [x] done\n\n- plain", 40);
+        let text = all_text(&lines);
+        assert!(text.contains("☐ todo"), "text={text:?}");
+        assert!(text.contains("☑ done"), "text={text:?}");
+        assert!(!text.contains("• ☐"), "text={text:?}");
+        assert!(text.contains("• plain"), "text={text:?}");
+    }
+
+    #[test]
+    fn footnotes_and_gfm_alerts_render() {
+        let footnotes = render_markdown("Claim[^1].\n\n[^1]: Source text.", 60);
+        let text = all_text(&footnotes);
+        assert!(text.contains("[^1]"), "text={text:?}");
+        assert!(text.contains("[^1]: Source text"), "text={text:?}");
+
+        let alerts = render_markdown("> [!WARNING]\n> be careful", 40);
+        let text = all_text(&alerts);
+        assert!(text.contains("WARNING"), "text={text:?}");
+        assert!(text.contains("│ be careful"), "text={text:?}");
+        assert!(!text.contains("[!WARNING]"), "text={text:?}");
+    }
+
+    #[test]
+    fn smart_punctuation_and_heading_attributes_are_handled() {
+        let lines = render_markdown("# Title {#anchor}\n\n\"quoted\" ... done", 60);
+        let text = all_text(&lines);
+        assert!(text.contains("Title"), "text={text:?}");
+        assert!(!text.contains("{#anchor}"), "text={text:?}");
+        assert!(text.contains('“') && text.contains('”'), "text={text:?}");
+        assert!(text.contains('…'), "text={text:?}");
+        assert!(!text.contains("..."), "text={text:?}");
+    }
+
+    #[test]
+    fn markdown_fences_containing_a_table_are_unwrapped() {
+        let md = "```md\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```";
+        let lines = render_markdown(md, 40);
+        let text = all_text(&lines);
+        assert!(text.contains('┌'), "text={text:?}");
+        assert!(text.contains("│ a │ b │"), "text={text:?}");
+        assert!(!text.contains("```"), "text={text:?}");
+        assert!(!text.contains("┌─ md"), "text={text:?}");
+    }
+
+    #[test]
+    fn html_comments_are_hidden_but_other_html_stays() {
+        let lines = render_markdown(
+            "before\n\n<!-- hidden\nmulti -->\n\nafter <span>html</span>",
+            60,
+        );
+        let text = all_text(&lines);
+        assert!(text.contains("before"), "text={text:?}");
+        assert!(text.contains("after"), "text={text:?}");
+        assert!(!text.contains("hidden"), "text={text:?}");
+        assert!(!text.contains("<!--"), "text={text:?}");
+        assert!(text.contains("<span>html</span>"), "text={text:?}");
+    }
+
+    #[test]
+    fn images_keep_their_alt_text() {
+        let lines = render_markdown(
+            "![diagram](https://example.com/a.png)\n\n![](https://example.com/b.png)",
+            80,
+        );
+        let text = all_text(&lines);
+        assert!(text.contains("[image: diagram]"), "text={text:?}");
+        assert!(text.contains("https://example.com/a.png"), "text={text:?}");
+        assert!(text.contains("[image]"), "text={text:?}");
+    }
+
+    #[test]
+    fn headings_are_underlined_by_level() {
+        let lines = render_markdown("# One\n\n### Three", 40);
+        let spans: Vec<&Span> = lines.iter().flat_map(|line| &line.spans).collect();
+        let one = spans
+            .iter()
+            .find(|span| span.content.as_ref() == "One")
+            .unwrap_or_else(|| panic!("h1 missing: {lines:?}"));
+        assert!(one.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(one.style.add_modifier.contains(Modifier::BOLD));
+        let three = spans
+            .iter()
+            .find(|span| span.content.as_ref() == "Three")
+            .unwrap_or_else(|| panic!("h3 missing: {lines:?}"));
+        assert!(!three.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn links_carry_destination_metadata_and_can_hide_visible_urls() {
+        let lines = render_markdown("[docs](https://example.com)", 80);
+        let text = all_text(&lines);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.links)
+                .any(|link| link.dest == "https://example.com"),
+            "links missing: {lines:?}"
+        );
+        assert!(text.contains("https://example.com"), "text={text:?}");
+
+        let options = MarkdownOptions {
+            hyperlinks: true,
+            ..MarkdownOptions::default()
+        };
+        let hidden = render_markdown_with("[docs](https://example.com)", 80, options);
+        let hidden_text = all_text(&hidden);
+        assert!(hidden_text.contains("docs"), "text={hidden_text:?}");
+        assert!(
+            !hidden_text.contains("https://example.com"),
+            "text={hidden_text:?}"
+        );
+        let link = hidden
+            .iter()
+            .flat_map(|line| &line.links)
+            .find(|link| link.dest == "https://example.com")
+            .expect("link metadata");
+        let row = text_of(&hidden[0]);
+        assert_eq!(
+            display_slice(&row, link.start, link.end),
+            "docs",
+            "row={row:?}"
+        );
+
+        let relative = render_markdown_with("[x](src/main.rs)", 80, options);
+        assert!(all_text(&relative).contains("(src/main.rs)"));
+    }
+
+    #[test]
+    fn table_cells_keep_link_metadata() {
+        let md = "| name | note |\n| --- | --- |\n| item | [docs](https://example.com) |";
+        let lines = render_markdown(md, 60);
+        let link = lines
+            .iter()
+            .flat_map(|line| &line.links)
+            .find(|link| link.dest == "https://example.com")
+            .unwrap_or_else(|| panic!("table link metadata missing: {lines:?}"));
+        let row = lines
+            .iter()
+            .find(|line| {
+                let text = text_of(line);
+                text.contains("item") && text.contains("docs")
+            })
+            .expect("body row");
+        let row_text = text_of(row);
+        assert_eq!(
+            display_slice(&row_text, link.start, link.end),
+            "docs",
+            "row={row_text:?}"
+        );
+    }
+
+    #[test]
+    fn code_blocks_use_a_frame_and_copy_metadata() {
+        let lines = render_markdown("```rust\nlet x = 1;\n```", 40);
+        let text = all_text(&lines);
+        assert!(text.contains("┌─ rust"), "text={text:?}");
+        assert!(text.contains("└─"), "text={text:?}");
+        assert!(lines.first().unwrap().copy.skip_row);
+        assert!(lines.last().unwrap().copy.skip_row);
+        let code_line = lines
+            .iter()
+            .find(|line| line.bg == Some(CODE_BG))
+            .expect("code line");
+        let code_text = text_of(code_line);
+        assert!(code_text.starts_with("│ "), "code={code_text:?}");
+        assert_eq!(code_line.copy.skip_cols, 2);
+        assert!(!code_line.copy.join_prev);
+
+        let wrapped = render_markdown("```\nalpha beta gamma delta\n```", 12);
+        let rows: Vec<&MarkdownLine> = wrapped
+            .iter()
+            .filter(|line| line.bg == Some(CODE_BG))
+            .collect();
+        assert!(rows.len() > 1, "expected wrapped code rows: {wrapped:?}");
+        assert!(!rows[0].copy.join_prev);
+        assert!(rows[1].copy.join_prev);
+        // Joining the wrapped rows without frame/prefix reconstructs the source line.
+        let joined = rows.iter().map(|row| text_of(row)).collect::<String>();
+        let joined = joined.replace("│ ", "");
+        assert_eq!(joined, "alpha beta gamma delta", "joined={joined:?}");
+    }
+
+    #[test]
+    fn long_code_blocks_still_highlight_their_prefix() {
+        let source = (0..450)
+            .map(|index| format!("let x{index} = {index};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!("```rust\n{source}\n```");
+        let lines = render_markdown(&md, 80);
+        let code_lines: Vec<&MarkdownLine> = lines
+            .iter()
+            .filter(|line| line.bg == Some(CODE_BG))
+            .collect();
+        assert_eq!(code_lines.len(), 450);
+        assert!(code_lines[0].spans.iter().any(
+            |span| span.content.contains("let") && span.style.fg == Some(theme::SYNTAX_KEYWORD)
+        ));
+        assert!(
+            code_lines[449]
+                .spans
+                .iter()
+                .skip(1)
+                .all(|span| span.style.fg.is_none()),
+            "late spans: {:?}",
+            code_lines[449].spans
+        );
+    }
+
+    #[test]
+    fn streaming_trims_a_partial_closing_fence() {
+        let options = MarkdownOptions {
+            streaming: true,
+            ..MarkdownOptions::default()
+        };
+        let lines = render_markdown_with("```rust\nlet x = 1;\n``", 40, options);
+        let text = all_text(&lines);
+        assert!(text.contains("let x = 1;"), "text={text:?}");
+        assert!(!text.contains("``"), "text={text:?}");
+        assert!(lines.iter().any(|line| line.bg == Some(CODE_BG)));
+    }
+
+    #[test]
+    fn streaming_cache_matches_full_render_across_appends() {
+        let documents = [
+            "# Title\n\nfirst paragraph.\n\n- one\n- two\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n\nlast paragraph with **bold** text.",
+            "See [docs][d].\n\nmiddle paragraph.\n\n[d]: https://example.com\n\ntail",
+        ];
+        let options = MarkdownOptions {
+            streaming: true,
+            ..MarkdownOptions::default()
+        };
+        for full in documents {
+            let mut cache = StreamingMarkdown::new();
+            let mut rendered = Vec::new();
+            for end in (1..=full.len())
+                .step_by(7)
+                .chain(std::iter::once(full.len()))
+            {
+                rendered = cache.render(&full[..end], 60, options);
+            }
+            let expected = render_markdown_with(full, 60, options);
+            assert_eq!(all_text(&rendered), all_text(&expected), "doc={full:?}");
+        }
+    }
+
+    #[test]
+    fn narrow_tables_fall_back_to_key_value_records() {
+        let md = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+        let lines = render_markdown(md, 8);
+        let text = all_text(&lines);
+        assert!(lines.iter().all(|line| line.width() <= 8), "text={text:?}");
+        assert!(text.contains("a: 1"), "text={text:?}");
+        assert!(text.contains("b: 2"), "text={text:?}");
+        assert!(!text.contains('│'), "text={text:?}");
     }
 }

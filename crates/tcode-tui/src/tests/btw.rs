@@ -36,6 +36,7 @@ async fn btw_modal_streaming_keeps_a_scrolled_reader_in_place() {
                     ToolVerbosity::Quiet,
                     true,
                     tcode_core::EditDiffStyle::Current,
+                    false,
                 )
                 .1;
             })
@@ -517,6 +518,7 @@ async fn btw_modal_mouse_drag_selects_and_copies_text() {
                 ToolVerbosity::Quiet,
                 true,
                 tcode_core::EditDiffStyle::Current,
+                false,
             );
             body = rendered.0;
             rows = rendered.1;
@@ -590,6 +592,7 @@ async fn btw_modal_mouse_wheel_scrolls_conversation_only() {
                     ToolVerbosity::Quiet,
                     true,
                     tcode_core::EditDiffStyle::Current,
+                    false,
                 )
                 .1;
             })
@@ -669,6 +672,7 @@ fn btw_modal_large_history_only_lays_out_visible_chunks() {
                     ToolVerbosity::Quiet,
                     true,
                     tcode_core::EditDiffStyle::Current,
+                    false,
                 )
                 .1;
             })
@@ -741,6 +745,7 @@ fn btw_modal_renders_large_centered_screen() {
                 ToolVerbosity::Quiet,
                 true,
                 tcode_core::EditDiffStyle::Current,
+                false,
             );
         })
         .unwrap();
@@ -803,6 +808,7 @@ fn btw_modal_renders_large_centered_screen() {
                 ToolVerbosity::Quiet,
                 true,
                 tcode_core::EditDiffStyle::Current,
+                false,
             );
         })
         .unwrap();

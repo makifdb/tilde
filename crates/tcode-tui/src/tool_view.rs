@@ -321,6 +321,7 @@ pub(crate) fn cell_lines(
     expanded: bool,
     verbosity: ToolVerbosity,
     edit_diff_style: EditDiffStyle,
+    hyperlinks: bool,
 ) -> Vec<StoredLine> {
     match cell {
         TranscriptCell::Group(cells) => {
@@ -332,21 +333,28 @@ pub(crate) fn cell_lines(
                     expanded,
                     verbosity,
                     edit_diff_style,
+                    hyperlinks,
                 ));
             }
             lines
         }
-        TranscriptCell::Markdown { text, dim } => render_markdown(text, width)
-            .into_iter()
-            .map(|line| {
-                let line = StoredLine::from_markdown(line);
-                if *dim {
-                    line.dim()
-                } else {
-                    line
-                }
-            })
-            .collect(),
+        TranscriptCell::Markdown { text, dim } => {
+            let options = markdown::MarkdownOptions {
+                hyperlinks,
+                ..markdown::MarkdownOptions::default()
+            };
+            markdown::render_markdown_with(text, width, options)
+                .into_iter()
+                .map(|line| {
+                    let line = StoredLine::from_markdown(line);
+                    if *dim {
+                        line.dim()
+                    } else {
+                        line
+                    }
+                })
+                .collect()
+        }
         TranscriptCell::User { text, attachments } => {
             user_message_lines_with_attachments(text, attachments, width)
                 .into_iter()
@@ -354,7 +362,7 @@ pub(crate) fn cell_lines(
                 .collect()
         }
         TranscriptCell::Notice { text, style, wrap } => notice_lines(text, *style, *wrap, width),
-        TranscriptCell::Reasoning { text } => reasoning_lines(text, width),
+        TranscriptCell::Reasoning { text } => reasoning_lines(text, width, hyperlinks),
         TranscriptCell::Blank => vec![StoredLine::blank()],
         TranscriptCell::ToolCard(tool) => {
             tool_entry_lines(tool.as_ref(), width, expanded, verbosity, edit_diff_style)
@@ -396,7 +404,14 @@ pub(crate) fn transcript_lines(
         }
         append_cell_lines(
             &mut lines,
-            cell_lines(cell, width, expanded, verbosity, EditDiffStyle::Current),
+            cell_lines(
+                cell,
+                width,
+                expanded,
+                verbosity,
+                EditDiffStyle::Current,
+                false,
+            ),
         );
     }
     lines
@@ -450,7 +465,7 @@ pub(crate) fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     wrap_preformatted(text, width)
 }
 
-pub(crate) fn reasoning_lines(text: &str, width: usize) -> Vec<StoredLine> {
+pub(crate) fn reasoning_lines(text: &str, width: usize, hyperlinks: bool) -> Vec<StoredLine> {
     let prose_style = Style::default()
         .fg(theme::MUTED)
         .add_modifier(Modifier::ITALIC);
@@ -459,6 +474,8 @@ pub(crate) fn reasoning_lines(text: &str, width: usize) -> Vec<StoredLine> {
     let options = markdown::MarkdownOptions {
         prose_style,
         preserve_soft_breaks: true,
+        hyperlinks,
+        ..markdown::MarkdownOptions::default()
     };
     markdown::render_markdown_with(text.trim(), inner, options)
         .into_iter()
@@ -471,6 +488,8 @@ pub(crate) fn reasoning_lines(text: &str, width: usize) -> Vec<StoredLine> {
             StoredLine {
                 spans,
                 bg: stored.bg,
+                links: stored.links,
+                copy: stored.copy,
             }
         })
         .collect()

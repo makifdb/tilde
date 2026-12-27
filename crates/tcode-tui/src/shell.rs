@@ -1286,7 +1286,7 @@ impl App {
                 .as_ref()
                 .map(|modal| modal.screen_rows.clone())
                 .unwrap_or_default();
-            if let Some(text) = selected_text(&rows, area, selection) {
+            if let Some(text) = selected_text(&rows, &[], area, selection) {
                 self.pending_copy = Some(text);
             }
         }

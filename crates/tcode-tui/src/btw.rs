@@ -27,6 +27,8 @@ pub(crate) struct BtwModal {
     pub(crate) cells: Vec<TranscriptCell>,
     pub(crate) live: String,
     pub(crate) live_reasoning: String,
+    live_markdown_cache: markdown::StreamingMarkdown,
+    live_reasoning_cache: markdown::StreamingMarkdown,
     pub(crate) tools: Vec<ToolEntry>,
     pub(crate) usage: Usage,
     pub(crate) started: bool,
@@ -51,6 +53,8 @@ impl BtwModal {
             cells: Vec::new(),
             live: String::new(),
             live_reasoning: String::new(),
+            live_markdown_cache: markdown::StreamingMarkdown::new(),
+            live_reasoning_cache: markdown::StreamingMarkdown::new(),
             tools: Vec::new(),
             usage: Usage::default(),
             started: false,
@@ -232,6 +236,7 @@ pub(crate) fn btw_tail_parts(
     verbosity: ToolVerbosity,
     show_reasoning: bool,
     edit_diff_style: EditDiffStyle,
+    hyperlinks: bool,
 ) -> Vec<TailPart> {
     let mut parts = Vec::new();
     let reading_tail = modal.scroll.reading_tail_kind();
@@ -244,13 +249,50 @@ pub(crate) fn btw_tail_parts(
         Some(cache) => (cache.reasoning.clone(), cache.live.clone()),
         None => {
             let reasoning = if show_reasoning && !modal.live_reasoning.is_empty() {
-                let lines = reasoning_lines(&modal.live_reasoning, width);
+                let prose_style = Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::ITALIC);
+                let prefix_width = UnicodeWidthStr::width("∴ ");
+                let inner = width.saturating_sub(prefix_width).max(1);
+                let options = markdown::MarkdownOptions {
+                    prose_style,
+                    preserve_soft_breaks: true,
+                    hyperlinks,
+                    streaming: true,
+                };
+                let rendered =
+                    modal
+                        .live_reasoning_cache
+                        .render(modal.live_reasoning.trim(), inner, options);
+                let lines: Vec<StoredLine> = rendered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let mut stored = StoredLine::from_markdown(line);
+                        let prefix = if index == 0 { "∴ " } else { "  " };
+                        let mut spans = vec![Span::styled(prefix.to_string(), theme::muted())];
+                        spans.append(&mut stored.spans);
+                        stored.spans = spans;
+                        for link in &mut stored.links {
+                            link.start += prefix_width;
+                            link.end += prefix_width;
+                        }
+                        stored
+                    })
+                    .collect();
                 (!lines.is_empty()).then(|| Rc::new(lines))
             } else {
                 None
             };
             let live = if !modal.live.is_empty() {
-                let lines: Vec<StoredLine> = render_markdown(&modal.live, width)
+                let options = markdown::MarkdownOptions {
+                    hyperlinks,
+                    streaming: true,
+                    ..markdown::MarkdownOptions::default()
+                };
+                let lines: Vec<StoredLine> = modal
+                    .live_markdown_cache
+                    .render(&modal.live, width, options)
                     .into_iter()
                     .map(StoredLine::from_markdown)
                     .collect();
@@ -302,9 +344,17 @@ pub(crate) fn render_btw_modal(
     verbosity: ToolVerbosity,
     show_reasoning: bool,
     edit_diff_style: EditDiffStyle,
-) -> (Rect, Vec<String>, bool, bool, bool) {
+    hyperlinks: bool,
+) -> (Rect, Vec<String>, Vec<CopyMeta>, bool, bool, bool) {
     if area.height < 4 || area.width < 12 {
-        return (Rect::new(0, 0, 0, 0), Vec::new(), false, false, false);
+        return (
+            Rect::new(0, 0, 0, 0),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            false,
+        );
     }
     let modal_width = area
         .width
@@ -337,7 +387,14 @@ pub(crate) fn render_btw_modal(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width < 8 || inner.height < 4 {
-        return (Rect::new(0, 0, 0, 0), Vec::new(), false, false, false);
+        return (
+            Rect::new(0, 0, 0, 0),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            false,
+        );
     }
     let inner_width = inner.width as usize;
     let input_height = if modal.input_enabled() {
@@ -367,6 +424,7 @@ pub(crate) fn render_btw_modal(
         verbosity,
         show_reasoning,
         edit_diff_style,
+        hyperlinks,
     };
     let tail = btw_tail_parts(
         modal,
@@ -375,6 +433,7 @@ pub(crate) fn render_btw_modal(
         verbosity,
         show_reasoning,
         edit_diff_style,
+        hyperlinks,
     );
     let tail_candidate = tail
         .iter()
@@ -429,7 +488,11 @@ pub(crate) fn render_btw_modal(
         .any(|(stream, _, _)| *stream == 1);
     let budget_changed = modal.history.enforce_budget(&visible_cell_ranges);
     let screen_rows = viewport.rows;
+    let screen_copy = viewport.copy;
     frame.render_widget(Paragraph::new(Text::from(viewport.lines)), body_area);
+    if hyperlinks {
+        mark_hyperlinks(frame.buffer_mut(), body_area, &viewport.links);
+    }
 
     if modal.input_enabled() {
         let block = Block::default()
@@ -499,6 +562,7 @@ pub(crate) fn render_btw_modal(
     (
         body_area,
         screen_rows,
+        screen_copy,
         near_top,
         placeholder_visible,
         budget_changed,
@@ -696,7 +760,12 @@ impl App {
                     }
                 }
                 if let Some(selection) = selected {
-                    if let Some(text) = selected_text(&self.btw_screen_rows, area, selection) {
+                    if let Some(text) = selected_text(
+                        &self.btw_screen_rows,
+                        &self.btw_screen_copy,
+                        area,
+                        selection,
+                    ) {
                         self.pending_copy = Some(text);
                     }
                 }

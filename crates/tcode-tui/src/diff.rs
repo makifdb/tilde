@@ -484,7 +484,12 @@ fn render_current(
                     span.style = style;
                 }
                 spans.extend(content);
-                out.push(StoredLine { spans, bg });
+                out.push(StoredLine {
+                    spans,
+                    bg,
+                    links: Vec::new(),
+                    copy: crate::markdown::CopyMeta::default(),
+                });
             }
         }
     }
@@ -713,7 +718,12 @@ fn render_inline_emphasis(
                     spans.push(Span::raw(" ".repeat(prefix_width)));
                 }
                 spans.extend(content);
-                out.push(StoredLine { spans, bg });
+                out.push(StoredLine {
+                    spans,
+                    bg,
+                    links: Vec::new(),
+                    copy: crate::markdown::CopyMeta::default(),
+                });
             }
         }
     }

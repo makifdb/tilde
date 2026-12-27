@@ -4,6 +4,9 @@
 //! and oversized blocks fall back to plain text.
 
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use ratatui::style::{Modifier, Style};
@@ -164,16 +167,50 @@ thread_local! {
     static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
 }
 
-/// Highlights `text` and returns one styled span list per source line.
-/// Returns `None` when the language is unsupported or the block is too large.
-pub(crate) fn highlight_lines(
-    text: &str,
-    language: Option<&str>,
-) -> Option<Vec<Vec<Span<'static>>>> {
-    let config = language.and_then(resolve).and_then(LanguageId::config)?;
-    if text.len() > MAX_BYTES || text.lines().count() > MAX_LINES {
-        return None;
-    }
+const CACHE_CAPACITY: usize = 32;
+
+type HighlightCache = RefCell<VecDeque<(u64, String, Vec<Vec<Span<'static>>>)>>;
+
+thread_local! {
+    /// Small per-thread LRU of highlighted blocks keyed by language + source.
+    /// Resize, scroll and repeated frames then reuse the tree-sitter work.
+    static HIGHLIGHT_CACHE: HighlightCache = const { RefCell::new(VecDeque::new()) };
+}
+
+fn cache_key(language: &str, text: &str) -> (u64, String) {
+    let key = format!("{language}\0{text}");
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish(), key)
+}
+
+fn cache_lookup(hash: u64, key: &str) -> Option<Vec<Vec<Span<'static>>>> {
+    HIGHLIGHT_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .iter()
+            .find(|(cached_hash, cached_key, _)| *cached_hash == hash && cached_key == key)
+            .map(|(_, _, lines)| lines.clone())
+    })
+}
+
+fn cache_store(hash: u64, key: String, lines: &[Vec<Span<'static>>]) {
+    HIGHLIGHT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(position) = cache
+            .iter()
+            .position(|(cached_hash, cached_key, _)| *cached_hash == hash && cached_key == &key)
+        {
+            cache.remove(position);
+        }
+        while cache.len() >= CACHE_CAPACITY {
+            cache.pop_back();
+        }
+        cache.push_front((hash, key, lines.to_vec()));
+    });
+}
+
+fn run_highlight(config: &HighlightConfiguration, text: &str) -> Option<Vec<Vec<Span<'static>>>> {
     HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let events = highlighter
@@ -215,6 +252,62 @@ pub(crate) fn highlight_lines(
         }
         Some(lines)
     })
+}
+
+/// Highlights `text` and returns one styled span list per source line.
+/// Returns `None` when the language is unsupported or the block is too large.
+pub(crate) fn highlight_lines(
+    text: &str,
+    language: Option<&str>,
+) -> Option<Vec<Vec<Span<'static>>>> {
+    let config = language.and_then(resolve).and_then(LanguageId::config)?;
+    if text.len() > MAX_BYTES || text.lines().count() > MAX_LINES {
+        return None;
+    }
+    run_highlight(config, text)
+}
+
+/// Like [`highlight_lines`] but never gives up on a large block: the prefix
+/// within the size/line budget is highlighted (and cached), the remainder is
+/// returned as plain spans so long streamed code blocks still get some color.
+pub(crate) fn highlight_code_lines(
+    text: &str,
+    language: Option<&str>,
+) -> Option<Vec<Vec<Span<'static>>>> {
+    let config = language.and_then(resolve).and_then(LanguageId::config)?;
+    let normalized = language.unwrap_or("").trim().to_ascii_lowercase();
+    let all_lines: Vec<&str> = text.split('\n').collect();
+    let mut take = all_lines.len().min(MAX_LINES);
+    let mut bytes = 0usize;
+    for (index, line) in all_lines.iter().take(take).enumerate() {
+        let line_bytes = line.len() + usize::from(index > 0);
+        if bytes + line_bytes > MAX_BYTES {
+            take = index.max(1).min(take);
+            break;
+        }
+        bytes += line_bytes;
+    }
+    let prefix = all_lines[..take].join("\n");
+    let (hash, key) = cache_key(&normalized, &prefix);
+    let mut lines = match cache_lookup(hash, &key) {
+        Some(lines) => lines,
+        None => {
+            let lines = run_highlight(config, &prefix)?;
+            if lines.len() != take {
+                return None;
+            }
+            cache_store(hash, key, &lines);
+            lines
+        }
+    };
+    for raw in all_lines.iter().skip(take) {
+        if raw.is_empty() {
+            lines.push(Vec::new());
+        } else {
+            lines.push(vec![Span::raw((*raw).to_string())]);
+        }
+    }
+    Some(lines)
 }
 
 /// Highlights all rows of a diff hunk together so multi-line strings and
@@ -312,5 +405,21 @@ mod tests {
         assert!(plain
             .iter()
             .all(|row| row.iter().all(|span| span.style.fg.is_none())));
+    }
+
+    #[test]
+    fn code_lines_highlight_a_long_prefix_and_cache_repeats() {
+        let source = (0..450)
+            .map(|index| format!("let x{index} = {index};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first = highlight_code_lines(&source, Some("rust")).expect("highlight");
+        assert_eq!(first.len(), 450);
+        assert!(first[0].iter().any(
+            |span| span.content.contains("let") && span.style.fg == Some(theme::SYNTAX_KEYWORD)
+        ));
+        assert!(first[449].iter().all(|span| span.style.fg.is_none()));
+        let cached = highlight_code_lines(&source, Some("rust")).expect("cached");
+        assert_eq!(cached, first);
     }
 }

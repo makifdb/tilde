@@ -540,6 +540,8 @@ impl App {
         self.pending.clear();
         self.last_committed_blank = None;
         self.live.clear();
+        self.live_markdown_cache.reset();
+        self.live_reasoning_cache.reset();
         self.live_revision = self.live_revision.wrapping_add(1);
         self.live_tail_cache = None;
         self.tail_hold = None;

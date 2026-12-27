@@ -264,6 +264,8 @@ impl App {
     pub(crate) fn finalize_live(&mut self, stop: StopReason) {
         let reasoning = std::mem::take(&mut self.live_reasoning);
         let text = std::mem::take(&mut self.live);
+        self.live_markdown_cache.reset();
+        self.live_reasoning_cache.reset();
         if reasoning.trim().is_empty() && text.trim().is_empty() {
             return;
         }
@@ -439,11 +441,42 @@ impl App {
         }
         let mut lines = Vec::new();
         if self.show_reasoning && !self.live_reasoning.is_empty() {
-            lines.extend(reasoning_lines(&self.live_reasoning, width));
+            let prose_style = Style::default()
+                .fg(theme::MUTED)
+                .add_modifier(Modifier::ITALIC);
+            let prefix_width = UnicodeWidthStr::width("∴ ");
+            let inner = width.saturating_sub(prefix_width).max(1);
+            let options = markdown::MarkdownOptions {
+                prose_style,
+                preserve_soft_breaks: true,
+                hyperlinks: self.hyperlinks,
+                streaming: true,
+            };
+            let rendered =
+                self.live_reasoning_cache
+                    .render(self.live_reasoning.trim(), inner, options);
+            for (index, line) in rendered.into_iter().enumerate() {
+                let mut stored = StoredLine::from_markdown(line);
+                let prefix = if index == 0 { "∴ " } else { "  " };
+                let mut spans = vec![Span::styled(prefix.to_string(), theme::muted())];
+                spans.append(&mut stored.spans);
+                stored.spans = spans;
+                for link in &mut stored.links {
+                    link.start += prefix_width;
+                    link.end += prefix_width;
+                }
+                lines.push(stored);
+            }
         }
         if !self.live.is_empty() {
+            let options = markdown::MarkdownOptions {
+                hyperlinks: self.hyperlinks,
+                streaming: true,
+                ..markdown::MarkdownOptions::default()
+            };
             lines.extend(
-                render_markdown(&self.live, width)
+                self.live_markdown_cache
+                    .render(&self.live, width, options)
                     .into_iter()
                     .map(StoredLine::from_markdown),
             );

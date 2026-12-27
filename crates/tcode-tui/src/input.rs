@@ -225,7 +225,9 @@ impl App {
                 }
                 if let Some(selection) = self.selection.take() {
                     if selection.anchor != selection.focus {
-                        if let Some(text) = selected_text(&self.screen_rows, area, selection) {
+                        if let Some(text) =
+                            selected_text(&self.screen_rows, &self.screen_copy, area, selection)
+                        {
                             self.pending_copy = Some(text);
                         }
                     }

@@ -93,7 +93,7 @@ use catalog::{
     CatalogRefreshReason,
 };
 
-use markdown::{render_markdown, wrap_spans, MarkdownLine};
+use markdown::{render_markdown, wrap_spans, CopyMeta, MarkdownLine};
 use transcript_view::{
     render_viewport, BlockKey, CellChunkCache, CellSection, LayoutConfig, TailKind, TailPart,
     TailRemap, TailTarget, TranscriptScroll, TranscriptSequence,
@@ -250,6 +250,8 @@ struct PastedText {
 struct StoredLine {
     spans: Vec<Span<'static>>,
     bg: Option<Color>,
+    links: Vec<markdown::LineLink>,
+    copy: CopyMeta,
 }
 
 impl StoredLine {
@@ -257,6 +259,8 @@ impl StoredLine {
         Self {
             bg: style.bg,
             spans: vec![Span::styled(text.into(), style)],
+            links: Vec::new(),
+            copy: CopyMeta::default(),
         }
     }
 
@@ -264,11 +268,18 @@ impl StoredLine {
         Self {
             spans: Vec::new(),
             bg: None,
+            links: Vec::new(),
+            copy: CopyMeta::default(),
         }
     }
 
     fn spans(spans: Vec<Span<'static>>) -> Self {
-        Self { spans, bg: None }
+        Self {
+            spans,
+            bg: None,
+            links: Vec::new(),
+            copy: CopyMeta::default(),
+        }
     }
 
     fn from_markdown(line: MarkdownLine) -> Self {
@@ -278,7 +289,12 @@ impl StoredLine {
                 span.style = span.style.bg(bg);
             }
         }
-        Self { spans, bg: line.bg }
+        Self {
+            spans,
+            bg: line.bg,
+            links: line.links,
+            copy: line.copy,
+        }
     }
 
     fn dim(mut self) -> Self {
@@ -440,6 +456,7 @@ struct App {
     config_path: Option<PathBuf>,
     selection: Option<TextSelection>,
     screen_rows: Vec<String>,
+    screen_copy: Vec<CopyMeta>,
     transcript_area: Rect,
     /// Clickable rect of the `back to bottom` chip in the status line.
     follow_hint_area: Rect,
@@ -477,6 +494,8 @@ struct App {
     files_request: bool,
     live: String,
     live_reasoning: String,
+    live_markdown_cache: markdown::StreamingMarkdown,
+    live_reasoning_cache: markdown::StreamingMarkdown,
     palette: Option<Palette>,
     tasks_modal: Option<TasksModal>,
     stashed_drafts: Vec<StashedDraft>,
@@ -489,6 +508,7 @@ struct App {
     btw_seq: u64,
     btw_body_area: Rect,
     btw_screen_rows: Vec<String>,
+    btw_screen_copy: Vec<CopyMeta>,
     pending: Vec<TranscriptCell>,
     /// Loaded window of session history.
     history: HistoryWindow,
@@ -500,6 +520,8 @@ struct App {
     tail_hold: Option<TailHold>,
     live_tail_cache: Option<LiveTailCache>,
     live_revision: u64,
+    /// Terminal renders OSC 8 hyperlinks (resolved at TUI startup).
+    hyperlinks: bool,
     /// Streamed output arrived while the reader was scrolled away from the end.
     scroll_unseen: bool,
     /// Cells that receive a finalized live message, so the tail anchor can be
@@ -720,6 +742,7 @@ pub async fn run_tui(
     let initial_catalog = config.catalog.clone();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut app = App::new(handle, config);
+    app.hyperlinks = terminal::hyperlinks_supported();
     app.load_input_history(tcode_core::history::history_path(), &cwd);
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<AuthOutcome>();
     let (clipboard_tx, mut clipboard_rx) = mpsc::unbounded_channel::<ClipboardOutcome>();
@@ -925,6 +948,7 @@ impl App {
             config_path: config.config_path,
             selection: None,
             screen_rows: Vec::new(),
+            screen_copy: Vec::new(),
             transcript_area: Rect::new(0, 0, 0, 0),
             follow_hint_area: Rect::new(0, 0, 0, 0),
             follow_hint_pointer: None,
@@ -953,6 +977,8 @@ impl App {
             files_request: false,
             live: String::new(),
             live_reasoning: String::new(),
+            live_markdown_cache: markdown::StreamingMarkdown::new(),
+            live_reasoning_cache: markdown::StreamingMarkdown::new(),
             palette: None,
             tasks_modal: None,
             stashed_drafts: Vec::new(),
@@ -964,6 +990,7 @@ impl App {
             btw_seq: 0,
             btw_body_area: Rect::new(0, 0, 0, 0),
             btw_screen_rows: Vec::new(),
+            btw_screen_copy: Vec::new(),
             pending: Vec::new(),
             history: HistoryWindow::new(),
             live_cells: Vec::new(),
@@ -972,6 +999,7 @@ impl App {
             tail_hold: None,
             live_tail_cache: None,
             live_revision: 0,
+            hyperlinks: false,
             scroll_unseen: false,
             pending_live_commit: None,
             expanded_tools: false,

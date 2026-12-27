@@ -579,6 +579,7 @@ fn transcript_cell_lines_use_the_selected_edit_diff_style() {
         false,
         ToolVerbosity::Quiet,
         tcode_core::EditDiffStyle::Current,
+        false,
     ));
     let gutter = lines_text(&cell_lines(
         &cell,
@@ -586,6 +587,7 @@ fn transcript_cell_lines_use_the_selected_edit_diff_style() {
         false,
         ToolVerbosity::Quiet,
         tcode_core::EditDiffStyle::GutterBar,
+        false,
     ));
     assert!(current.contains("-old"), "{current}");
     assert!(gutter.contains("▌"), "{gutter}");

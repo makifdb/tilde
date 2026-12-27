@@ -1,6 +1,8 @@
 //! TUI tests: render.
 
 use super::*;
+use crate::markdown::LineLink;
+use ratatui::buffer::Buffer;
 
 #[test]
 fn git_status_parse_reads_branch_and_dirty_state() {
@@ -92,6 +94,7 @@ fn selection_text_respects_rows_and_columns() {
     let area = Rect::new(0, 0, 21, 2);
     let one = selected_text(
         &rows,
+        &[],
         area,
         TextSelection {
             anchor: (0, 0),
@@ -102,6 +105,7 @@ fn selection_text_respects_rows_and_columns() {
     assert_eq!(one, "hello");
     let multi = selected_text(
         &rows,
+        &[],
         area,
         TextSelection {
             anchor: (6, 0),
@@ -491,4 +495,79 @@ async fn submitting_prompt_returns_to_the_latest_output() {
         after.iter().any(|row| row.contains("next prompt")),
         "{after:?}"
     );
+}
+
+#[test]
+fn selection_copy_skips_code_frame_and_joins_wrapped_rows() {
+    let rows = vec![
+        "┌─ rust              ".to_string(),
+        "│ alpha be           ".to_string(),
+        "│ ta gamma           ".to_string(),
+        "└─                   ".to_string(),
+    ];
+    let copy = vec![
+        CopyMeta {
+            skip_row: true,
+            skip_cols: 0,
+            join_prev: false,
+        },
+        CopyMeta {
+            skip_row: false,
+            skip_cols: 2,
+            join_prev: false,
+        },
+        CopyMeta {
+            skip_row: false,
+            skip_cols: 2,
+            join_prev: true,
+        },
+        CopyMeta {
+            skip_row: true,
+            skip_cols: 0,
+            join_prev: false,
+        },
+    ];
+    let area = Rect::new(0, 0, 21, 4);
+    let text = selected_text(
+        &rows,
+        &copy,
+        area,
+        TextSelection {
+            anchor: (0, 0),
+            focus: (20, 3),
+        },
+    )
+    .unwrap();
+    assert_eq!(text, "alpha beta gamma");
+}
+
+#[test]
+fn mark_hyperlinks_wraps_link_cells_with_osc8() {
+    use ratatui::buffer::CellWidth;
+    let area = Rect::new(0, 0, 10, 1);
+    let mut buf = Buffer::empty(area);
+    buf.set_string(0, 0, "docs here", Style::default());
+    let links = vec![vec![
+        LineLink {
+            start: 0,
+            end: 4,
+            dest: "https://example.com".to_string(),
+        },
+        LineLink {
+            start: 5,
+            end: 9,
+            dest: "not a link".to_string(),
+        },
+    ]];
+    mark_hyperlinks(&mut buf, area, &links);
+    let first = buf[(0, 0)].symbol().to_string();
+    assert!(
+        first.starts_with("\x1b]8;;https://example.com\x1b\\"),
+        "first={first:?}"
+    );
+    assert!(first.ends_with("\x1b]8;;\x1b\\"), "first={first:?}");
+    assert!(first.contains('d'), "first={first:?}");
+    assert_eq!(buf[(0, 0)].cell_width(), 1);
+    assert_eq!(buf[(4, 0)].symbol(), " ");
+    assert_eq!(buf[(5, 0)].symbol(), "h");
 }

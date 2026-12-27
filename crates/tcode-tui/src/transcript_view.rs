@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use ratatui::text::Line;
 
+use crate::markdown::{CopyMeta, LineLink};
 use tcode_core::EditDiffStyle;
 
 use super::{cell_lines, line_plain, stored_line_view, StoredLine, ToolVerbosity, TranscriptCell};
@@ -36,6 +37,7 @@ pub(crate) struct LayoutConfig {
     pub verbosity: ToolVerbosity,
     pub show_reasoning: bool,
     pub edit_diff_style: EditDiffStyle,
+    pub hyperlinks: bool,
 }
 
 #[derive(Debug)]
@@ -231,6 +233,7 @@ impl CellChunkCache {
                 config.expanded,
                 config.verbosity,
                 config.edit_diff_style,
+                config.hyperlinks,
             );
             if lines.is_empty() {
                 continue;
@@ -1106,6 +1109,8 @@ impl<'a> TranscriptSequence<'a> {
     fn render_rows(&mut self, top: RowAnchor, height: usize, width: usize) -> RenderedRows {
         let mut lines = Vec::with_capacity(height);
         let mut rows = Vec::with_capacity(height);
+        let mut links = Vec::with_capacity(height);
+        let mut copy = Vec::with_capacity(height);
         let mut visible_cells: Vec<(usize, u64, u64)> = Vec::new();
         let mut cursor = Some(top);
         let mut current_key = None;
@@ -1131,6 +1136,8 @@ impl<'a> TranscriptSequence<'a> {
                     let blank = StoredLine::blank();
                     let view = stored_line_view(&blank, width);
                     rows.push(line_plain(&view, width));
+                    links.push(Vec::new());
+                    copy.push(CopyMeta::default());
                     lines.push(view);
                 }
                 RowKind::Line(index) => {
@@ -1146,6 +1153,8 @@ impl<'a> TranscriptSequence<'a> {
                     };
                     let view = stored_line_view(stored, width);
                     rows.push(line_plain(&view, width));
+                    links.push(stored.links.clone());
+                    copy.push(stored.copy);
                     lines.push(view);
                 }
             }
@@ -1153,13 +1162,15 @@ impl<'a> TranscriptSequence<'a> {
             cursor = self.next_row(pos);
         }
         let reached_end = cursor.is_none();
-        (lines, rows, reached_end, visible_cells)
+        (lines, rows, links, copy, reached_end, visible_cells)
     }
 }
 
 type RenderedRows = (
     Vec<Line<'static>>,
     Vec<String>,
+    Vec<Vec<LineLink>>,
+    Vec<CopyMeta>,
     bool,
     Vec<(usize, u64, u64)>,
 );
@@ -1167,6 +1178,8 @@ type RenderedRows = (
 pub(crate) struct RenderedTranscript {
     pub lines: Vec<Line<'static>>,
     pub rows: Vec<String>,
+    pub links: Vec<Vec<LineLink>>,
+    pub copy: Vec<CopyMeta>,
     pub near_top: bool,
     pub visible_cell_ranges: Vec<(usize, u64, u64)>,
 }
@@ -1182,11 +1195,13 @@ fn render_latest(
         return RenderedTranscript {
             lines: Vec::new(),
             rows: Vec::new(),
+            links: Vec::new(),
+            copy: Vec::new(),
             near_top: true,
             visible_cell_ranges: Vec::new(),
         };
     };
-    let (lines, rows, _, visible_cell_ranges) = seq.render_rows(latest, height, width);
+    let (lines, rows, links, copy, _, visible_cell_ranges) = seq.render_rows(latest, height, width);
     let short = rows.len() < height;
     scroll.pos = ScrollPos::Latest;
     scroll.last_top = Some(latest);
@@ -1194,6 +1209,8 @@ fn render_latest(
     RenderedTranscript {
         lines,
         rows,
+        links,
+        copy,
         near_top: short,
         visible_cell_ranges,
     }
@@ -1214,6 +1231,8 @@ pub(crate) fn render_viewport(
         return RenderedTranscript {
             lines: Vec::new(),
             rows: Vec::new(),
+            links: Vec::new(),
+            copy: Vec::new(),
             near_top: true,
             visible_cell_ranges: Vec::new(),
         };
@@ -1257,6 +1276,8 @@ pub(crate) fn render_viewport(
                     return RenderedTranscript {
                         lines: Vec::new(),
                         rows: Vec::new(),
+                        links: Vec::new(),
+                        copy: Vec::new(),
                         near_top: false,
                         visible_cell_ranges: Vec::new(),
                     };
@@ -1310,7 +1331,8 @@ pub(crate) fn render_viewport(
     let Some(top) = top else {
         return render_latest(seq, scroll, height, width);
     };
-    let (lines, rows, reached_end, visible_cell_ranges) = seq.render_rows(top, height, width);
+    let (lines, rows, links, copy, reached_end, visible_cell_ranges) =
+        seq.render_rows(top, height, width);
     if reached_end && (rows.len() < height || scrolled_down) {
         // Scrolled down into the last screen, or the anchor is invalid after
         // a resize/content shrink: bottom-align and follow latest output.
@@ -1323,6 +1345,8 @@ pub(crate) fn render_viewport(
     RenderedTranscript {
         lines,
         rows,
+        links,
+        copy,
         near_top,
         visible_cell_ranges,
     }
@@ -1383,6 +1407,7 @@ mod tests {
             verbosity: ToolVerbosity::Quiet,
             show_reasoning,
             edit_diff_style: EditDiffStyle::Current,
+            hyperlinks: false,
         }
     }
 
@@ -1422,6 +1447,7 @@ mod tests {
                             verbosity,
                             show_reasoning,
                             edit_diff_style: EditDiffStyle::Current,
+                            hyperlinks: false,
                         };
                         let expected_stored =
                             transcript_lines(&cells, width, expanded, verbosity, show_reasoning);

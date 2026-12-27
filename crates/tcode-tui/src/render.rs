@@ -2,6 +2,10 @@
 
 use super::*;
 
+use crate::markdown::LineLink;
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
+use std::num::NonZeroU16;
+
 /// Task strip rows allowed for a screen of `height` rows: capped at three and
 /// shrinking on short terminals so the strip never crowds the transcript.
 pub(crate) fn task_strip_row_budget(height: u16) -> usize {
@@ -321,6 +325,7 @@ pub(crate) fn line_plain(line: &Line<'_>, width: usize) -> String {
 
 pub(crate) fn selected_text(
     rows: &[String],
+    copy: &[CopyMeta],
     area: Rect,
     selection: TextSelection,
 ) -> Option<String> {
@@ -346,30 +351,81 @@ pub(crate) fn selected_text(
         return None;
     }
     let mut out = String::new();
+    let mut pushed_any = false;
     for row in start.1..=end.1 {
-        let Some(line) = rows.get(row.saturating_sub(area.y) as usize) else {
+        let index = row.saturating_sub(area.y) as usize;
+        let Some(line) = rows.get(index) else {
             continue;
         };
+        let meta = copy.get(index).copied().unwrap_or_default();
+        if meta.skip_row {
+            continue;
+        }
         let from = if row == start.1 { start.0 - area.x } else { 0 };
         let to = if row == end.1 {
             end.0 - area.x + 1
         } else {
             area.width
         };
+        let from = from.max(meta.skip_cols.min(area.width as usize) as u16);
+        if from >= to {
+            continue;
+        }
         let mut segment = slice_cells(line, from as usize, to as usize);
         while segment.ends_with(' ') {
             segment.pop();
         }
-        out.push_str(&segment);
-        if row < end.1 {
+        if pushed_any && !meta.join_prev {
             out.push('\n');
         }
+        out.push_str(&segment);
+        pushed_any = true;
     }
     let text = out.trim_end().to_string();
     if text.is_empty() {
         None
     } else {
         Some(text)
+    }
+}
+
+/// Wraps linked cells in OSC 8 hyperlinks after layout, so escape bytes never
+/// participate in width measurement or selection columns.
+pub(crate) fn mark_hyperlinks(buf: &mut Buffer, area: Rect, lines: &[Vec<LineLink>]) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    for (row, links) in lines.iter().enumerate().take(area.height as usize) {
+        if links.is_empty() {
+            continue;
+        }
+        let y = area.y + row as u16;
+        for link in links {
+            if !markdown::is_clickable_link(&link.dest) {
+                continue;
+            }
+            let end = link.end.min(area.width as usize);
+            let start = link.start.min(end);
+            let destination = link.dest.trim().replace(' ', "%20");
+            let mut column = start;
+            while column < end {
+                let x = area.x + column as u16;
+                let Some(cell) = buf.cell_mut((x, y)) else {
+                    break;
+                };
+                if cell.diff_option == CellDiffOption::Skip {
+                    column += 1;
+                    continue;
+                }
+                let width = cell.cell_width().max(1);
+                let symbol = format!("\x1b]8;;{destination}\x1b\\{}\x1b]8;;\x1b\\", cell.symbol());
+                cell.set_symbol(&symbol)
+                    .set_diff_option(CellDiffOption::ForcedWidth(
+                        NonZeroU16::new(width).unwrap_or(NonZeroU16::MIN),
+                    ));
+                column += width as usize;
+            }
+        }
     }
 }
 
@@ -670,6 +726,7 @@ impl App {
                 verbosity: self.tool_verbosity,
                 show_reasoning: self.show_reasoning,
                 edit_diff_style: self.edit_diff_style,
+                hyperlinks: self.hyperlinks,
             };
             let tail = self.transcript_tail_parts(width);
             let live_part = tail
@@ -724,8 +781,12 @@ impl App {
             let near_top = viewport.near_top;
             let visible_cell_ranges = viewport.visible_cell_ranges;
             self.screen_rows = viewport.rows;
+            self.screen_copy = viewport.copy;
             self.transcript_area = transcript_area;
             frame.render_widget(Paragraph::new(Text::from(viewport.lines)), transcript_area);
+            if self.hyperlinks {
+                mark_hyperlinks(frame.buffer_mut(), transcript_area, &viewport.links);
+            }
             let placeholder_visible = visible_cell_ranges
                 .iter()
                 .any(|(stream, _, _)| *stream == 1);
@@ -816,6 +877,7 @@ impl App {
                 let (
                     body_area,
                     screen_rows,
+                    screen_copy,
                     modal_near_top,
                     modal_placeholder_visible,
                     budget_changed,
@@ -828,11 +890,13 @@ impl App {
                     verbosity,
                     show_reasoning,
                     edit_diff_style,
+                    self.hyperlinks,
                 );
                 near_top = modal_near_top;
                 placeholder_visible = modal_placeholder_visible;
                 self.btw_body_area = body_area;
                 self.btw_screen_rows = screen_rows;
+                self.btw_screen_copy = screen_copy;
                 paint_selection(frame, body_area, selection);
                 if budget_changed {
                     self.dirty = true;
