@@ -571,3 +571,31 @@ fn mark_hyperlinks_wraps_link_cells_with_osc8() {
     assert_eq!(buf[(4, 0)].symbol(), " ");
     assert_eq!(buf[(5, 0)].symbol(), "h");
 }
+
+#[tokio::test]
+async fn todo_strip_aligns_with_status_chip_and_composer_left_edge() {
+    let mut app = offline_test_app().await;
+    app.todos = vec![TodoItem {
+        id: 1,
+        text: "step".to_string(),
+        status: TodoStatus::Done,
+        evidence: None,
+        waiting_on: None,
+    }];
+    let screen = render_screen(&mut app, 80, 20);
+    let todo_row = screen
+        .iter()
+        .find(|row| row.contains("Todos 1/1 complete"))
+        .expect("todo strip row");
+    assert!(todo_row.starts_with("Todos 1/1 complete"), "{todo_row:?}");
+    let status_row = screen
+        .iter()
+        .find(|row| row.contains("mock-model"))
+        .expect("status row");
+    assert!(status_row.starts_with(" mock-model"), "{status_row:?}");
+    let composer_row = screen
+        .iter()
+        .find(|row| row.contains('\u{250c}'))
+        .expect("composer frame row");
+    assert!(composer_row.starts_with('\u{250c}'), "{composer_row:?}");
+}

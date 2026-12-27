@@ -75,7 +75,7 @@ pub(crate) fn todo_strip_lines(
         _ => format!("Todos {done}/{total} complete"),
     };
     let mut lines = vec![Line::from(Span::styled(
-        clip_line(&format!(" {header}"), inner),
+        clip_line(header.as_str(), inner),
         theme::accent(),
     ))];
     if expanded {
