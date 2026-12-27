@@ -24,7 +24,6 @@ use tcode_providers::{
     RecordingProvider,
 };
 use tcode_tools::{
-    default_registry_with_sandbox_search_jobs,
     jobs::JobManager,
     mcp::{list_mcp_trust, trust_mcp_config},
     sandbox,

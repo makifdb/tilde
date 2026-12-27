@@ -196,10 +196,14 @@ pub(crate) async fn build_setup(
         interrupt_on_steer: loaded_config.interrupt_on_steer().unwrap_or(false),
     };
     let sandbox_for_children = sandbox.clone();
-    let mut tools = default_registry_with_sandbox_search_jobs(
+    let web = Arc::new(tcode_tools::WebService::from_config(
+        &loaded_config.web_config(),
+    ));
+    let mut tools = tcode_tools::default_registry_with_sandbox_search_jobs_web(
         sandbox,
         args.retrieval,
         Some(job_manager.clone()),
+        web.clone(),
     );
     if has_lsp {
         tools.register(tcode_tools::diagnostics::DiagnosticsTool);
@@ -218,6 +222,7 @@ pub(crate) async fn build_setup(
         &job_manager,
         &sandbox_for_children,
         cwd,
+        &web,
     );
     if let Some(path) = &args.mcp_config {
         let count = tcode_tools::mcp::register_mcp_servers_trusted(
@@ -366,6 +371,7 @@ fn register_subagent_tools(
     job_manager: &Arc<JobManager>,
     sandbox: &Option<sandbox::Sandbox>,
     cwd: &std::path::Path,
+    web: &Arc<tcode_tools::WebService>,
 ) {
     if args.no_subagent {
         return;
@@ -376,11 +382,13 @@ fn register_subagent_tools(
     let shell = ShellConfig {
         sandbox: sandbox.clone(),
         jobs: Some(job_manager.clone()),
+        web: Some(web.clone()),
     };
     tools.register(
         TaskTool::new(provider.clone(), config.clone(), args.retrieval)
             .with_permits(permits.clone())
-            .with_manager(manager.clone()),
+            .with_manager(manager.clone())
+            .with_shell(shell.clone()),
     );
     tools.register(
         TaskTool::worker(provider.clone(), config.clone(), args.retrieval)

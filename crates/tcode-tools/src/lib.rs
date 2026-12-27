@@ -28,6 +28,8 @@ use sandbox::Sandbox;
 use std::sync::Arc;
 use tcode_core::ToolRegistry;
 
+pub use web::WebService;
+
 pub fn default_registry() -> ToolRegistry {
     default_registry_with_sandbox_and_search(None, false)
 }
@@ -35,6 +37,10 @@ pub fn default_registry() -> ToolRegistry {
 /// Tools available to a read-only explorer subagent. No mutation, shell,
 /// todo, or nested task tools.
 pub fn read_only_registry(search: bool) -> ToolRegistry {
+    read_only_registry_with_web(search, None)
+}
+
+pub fn read_only_registry_with_web(search: bool, web: Option<Arc<WebService>>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(read::ReadTool);
     registry.register(glob::GlobTool);
@@ -44,10 +50,15 @@ pub fn read_only_registry(search: bool) -> ToolRegistry {
     if search {
         registry.register(search::SearchTool::default());
     }
-    registry.register(web::WebSearchTool::new());
-    registry.register(web::WebFetchTool::new());
+    register_web_tools(&mut registry, web);
     tool_search::register_tool_search_if_needed(&mut registry);
     registry
+}
+
+fn register_web_tools(registry: &mut ToolRegistry, web: Option<Arc<WebService>>) {
+    let web = web.unwrap_or_else(|| Arc::new(WebService::new()));
+    registry.register(web::WebSearchTool::with_service(web.clone()));
+    registry.register(web::WebFetchTool::with_service(web));
 }
 
 /// Tools available to a write-capable worker subagent: the read-only set plus
@@ -63,7 +74,16 @@ pub fn worker_registry_with_shell(
     sandbox: Option<Sandbox>,
     jobs: Option<Arc<JobManager>>,
 ) -> ToolRegistry {
-    let mut registry = read_only_registry(search);
+    worker_registry_with_shell_web(search, sandbox, jobs, None)
+}
+
+pub fn worker_registry_with_shell_web(
+    search: bool,
+    sandbox: Option<Sandbox>,
+    jobs: Option<Arc<JobManager>>,
+    web: Option<Arc<WebService>>,
+) -> ToolRegistry {
+    let mut registry = read_only_registry_with_web(search, web);
     registry.register(write::WriteTool);
     registry.register(edit::EditTool);
     if let Some(jobs) = jobs {
@@ -87,6 +107,20 @@ pub fn default_registry_with_sandbox_search_jobs(
     search: bool,
     jobs: Option<Arc<JobManager>>,
 ) -> ToolRegistry {
+    default_registry_with_sandbox_search_jobs_web(
+        sandbox,
+        search,
+        jobs,
+        Arc::new(WebService::new()),
+    )
+}
+
+pub fn default_registry_with_sandbox_search_jobs_web(
+    sandbox: Option<Sandbox>,
+    search: bool,
+    jobs: Option<Arc<JobManager>>,
+    web: Arc<WebService>,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(read::ReadTool);
     registry.register(glob::GlobTool);
@@ -106,8 +140,7 @@ pub fn default_registry_with_sandbox_search_jobs(
     if search {
         registry.register(search::SearchTool::default());
     }
-    registry.register(web::WebSearchTool::new());
-    registry.register(web::WebFetchTool::new());
+    register_web_tools(&mut registry, Some(web));
     if let Some(jobs) = jobs {
         registry.register(JobTool::new(jobs));
     }

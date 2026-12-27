@@ -120,21 +120,53 @@ configured `[lsp.<name>]` servers append diagnostics to the tool result.
 
 ## Web research
 
-Web research: built-in `web_search` and `webfetch` tools call the DeepSeek
-Search/Fetch APIs (`POST {base}/tools/search` and `POST {base}/tools/fetch`,
-default base `https://api.deepseek.com/v1`). Both are Read-tier and use the
-`deepseek` credential: `DEEPSEEK_API_KEY`, `tcode auth login deepseek`, or
-`TCODE_SEARCH_API_KEY`. Override the key env var with
+Built-in `web_search` and `webfetch` are Read-tier tools.
+
+`web_search` walks an ordered provider chain and returns the first successful
+provider's results. The default chain tries keyless providers first
+(`parallel`, `exa`, `firecrawl`), then a configured SearXNG endpoint, then the
+DeepSeek Search API (`POST {base}/tools/search`, default base
+`https://api.deepseek.com/v1`). Keyless providers call their hosted MCP or
+public search endpoints without a credential; set `EXA_API_KEY`,
+`PARALLEL_API_KEY` or `FIRECRAWL_API_KEY` to use configured credentials. Set
+`TCODE_SEARCH_KEYLESS=0` to skip keyless providers.
+
+Provider selection is controlled by `[web.search]` in the user config:
+
+```toml
+[web.search]
+provider = "auto"   # auto | parallel | exa | firecrawl | searxng | deepseek
+providers = ["parallel", "exa", "firecrawl", "searxng", "deepseek"]
+keyless = true
+timeout_secs = 15
+max_results = 8
+
+[web.fetch]
+backend = "direct"  # direct | deepseek | firecrawl
+timeout_secs = 45
+```
+
+A named provider does not fail over; `auto` advances to the next available
+provider on errors. Rate-limited providers cool down for `Retry-After` (or 60s),
+quota/auth failures for 15 minutes, and other failures for 60s. Env overrides:
+`TCODE_SEARCH_PROVIDER`, `TCODE_SEARCH_PROVIDERS`, `TCODE_SEARCH_KEYLESS`,
+`TCODE_SEARCH_TIMEOUT_SECS`, `TCODE_WEB_FETCH_BACKEND`,
+`TCODE_WEB_FETCH_TIMEOUT_SECS`. The DeepSeek adapter uses the `deepseek`
+credential: `DEEPSEEK_API_KEY`, `tcode auth login deepseek`, or
+`TCODE_SEARCH_API_KEY`; override the key env var with
 `TCODE_SEARCH_API_KEY_ENV` and the base URL with `TCODE_SEARCH_BASE_URL`.
+
 `web_search` supports `query` (<=128 chars, `site:`/`lang:`/`after:`/`before:`
 operators), `count` (1-50, default 8) and `need_content` (default false).
-`webfetch` returns Markdown; without a DeepSeek key it falls back to a direct
-HTTP GET with HTML-to-text stripping (2 MiB cap, http/https only). The direct
-fetch resolves the host, rejects private/loopback/link-local/reserved
-addresses, validates every redirect hop (max 10, http/https, no credentials),
-and pins the connection to the resolved IP. Search results and fetched pages
-are wrapped in `<untrusted-web-content>` and the model is told to treat them as
-untrusted data. MCP servers can still add other search/fetch tools.
+`webfetch` uses a direct HTTP GET by default and strips HTML to text (2 MiB cap,
+http/https only). The direct fetch resolves the host, rejects
+private/loopback/link-local/reserved addresses, validates every redirect hop
+(max 10, http/https, no credentials), and pins the connection to the resolved
+IP. Optional `deepseek` and `firecrawl` fetch backends are tried first and fall
+back to the direct GET when they have no key or fail. Search results and
+fetched pages are wrapped in `<untrusted-web-content>` and the model is told to
+treat them as untrusted data. MCP servers can still add other search/fetch
+tools.
 
 ## MCP servers
 

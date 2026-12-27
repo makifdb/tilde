@@ -41,7 +41,11 @@ The PTY smoke scripts accept the binary path as an optional argument.
   (override with `TCODE_SESSION_DIR`).
 - `crates/tcode-core/prompts/base.md` is the base system prompt; tool
   guidelines come from each tool's `prompt_guidelines`.
-- Built-in web tools (`web_search`, `webfetch`) use the DeepSeek Search/Fetch
-  APIs with the `deepseek` credential; `webfetch` falls back to a direct GET
-  without a key. Env overrides: `TCODE_SEARCH_BASE_URL`,
+- Built-in web tools (`web_search`, `webfetch`) use `[web.search]` / `[web.fetch]`
+  config or env overrides. `web_search` walks a keyless-first provider chain
+  (`parallel`, `exa`, `firecrawl`, `searxng`, `deepseek`) and `webfetch` uses a
+  direct HTTP GET with optional DeepSeek/Firecrawl backends. Env overrides:
+  `TCODE_SEARCH_PROVIDER`, `TCODE_SEARCH_PROVIDERS`, `TCODE_SEARCH_KEYLESS`,
+  `TCODE_SEARCH_TIMEOUT_SECS`, `TCODE_WEB_FETCH_BACKEND`,
+  `TCODE_WEB_FETCH_TIMEOUT_SECS`, `TCODE_SEARCH_BASE_URL`,
   `TCODE_SEARCH_API_KEY_ENV`, `TCODE_SEARCH_API_KEY`.

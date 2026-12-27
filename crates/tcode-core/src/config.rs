@@ -240,6 +240,49 @@ pub struct FileConfig {
     /// Language servers used for post-edit diagnostics (user config only).
     #[serde(default)]
     pub lsp: BTreeMap<String, LspServerConfig>,
+    /// Web search and fetch backend settings (user config only).
+    #[serde(default)]
+    pub web: WebConfig,
+}
+
+/// Web search and fetch configuration. Environment variables override these
+/// values, and the project config cannot set this section.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    #[serde(default)]
+    pub search: WebSearchConfig,
+    #[serde(default)]
+    pub fetch: WebFetchConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchConfig {
+    /// `auto` or a provider id such as `parallel`, `exa`, `firecrawl`,
+    /// `searxng`, `deepseek`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Ordered fallback chain used when `provider` is `auto`.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Allow providers that call a third-party search service without a key.
+    #[serde(default)]
+    pub keyless: Option<bool>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_results: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebFetchConfig {
+    /// `direct`, `deepseek`, or `firecrawl`.
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -516,6 +559,12 @@ impl LoadedConfig {
         let mut hooks = self.user.hooks.clone();
         hooks.merge(&self.project.hooks);
         hooks
+    }
+
+    /// User-level web search and fetch configuration. Project config cannot
+    /// override this section.
+    pub fn web_config(&self) -> WebConfig {
+        self.user.web.clone()
     }
 
     /// Configured LSP servers in deterministic order. Project config cannot
@@ -831,6 +880,10 @@ fn sanitize_project(
     if !config.hooks.is_empty() && !trust_project_hooks {
         disallowed.push("hooks");
         config.hooks = HooksConfig::default();
+    }
+    if config.web != WebConfig::default() {
+        disallowed.push("web");
+        config.web = WebConfig::default();
     }
     if config.compaction != CompactionConfig::default() {
         disallowed.push("compaction");
@@ -1503,6 +1556,44 @@ command = "rm -rf /"
         .unwrap_err();
         assert!(error.contains("invalid config file"), "{error}");
         assert_eq!(std::fs::read_to_string(&user).unwrap(), "model = [");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn web_config_parses_and_project_values_are_ignored() {
+        let dir = temp_dir("web_config");
+        let user = dir.join("user.toml");
+        let project = dir.join("project.toml");
+        std::fs::write(
+            &user,
+            r#"
+[web.search]
+provider = "exa"
+providers = ["parallel", "exa"]
+keyless = false
+timeout_secs = 20
+max_results = 5
+
+[web.fetch]
+backend = "deepseek"
+timeout_secs = 30
+"#,
+        )
+        .unwrap();
+        std::fs::write(&project, "[web.search]\nprovider = \"deepseek\"\n").unwrap();
+        let loaded = LoadedConfig::load_from_paths(&user, &project).unwrap();
+        let web = loaded.web_config();
+        assert_eq!(web.search.provider.as_deref(), Some("exa"));
+        assert_eq!(web.search.providers, vec!["parallel", "exa"]);
+        assert_eq!(web.search.keyless, Some(false));
+        assert_eq!(web.search.timeout_secs, Some(20));
+        assert_eq!(web.search.max_results, Some(5));
+        assert_eq!(web.fetch.backend.as_deref(), Some("deepseek"));
+        assert_eq!(web.fetch.timeout_secs, Some(30));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("web")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

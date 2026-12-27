@@ -437,7 +437,9 @@ fn goal_test_setup(provider: Arc<dyn Provider>, dir: &Path) -> RunSetup {
         provider,
         provider_kind: "mock".to_string(),
         config: AgentConfig::default(),
-        tools: Arc::new(default_registry_with_sandbox_search_jobs(None, false, None)),
+        tools: Arc::new(tcode_tools::default_registry_with_sandbox_search_jobs(
+            None, false, None,
+        )),
         approver: Arc::new(ApprovalPolicy::AllowAll),
         tool_context: ToolContext::new(dir, &[]).unwrap(),
         session: None,

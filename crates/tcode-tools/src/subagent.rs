@@ -87,12 +87,14 @@ impl SubagentRole {
     }
 
     fn registry_with_shell(self, search: bool, shell: Option<&ShellConfig>) -> Arc<ToolRegistry> {
+        let web = shell.and_then(|shell| shell.web.clone());
         Arc::new(match self {
-            Self::Explorer => crate::read_only_registry(search),
-            Self::Worker => crate::worker_registry_with_shell(
+            Self::Explorer => crate::read_only_registry_with_web(search, web),
+            Self::Worker => crate::worker_registry_with_shell_web(
                 search,
                 shell.and_then(|shell| shell.sandbox.clone()),
                 shell.and_then(|shell| shell.jobs.clone()),
+                web,
             ),
         })
     }
@@ -102,6 +104,7 @@ impl SubagentRole {
 pub struct ShellConfig {
     pub sandbox: Option<Sandbox>,
     pub jobs: Option<Arc<JobManager>>,
+    pub web: Option<Arc<crate::WebService>>,
 }
 
 #[derive(Debug, Deserialize)]

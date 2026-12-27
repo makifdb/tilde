@@ -45,8 +45,8 @@ pub use catalog::{
 pub use config::{
     compact_reserve_tokens, compact_threshold_tokens, critical_compact_threshold_tokens,
     save_user_selection, AgentConfig, CatalogConfig, EditDiffStyle, FileConfig, LoadedConfig,
-    SelectionUpdate, ToggleUpdate, VariantUpdate, CATALOG_DEFAULT_TTL_SECS, CATALOG_DEFAULT_URL,
-    RECENT_MODELS_MAX,
+    SelectionUpdate, ToggleUpdate, VariantUpdate, WebConfig, WebFetchConfig, WebSearchConfig,
+    CATALOG_DEFAULT_TTL_SECS, CATALOG_DEFAULT_URL, RECENT_MODELS_MAX,
 };
 pub use context::ProjectContext;
 pub use diagnostics::{diagnostics_for, format_diagnostics, Diagnostic, LspServerConfig};
