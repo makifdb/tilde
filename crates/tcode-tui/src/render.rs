@@ -65,6 +65,11 @@ pub(crate) fn todo_strip_lines(
         .iter()
         .find(|item| item.status == TodoStatus::InProgress)
         .or_else(|| todos.iter().find(|item| item.status == TodoStatus::Pending));
+    // A finished checklist adds no live context; the status bar keeps the
+    // count, and `/todos` or the transcript tool card still show the list.
+    if current.is_none() && !expanded {
+        return Vec::new();
+    }
     let header = match current {
         Some(item) if !expanded => format!(
             "Todos {done}/{total} · {} {}. {}",

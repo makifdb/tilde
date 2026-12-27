@@ -578,16 +578,19 @@ async fn todo_strip_aligns_with_status_chip_and_composer_left_edge() {
     app.todos = vec![TodoItem {
         id: 1,
         text: "step".to_string(),
-        status: TodoStatus::Done,
+        status: TodoStatus::Pending,
         evidence: None,
         waiting_on: None,
     }];
     let screen = render_screen(&mut app, 80, 20);
     let todo_row = screen
         .iter()
-        .find(|row| row.contains("Todos 1/1 complete"))
+        .find(|row| row.contains("Todos 0/1"))
         .expect("todo strip row");
-    assert!(todo_row.starts_with("Todos 1/1 complete"), "{todo_row:?}");
+    assert!(
+        todo_row.starts_with("Todos 0/1 · [ ] 1. step"),
+        "{todo_row:?}"
+    );
     let status_row = screen
         .iter()
         .find(|row| row.contains("mock-model"))

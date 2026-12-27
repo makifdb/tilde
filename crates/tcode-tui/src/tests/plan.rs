@@ -289,3 +289,30 @@ fn todo_strip_shows_progress_and_items() {
         .iter()
         .any(|line| line.contains("[~] 2. active step")));
 }
+
+#[test]
+fn completed_todo_strip_hides_collapsed_but_shows_expanded() {
+    let todos = vec![TodoItem {
+        id: 1,
+        text: "done step".to_string(),
+        status: TodoStatus::Done,
+        evidence: None,
+        waiting_on: None,
+    }];
+    assert!(todo_strip_lines(&todos, 80, false).is_empty());
+    assert!(!todo_strip_lines(&todos, 80, true).is_empty());
+
+    let pending = vec![TodoItem {
+        id: 1,
+        text: "open step".to_string(),
+        status: TodoStatus::Pending,
+        evidence: None,
+        waiting_on: None,
+    }];
+    let lines = todo_strip_lines(&pending, 80, false);
+    assert!(!lines.is_empty());
+    assert!(lines[0]
+        .spans
+        .iter()
+        .any(|span| span.content.contains("Todos 0/1 · [ ] 1. open step")));
+}
