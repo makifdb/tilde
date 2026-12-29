@@ -177,6 +177,36 @@ fn remote_catalog_base_url(
         .map(|status| status.spec.default_base_url.to_string())
 }
 
+/// Credentials for the account-scoped Fireworks serverless catalog, when the
+/// provider is active or has a credential. Failures are ignored: the catalog
+/// must never block a run that can still use the credential environment.
+fn fireworks_catalog_config(
+    settings: &ProviderSettings,
+    statuses: &[tcode_providers::ProviderStatus],
+    auth_mode: AuthStoreMode,
+    api_key_helper: Option<&str>,
+) -> Option<tcode_core::FireworksCatalogConfig> {
+    let authenticated = statuses
+        .iter()
+        .any(|status| status.spec.id == "fireworks" && status.is_authenticated());
+    if !authenticated {
+        return None;
+    }
+    let env_var = if settings.kind == "fireworks" {
+        settings.api_key_env.as_str()
+    } else {
+        tcode_providers::auth::auth_spec("fireworks")
+            .map(|spec| spec.env_var)
+            .unwrap_or("FIREWORKS_API_KEY")
+    };
+    match tcode_core::resolve_api_key_configured("fireworks", env_var, auth_mode, api_key_helper) {
+        Ok(Some(resolved)) if !resolved.key.trim().is_empty() => {
+            Some(tcode_core::FireworksCatalogConfig::new(resolved.key))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_catalog_options(
     args: &Args,
     config: &LoadedConfig,
@@ -216,12 +246,14 @@ pub(crate) fn resolve_catalog_options(
     )
     .unwrap_or_default();
     let remote_base_url = |provider| remote_catalog_base_url(provider, settings, &statuses);
+    let fireworks = fireworks_catalog_config(settings, &statuses, auth_mode, api_key_helper);
     Ok(CatalogOptions {
         models_dev_url,
         openrouter_base_url: remote_base_url("openrouter"),
         opengateway_base_url: remote_base_url("opengateway"),
         flyrouter_base_url: remote_base_url("flyrouter"),
         opencode_base_url: remote_base_url("opencode"),
+        fireworks,
         ttl_secs,
         offline,
         cache_path: default_catalog_cache_path(),
@@ -274,6 +306,18 @@ pub(crate) fn provider_settings(
             Ok(ProviderSettings {
                 kind: provider.to_string(),
                 model: model.to_string(),
+                variant,
+                base_url,
+                api_key_env,
+            })
+        }
+        "fireworks" => {
+            let (base_url, api_key_env) = provider_defaults(args, "fireworks");
+            Ok(ProviderSettings {
+                kind: "fireworks".to_string(),
+                model: model
+                    .unwrap_or(tcode_providers::fireworks::DEFAULT_MODEL)
+                    .to_string(),
                 variant,
                 base_url,
                 api_key_env,
@@ -392,7 +436,7 @@ pub(crate) fn build_provider(
         match settings.kind.as_str() {
             "mock" => Arc::new(MockProvider::new(MOCK_RESPONSE)),
             "openai" | "deepseek" | "openrouter" | "opengateway" | "flyrouter" | "opencode"
-            | "anthropic" | "gemini" | "openai-responses" => {
+            | "fireworks" | "anthropic" | "gemini" | "openai-responses" => {
                 match resolve_api_key_configured(
                     &settings.kind,
                     &settings.api_key_env,

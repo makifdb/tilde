@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use tcode_core::auth::{auth_file_path, AuthStoreMode, CredentialStore, DEFAULT_ACCOUNT};
 use tcode_providers::auth::{
-    auth_spec, open_browser, provider_statuses_configured, verify_api_key, AuthSource,
+    auth_spec, open_browser, provider_statuses_configured, verify_api_key, verify_url, AuthSource,
     ProviderAuthSpec, ProviderStatus, VerifyOutcome, PROVIDER_AUTH_SPECS,
 };
 
@@ -30,7 +30,7 @@ pub(crate) enum AuthCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct LoginArgs {
-    /// Provider: deepseek | openai | openrouter | opengateway | flyrouter | opencode | ... (prompts when omitted)
+    /// Provider: deepseek | openai | openrouter | opengateway | flyrouter | opencode | fireworks | ... (prompts when omitted)
     provider: Option<String>,
     /// Read the API key from stdin instead of prompting
     #[arg(long)]
@@ -237,6 +237,7 @@ fn next_command(spec: &ProviderAuthSpec) -> String {
         "opengateway" => "tcode --provider opengateway --model <creator/model>".to_string(),
         "flyrouter" => "tcode --provider flyrouter --model <model>".to_string(),
         "opencode" => "tcode --provider opencode --model <model | go/model>".to_string(),
+        "fireworks" => "tcode --provider fireworks --model auto".to_string(),
         other => format!("tcode --provider {other}"),
     }
 }
@@ -397,11 +398,8 @@ async fn login(args: LoginArgs, mode: AuthStoreMode, helper: Option<&str>) -> Re
         }
         match verify_api_key(spec, &base_url, &key).await {
             VerifyOutcome::Verified { status } => {
-                println!(
-                    "✓ Verified with GET {}{} (HTTP {status})",
-                    base_url.trim_end_matches('/'),
-                    spec.verify_path
-                );
+                let verified_url = verify_url(spec, &base_url).unwrap_or_else(|_| base_url.clone());
+                println!("✓ Verified with GET {verified_url} (HTTP {status})");
                 break key;
             }
             VerifyOutcome::Rejected { status, message } => {

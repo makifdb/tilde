@@ -84,6 +84,15 @@ pub const PROVIDER_AUTH_SPECS: &[ProviderAuthSpec] = &[
         verify_path: "/v1/models",
     },
     ProviderAuthSpec {
+        id: crate::fireworks::PROVIDER_ID,
+        display_name: "Fireworks",
+        env_var: crate::fireworks::ENV_VAR,
+        default_base_url: crate::fireworks::DEFAULT_BASE_URL,
+        key_url: "https://nexus.fireworks.ai/settings/api-keys",
+        // Verification calls the gateway's identity endpoint at its origin.
+        verify_path: "/verifyApiKey",
+    },
+    ProviderAuthSpec {
         id: "anthropic",
         display_name: "Anthropic",
         env_var: "ANTHROPIC_API_KEY",
@@ -140,6 +149,25 @@ fn error_message(body: &str, status: u16) -> String {
     truncate_chars(trimmed, 200)
 }
 
+/// URL used for the cheap authenticated GET that verifies a key.
+pub fn verify_url(spec: &ProviderAuthSpec, base_url: &str) -> Result<String, String> {
+    if spec.id == crate::fireworks::PROVIDER_ID {
+        // The Fireworks key identity endpoint lives at the gateway origin, not
+        // under the inference base path.
+        let mut origin =
+            reqwest::Url::parse(base_url).map_err(|error| format!("invalid base URL: {error}"))?;
+        origin.set_path(spec.verify_path);
+        origin.set_query(None);
+        Ok(origin.to_string())
+    } else {
+        Ok(format!(
+            "{}{}",
+            base_url.trim_end_matches('/'),
+            spec.verify_path
+        ))
+    }
+}
+
 /// Best-effort verification of an API key against the provider's base URL.
 /// Only 401/403 is treated as a definitive rejection; network errors, timeouts
 /// and unexpected statuses return `Unverified` so callers can save with a
@@ -149,7 +177,10 @@ pub async fn verify_api_key(
     base_url: &str,
     api_key: &str,
 ) -> VerifyOutcome {
-    let url = format!("{}{}", base_url.trim_end_matches('/'), spec.verify_path);
+    let url = match verify_url(spec, base_url) {
+        Ok(url) => url,
+        Err(error) => return VerifyOutcome::Unverified { reason: error },
+    };
     let client = match reqwest::Client::builder()
         .user_agent(concat!("tcode/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -227,6 +258,9 @@ pub fn build_api_key_provider(
         )),
         "opencode" => Ok(Arc::new(
             OpenCodeProvider::new(base_url, api_key).map_err(|error| error.to_string())?,
+        )),
+        "fireworks" => Ok(Arc::new(
+            crate::fireworks::provider(base_url, api_key).map_err(|error| error.to_string())?,
         )),
         "openai-responses" => Ok(Arc::new(
             OpenAiResponsesProvider::new(base_url.to_string(), api_key.to_string())
@@ -470,6 +504,7 @@ mod tests {
                 "opengateway",
                 "flyrouter",
                 "opencode",
+                "fireworks",
                 "anthropic",
                 "gemini",
                 "openai-responses"
@@ -494,6 +529,7 @@ mod tests {
             "opengateway",
             "flyrouter",
             "opencode",
+            "fireworks",
         ] {
             let provider =
                 build_api_key_provider(kind, "https://example.invalid/v1", "key").unwrap();
@@ -553,6 +589,25 @@ mod tests {
         assert_eq!(outcome, VerifyOutcome::Verified { status: 200 });
         let request = handle.join().unwrap();
         assert!(request.starts_with("GET /v1/key HTTP/1.1"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn verify_fireworks_uses_the_gateway_identity_endpoint() {
+        let (base_url, handle) = mock_server("HTTP/1.1 200 OK", "", "");
+        let spec = auth_spec("fireworks").unwrap();
+        let outcome = verify_api_key(spec, &base_url, "fw_test_key").await;
+        assert_eq!(outcome, VerifyOutcome::Verified { status: 200 });
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /verifyApiKey HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer fw_test_key"),
+            "{request}"
+        );
     }
 
     #[tokio::test]

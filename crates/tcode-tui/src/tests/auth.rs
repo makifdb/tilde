@@ -164,6 +164,7 @@ async fn auth_saved_outcome_closes_modal_and_reports_masked_key() {
         backend: "file".to_string(),
         warning: None,
         applied: true,
+        api_key: "sk-secret-123456".to_string(),
     });
     assert!(app.auth_modal.is_none());
     let notices: Vec<&str> = app
@@ -326,12 +327,45 @@ async fn saving_openrouter_key_enables_catalog_refresh() {
         backend: "file".to_string(),
         warning: None,
         applied: false,
+        api_key: "sk-or-test".to_string(),
     });
     let catalog = app.catalog.as_ref().expect("catalog");
     assert_eq!(
         catalog.openrouter_base_url.as_deref(),
         Some("https://openrouter.ai/api/v1")
     );
+    assert_eq!(
+        app.take_catalog_refresh_request(),
+        Some(CatalogRefreshReason::AuthSaved)
+    );
+}
+
+#[tokio::test]
+async fn saving_fireworks_key_enables_authenticated_catalog_refresh() {
+    let mut app = auth_test_app(None);
+    app.catalog = Some(CatalogOptions {
+        offline: false,
+        cache_path: std::env::temp_dir().join("tcode-test-catalog-unused.json"),
+        ..CatalogOptions::default()
+    });
+    app.on_auth_outcome(AuthOutcome::Saved {
+        provider: "fireworks",
+        display_name: "Fireworks",
+        masked: "••••1234".to_string(),
+        path: PathBuf::from("/tmp/auth.json"),
+        backend: "file".to_string(),
+        warning: None,
+        applied: false,
+        api_key: "fw_secret_1234".to_string(),
+    });
+    let catalog = app.catalog.as_ref().expect("catalog");
+    let fireworks = catalog
+        .fireworks
+        .as_ref()
+        .expect("fireworks catalog config");
+    assert_eq!(fireworks.base_url, "https://api.fireworks.ai");
+    assert_eq!(fireworks.api_key, "fw_secret_1234");
+    assert!(!format!("{catalog:?}").contains("fw_secret_1234"));
     assert_eq!(
         app.take_catalog_refresh_request(),
         Some(CatalogRefreshReason::AuthSaved)
@@ -376,6 +410,7 @@ async fn saving_gateway_key_enables_catalog_refresh() {
             backend: "file".to_string(),
             warning: None,
             applied: false,
+            api_key: "sk-gateway-test".to_string(),
         });
         let catalog = app.catalog.as_ref().expect("catalog");
         assert_eq!(base_url(catalog), Some(expected));

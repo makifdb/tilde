@@ -39,8 +39,8 @@ pub use catalog::{
     apply_override_files, apply_overrides, cache_is_stale, catalog_age_label, catalog_status_line,
     default_catalog_cache_path, default_override_paths, load_catalog_cache, load_catalog_snapshot,
     load_override_file, merge_provider_models, now_secs, save_catalog_cache, CatalogCache,
-    CatalogOptions, ModelOverride, ModelOverrideFile, CATALOG_CACHE_ENV, CATALOG_CACHE_VERSION,
-    CATALOG_TTL_ENV, CATALOG_URL_ENV, OFFLINE_ENV,
+    CatalogOptions, FireworksCatalogConfig, ModelOverride, ModelOverrideFile, CATALOG_CACHE_ENV,
+    CATALOG_CACHE_VERSION, CATALOG_TTL_ENV, CATALOG_URL_ENV, FIREWORKS_CATALOG_URL, OFFLINE_ENV,
 };
 pub use config::{
     compact_reserve_tokens, compact_threshold_tokens, critical_compact_threshold_tokens,

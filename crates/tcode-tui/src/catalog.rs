@@ -48,6 +48,11 @@ pub(crate) fn catalog_refresh_needed(options: &CatalogOptions, snapshot: &Catalo
         || missing("opengateway", &options.opengateway_base_url)
         || missing("flyrouter", &options.flyrouter_base_url)
         || missing("opencode", &options.opencode_base_url)
+        || (options.fireworks.is_some()
+            && !snapshot
+                .models
+                .iter()
+                .any(|model| model.provider == "fireworks"))
 }
 
 pub(crate) fn spawn_catalog_refresh(

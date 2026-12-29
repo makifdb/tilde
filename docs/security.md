@@ -11,6 +11,9 @@
 - `api_key_helper` stdout is validated as a single token, has a 10-second
   timeout and is never included in error logs.
 - `/auth`, `/doctor` and `/model` surfaces mask keys (`••••1234`).
+- The account-scoped Fireworks serverless catalog is the only catalog source
+  that sends a key: it goes only to `api.fireworks.ai`, only when a Fireworks
+  credential exists, and is redacted from debug output and cache files.
 - Model-invoked child processes (`bash`, background jobs, stdio MCP servers)
   do not inherit the built-in provider/search API key environment variables; a
   stdio MCP server's explicit `env` entries still apply.

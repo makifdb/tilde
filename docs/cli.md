@@ -80,6 +80,10 @@ DEEPSEEK_API_KEY=... tcode --provider deepseek --model deepseek-flash -p "hello"
 OPENROUTER_API_KEY=... tcode --provider openrouter \
   --model anthropic/claude-sonnet-4.5 -p "hello"
 
+# Fireworks Nexus preset (defaults to auto; try glm-latest or kimi-latest)
+FIREWORKS_API_KEY=fw_... tcode --provider fireworks -p "hello"
+FIREWORKS_API_KEY=fw_... tcode --provider fireworks --list-models
+
 # OpenRouter catalog: context, tool/vision support and per-1M prices
 OPENROUTER_API_KEY=... tcode --provider openrouter --list-models
 

@@ -551,6 +551,7 @@ async fn model_picker_connects_missing_provider_inline_and_opens_models_after_sa
         backend: "file".to_string(),
         warning: None,
         applied: true,
+        api_key: "sk-secret-3456".to_string(),
     });
     assert!(app.auth_modal.is_none());
     let palette = app.palette.as_ref().expect("provider model list");

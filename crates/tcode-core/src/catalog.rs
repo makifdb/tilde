@@ -5,6 +5,7 @@ use crate::auth::{config_dir, project_dir};
 use crate::models::{bundled_models, CatalogMeta, CatalogSnapshot, ModelInfo, ModelPricing};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +16,41 @@ pub const CATALOG_CACHE_ENV: &str = "TCODE_MODEL_CATALOG_CACHE";
 pub const CATALOG_URL_ENV: &str = "TCODE_MODEL_CATALOG_URL";
 pub const CATALOG_TTL_ENV: &str = "TCODE_MODEL_CATALOG_TTL_SECS";
 pub const OFFLINE_ENV: &str = "TCODE_OFFLINE";
+pub const FIREWORKS_CATALOG_URL: &str = "https://api.fireworks.ai";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Credentials for the authenticated Fireworks serverless model list.
+///
+/// Kept separate from the public gateway URLs because the Fireworks listing
+/// is account-scoped: the key is sent only to this origin and never cached.
+#[derive(Clone)]
+pub struct FireworksCatalogConfig {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl FireworksCatalogConfig {
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self::with_base_url(FIREWORKS_CATALOG_URL, api_key)
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+impl fmt::Debug for FireworksCatalogConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FireworksCatalogConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[redacted]")
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CatalogOptions {
@@ -25,6 +59,7 @@ pub struct CatalogOptions {
     pub opengateway_base_url: Option<String>,
     pub flyrouter_base_url: Option<String>,
     pub opencode_base_url: Option<String>,
+    pub fireworks: Option<FireworksCatalogConfig>,
     pub ttl_secs: u64,
     pub offline: bool,
     pub cache_path: PathBuf,
@@ -39,6 +74,7 @@ impl Default for CatalogOptions {
             opengateway_base_url: None,
             flyrouter_base_url: None,
             opencode_base_url: None,
+            fireworks: None,
             ttl_secs: crate::config::CATALOG_DEFAULT_TTL_SECS,
             offline: false,
             cache_path: default_catalog_cache_path(),
@@ -516,6 +552,7 @@ mod tests {
             opengateway_base_url: None,
             flyrouter_base_url: None,
             opencode_base_url: None,
+            fireworks: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("cache/models.json"),

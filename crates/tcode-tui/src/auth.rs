@@ -67,6 +67,7 @@ pub(crate) enum AuthOutcome {
         backend: String,
         warning: Option<String>,
         applied: bool,
+        api_key: String,
     },
     Failed {
         provider: &'static str,
@@ -90,6 +91,27 @@ pub(crate) fn env_nonempty(env_var: &str) -> Option<String> {
     std::env::var(env_var)
         .ok()
         .filter(|value| !value.trim().is_empty())
+}
+
+/// Resolves the effective Fireworks key for the authenticated catalog after a
+/// credential change (logout or account switch).
+fn fireworks_catalog_key(auth: &TuiAuthConfig) -> Option<String> {
+    let env_var = if auth.provider == "fireworks" {
+        auth.env_var.as_str()
+    } else {
+        auth_spec("fireworks")
+            .map(|spec| spec.env_var)
+            .unwrap_or("FIREWORKS_API_KEY")
+    };
+    tcode_core::resolve_api_key_configured(
+        "fireworks",
+        env_var,
+        auth.store_mode,
+        auth.helper.as_deref(),
+    )
+    .ok()
+    .flatten()
+    .map(|resolved| resolved.key)
 }
 
 pub(crate) fn auth_status_badge(status: &ProviderStatus, current: bool) -> String {
@@ -397,6 +419,7 @@ pub(crate) async fn process_auth_request_at(
         backend,
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         applied,
+        api_key: request.key,
     }
 }
 
@@ -555,6 +578,12 @@ impl App {
                 return;
             }
         };
+        if spec.id == "fireworks" {
+            let key = fireworks_catalog_key(&auth);
+            if let Some(catalog) = self.catalog.as_mut() {
+                catalog.fireworks = key.map(tcode_core::FireworksCatalogConfig::new);
+            }
+        }
         let env_var = if spec.id == auth.provider {
             auth.env_var.as_str()
         } else {
@@ -684,6 +713,7 @@ impl App {
                 backend,
                 warning,
                 applied,
+                api_key,
             } => {
                 let current_provider = self
                     .auth
@@ -718,6 +748,21 @@ impl App {
                                 auth_spec(provider).map(|spec| spec.default_base_url.to_string());
                         }
                         request_refresh = !catalog.offline;
+                    }
+                    if request_refresh {
+                        self.catalog_refresh_request = Some(CatalogRefreshReason::AuthSaved);
+                    }
+                }
+                if provider == "fireworks" {
+                    let mut request_refresh = false;
+                    if let Some(catalog) = self.catalog.as_mut() {
+                        if api_key.trim().is_empty() {
+                            catalog.fireworks = None;
+                        } else {
+                            catalog.fireworks =
+                                Some(tcode_core::FireworksCatalogConfig::new(api_key));
+                            request_refresh = !catalog.offline;
+                        }
                     }
                     if request_refresh {
                         self.catalog_refresh_request = Some(CatalogRefreshReason::AuthSaved);
@@ -1049,6 +1094,17 @@ impl App {
                     return;
                 }
                 let mut text = format!("active {} account: {}", spec.id, tokens[2]);
+                if spec.id == "fireworks" {
+                    let key = fireworks_catalog_key(&auth);
+                    let mut request_refresh = false;
+                    if let Some(catalog) = self.catalog.as_mut() {
+                        catalog.fireworks = key.map(tcode_core::FireworksCatalogConfig::new);
+                        request_refresh = catalog.fireworks.is_some() && !catalog.offline;
+                    }
+                    if request_refresh {
+                        self.catalog_refresh_request = Some(CatalogRefreshReason::AuthSaved);
+                    }
+                }
                 if spec.id == auth.provider && auth.hot_swap {
                     match tcode_core::resolve_api_key_configured(
                         &auth.provider,

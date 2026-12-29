@@ -480,8 +480,11 @@ pub fn pricing_note() -> &'static str {
 /// Catalog hint for providers whose models are remote and not embedded.
 pub fn catalog_hint(provider: &str) -> Option<&'static str> {
     match provider {
-        "openrouter" | "opengateway" | "flyrouter" | "opencode" | "openai" | "openai-responses"
-        | "anthropic" | "gemini" => {
+        "fireworks" => Some(
+            "set FIREWORKS_API_KEY or run `tcode auth login fireworks`, then `tcode --list-models` or `/models refresh` to fetch the online catalog",
+        ),
+        "openrouter" | "opengateway" | "flyrouter" | "opencode" | "openai"
+        | "openai-responses" | "anthropic" | "gemini" => {
             Some("run `tcode --list-models` or `/models refresh` to fetch the online catalog")
         }
         _ => None,

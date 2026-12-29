@@ -60,7 +60,9 @@ Unit tests of both live in their `tests.rs`. Supporting modules:
 ### `tcode-providers`
 
 One module per wire or service. `gateway.rs` holds what the multi-protocol
-gateways (`opengateway`, `flyrouter`, `opencode`) share.
+gateways (`opengateway`, `flyrouter`, `opencode`) share. `fireworks.rs` holds
+the Fireworks/Nexus Chat Completions provider and its authenticated serverless
+catalog parser.
 
 ### `tcode-tools`
 

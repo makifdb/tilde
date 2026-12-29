@@ -11,6 +11,7 @@
 | `opengateway` | Responses, Messages or Chat Completions (per model) | `https://apis.opengateway.ai/v1` | `OPENGATEWAY_API_KEY` |
 | `flyrouter` | Responses, Messages or Chat Completions (per model) | `https://api.flyrouter.ai/v1` | `FLYROUTER_API_KEY` |
 | `opencode` | Responses, Messages or Chat Completions (per model) | `https://opencode.ai/inference` | `OPENCODE_API_KEY` |
+| `fireworks` | Chat Completions | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
 | `anthropic` | Messages API (`/messages`) | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
 | `gemini` | `streamGenerateContent` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
 | `mock` | deterministic local response | — | — |
@@ -58,6 +59,30 @@ Messages, `gpt-*` uses Responses, everything else uses Chat Completions.
   `--model`; it uses the limits of `<id>` and a zero price.
 - An empty balance is a `403` and is not retried. A mistyped model id is a `503`,
   which is retried before it is reported.
+
+### Fireworks
+
+Create a Nexus key at <https://nexus.fireworks.ai/settings/api-keys>, then
+`tcode auth login fireworks` (verified against `/verifyApiKey` at the gateway
+origin). The default model is `auto`; pass a specific id such as
+`glm-latest`, `kimi-latest`, or a pinned model id with `--model`. Full paths
+such as `accounts/fireworks/routers/auto` work too.
+
+- `auto` routes each turn to a Fireworks open model or to a Claude/OpenAI
+  model your account has credentials for. Closed-model turns need a Provider
+  Key connected in Nexus settings. Fireworks open models need only the
+  `fw_...` key.
+- Requests use Chat Completions, which every Nexus model supports, and carry
+  the session key as `x-fireworks-session-id`. Reported `usage.cost` wins over
+  the catalog estimate.
+- The authenticated serverless catalog
+  (`/v1/serverless/models?use_cases=coding`) supplies the open-model ids,
+  aliases, limits, modalities and prices. Aliases (`-latest`) and mode routers
+  (`-fast`) are listed when the account can use them; `auto` is always listed.
+  See [Catalog refresh](#catalog-refresh-and-overrides) for the key handling.
+- For an account with US data residency, pass
+  `--base-url https://us.api.fireworks.ai/inference/v1`; the catalog still
+  reads from `api.fireworks.ai`.
 
 ### OpenCode
 
@@ -169,20 +194,25 @@ so multi-turn tool calls stay valid while history bytes remain cache-stable.
 ## Provider selection and cost
 
 `--provider` selects the wire preset: `mock`, `openai`, `openai-responses`,
-`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `opencode`, `anthropic`, or `gemini`. The OpenAI-compatible
+`deepseek`, `openrouter`, `opengateway`, `flyrouter`, `opencode`, `fireworks`,
+`anthropic`, or `gemini`. The OpenAI-compatible
 presets (`openai`, `deepseek`, `openrouter`) speak Chat Completions, so
-`--base-url` reaches any compatible endpoint; `openai-responses` speaks the
+`--base-url` reaches any compatible endpoint; `fireworks` also speaks Chat
+Completions and defaults to `auto`; `openai-responses` speaks the
 Responses API, while `anthropic` and `gemini` use their native APIs.
 `opengateway`, `flyrouter` and `opencode` pick Responses, Messages or Chat Completions per
 model (see [docs/providers.md](providers.md)).
 `--api-key-env` names the variable that holds the key. Defaults:
 `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`, `OPENCODE_API_KEY`; OpenRouter defaults to
+`GEMINI_API_KEY`, `OPENGATEWAY_API_KEY`, `FLYROUTER_API_KEY`, `OPENCODE_API_KEY`,
+`FIREWORKS_API_KEY`; OpenRouter defaults to
 `https://openrouter.ai/api/v1`, OpenGateway to `https://apis.opengateway.ai/v1`,
 FlyRouter to `https://api.flyrouter.ai/v1`, OpenCode to
-`https://opencode.ai/inference`, and all four require an explicit
-`--model`. OpenRouter, OpenGateway and OpenCode report the actual credit cost of
-every generation (`usage.cost`); that number wins over the local per-request
+`https://opencode.ai/inference`, Fireworks to
+`https://api.fireworks.ai/inference/v1`. OpenRouter, OpenGateway, OpenCode and
+Fireworks require an explicit `--model` except Fireworks, which defaults to
+`auto`. OpenRouter, OpenGateway, OpenCode and Fireworks report the actual per-turn
+cost (`usage.cost`); that number wins over the local per-request
 catalog estimate at the peak/off-peak tier active for each call, which is
 recorded when the provider returns no cost. Both feed `/usage`, the budget
 check, and `--max-cost-usd`.
@@ -224,10 +254,12 @@ prefix, and caches the merged result under
 Several providers are merged into one cache; a failed or missing provider keeps
 the previous/bundled models. Refresh runs in the background on TUI startup when
 the cache is stale, on `/models refresh`, and on `--list-models` unless
-`--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Catalog network access
-never sends API keys; OpenRouter, OpenGateway, FlyRouter and OpenCode models come from their
-public lists when that provider is active or has a configured credential.
-Override files add, patch or disable models (`disabled: true`) and can live at
+`--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Public lists
+(OpenRouter, OpenGateway, FlyRouter, OpenCode) are fetched without API keys;
+Fireworks' account-scoped serverless list is the exception and sends its key
+only to `api.fireworks.ai` when the provider is active or a Fireworks
+credential is configured. Override files add, patch or disable models
+(`disabled: true`) and can live at
 `$XDG_CONFIG_HOME/tcode/models.json`, `.tcode/models.json` in the project, or
 be passed with `--model-catalog-file`:
 

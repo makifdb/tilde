@@ -393,6 +393,7 @@ fn hot_swappable(kind: &str) -> bool {
             | "opengateway"
             | "flyrouter"
             | "opencode"
+            | "fireworks"
             | "anthropic"
             | "gemini"
             | "openai-responses"

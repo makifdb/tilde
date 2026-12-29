@@ -2,6 +2,7 @@ pub mod anthropic;
 mod attachments;
 pub mod auth;
 pub mod catalog;
+pub mod fireworks;
 pub mod flyrouter;
 mod gateway;
 pub mod gemini;

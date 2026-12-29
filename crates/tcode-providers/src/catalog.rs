@@ -1,5 +1,6 @@
 //! Online model catalog refresh (models.dev v2 shards, OpenRouter, OpenGateway,
-//! FlyRouter and OpenCode), with ETag/304 handling, hash verification, disk cache and bundled fallback.
+//! FlyRouter, OpenCode and Fireworks), with ETag/304 handling, hash verification,
+//! disk cache and bundled fallback.
 
 use crate::openrouter::{catalog_models, parse_models};
 use crate::retry::{parse_retry_after, RetryPolicy};
@@ -26,6 +27,7 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// capabilities. `alibaba` also resells others, so it goes last.
 const REFERENCE_SHARDS: [&str; 5] = ["xai", "zhipuai", "moonshotai", "minimax", "alibaba"];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const FIREWORKS_MAX_PAGES: usize = 20;
 
 /// Outcome of a refresh attempt, so callers stop reconstructing the state from
 /// two boolean flags.
@@ -101,6 +103,29 @@ impl CatalogClient {
         etag: Option<&str>,
         max_bytes: usize,
     ) -> Result<GetResult, String> {
+        self.get_inner(url, etag, None, max_bytes).await
+    }
+
+    /// GET with a bearer token for account-scoped lists that send no ETag.
+    async fn get_bearer(
+        &self,
+        url: &str,
+        bearer: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        match self.get_inner(url, None, Some(bearer), max_bytes).await? {
+            GetResult::Body { bytes, .. } => Ok(bytes),
+            GetResult::NotModified => Err("unexpected 304 response".to_string()),
+        }
+    }
+
+    async fn get_inner(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        bearer: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<GetResult, String> {
         let policy = RetryPolicy {
             max_attempts: 3,
             base_delay: Duration::from_millis(250),
@@ -110,7 +135,7 @@ impl CatalogClient {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.get_once(url, etag, max_bytes).await {
+            match self.get_once(url, etag, bearer, max_bytes).await {
                 Ok(result) => return Ok(result),
                 Err(GetError::Terminal(message)) => return Err(message),
                 Err(GetError::Retryable {
@@ -131,12 +156,16 @@ impl CatalogClient {
         &self,
         url: &str,
         etag: Option<&str>,
+        bearer: Option<&str>,
         max_bytes: usize,
     ) -> Result<GetResult, GetError> {
         let mut request = self
             .client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
         if let Some(etag) = etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
@@ -489,6 +518,43 @@ async fn fetch_opencode(client: &CatalogClient, base_url: &str) -> Result<Vec<Mo
     crate::opencode::catalog_models(&balance, &go, base_url)
 }
 
+/// Pages through the authenticated Fireworks serverless list.
+async fn fetch_fireworks(
+    client: &CatalogClient,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<ModelInfo>, String> {
+    let base = base_url.trim_end_matches('/');
+    let mut rows = Vec::new();
+    let mut page_token = String::new();
+    let mut pages = 0;
+    loop {
+        if pages >= FIREWORKS_MAX_PAGES {
+            return Err("too many pages".to_string());
+        }
+        pages += 1;
+        let mut url = reqwest::Url::parse(&format!("{base}{}", crate::fireworks::CATALOG_PATH))
+            .map_err(|error| format!("invalid Fireworks catalog URL: {error}"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("use_cases", "coding");
+            if !page_token.is_empty() {
+                query.append_pair("pageToken", &page_token);
+            }
+        }
+        let body = client
+            .get_bearer(url.as_str(), api_key, MAX_BODY_BYTES)
+            .await?;
+        let page = crate::fireworks::parse_page(&body)?;
+        rows.extend(page.data);
+        match page.next_page_token.filter(|token| !token.is_empty()) {
+            Some(token) => page_token = token,
+            None => break,
+        }
+    }
+    Ok(crate::fireworks::catalog_models(&rows, base))
+}
+
 /// Downloads [`REFERENCE_SHARDS`]; their models never enter the catalog.
 async fn fetch_reference_models(
     client: &CatalogClient,
@@ -577,6 +643,10 @@ pub async fn refresh_catalog_data(options: &CatalogOptions) -> CatalogRefreshRep
     if let Some(base) = &options.opencode_base_url {
         let models = fetch_opencode(&refresh.client, base).await;
         refresh.accept(crate::opencode::PROVIDER_ID, models);
+    }
+    if let Some(config) = &options.fireworks {
+        let models = fetch_fireworks(&refresh.client, &config.base_url, &config.api_key).await;
+        refresh.accept(crate::fireworks::PROVIDER_ID, models);
     }
     refresh.finish()
 }
@@ -812,6 +882,7 @@ impl<'a> CatalogRefresh<'a> {
             ("opengateway", options.opengateway_base_url.is_some()),
             ("flyrouter", options.flyrouter_base_url.is_some()),
             ("opencode", options.opencode_base_url.is_some()),
+            ("fireworks", options.fireworks.is_some()),
         ] {
             if active || models.iter().any(|model| model.provider == provider) {
                 source.push('+');
@@ -1089,6 +1160,7 @@ mod tests {
             opengateway_base_url: None,
             flyrouter_base_url: None,
             opencode_base_url: None,
+            fireworks: None,
             ttl_secs: 60,
             offline: false,
             cache_path: dir.join("models.json"),
@@ -1313,6 +1385,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fireworks_catalog_pages_with_bearer_auth() {
+        const PAGE_1: &str = r#"{
+          "data": [
+            {
+              "id": "accounts/fireworks/models/glm-5p3",
+              "display_name": "GLM 5.3",
+              "context_length": 1048576,
+              "pricing": [
+                {"sku": "LLM input tokens (uncached)", "amount": "1.4"},
+                {"sku": "LLM output tokens", "amount": "4.4"}
+              ]
+            }
+          ],
+          "nextPageToken": "page-2"
+        }"#;
+        const PAGE_2: &str = r#"{
+          "data": [
+            {
+              "id": "accounts/fireworks/models/kimi-k3",
+              "display_name": "Kimi K3",
+              "aliases": ["accounts/fireworks/routers/kimi-latest"],
+              "input_modalities": ["text", "image"],
+              "pricing": [
+                {"sku": "LLM input tokens (uncached)", "amount": "3"},
+                {"sku": "LLM output tokens", "amount": "15"}
+              ]
+            }
+          ]
+        }"#;
+        let json = || ("Content-Type", "application/json".to_string());
+        let server = MockServer::start(
+            vec![
+                (200, vec![json()], PAGE_1.to_string()),
+                (200, vec![json()], PAGE_2.to_string()),
+            ],
+            2,
+        );
+        let client = CatalogClient::new(Duration::from_secs(5)).unwrap();
+        let models = fetch_fireworks(&client, &server.base_url, "fw_test_key")
+            .await
+            .unwrap();
+        let requests = server.handle.join().unwrap();
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer fw_test_key"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("use_cases=coding"), "{}", requests[0]);
+        assert!(!requests[0].contains("pageToken="), "{}", requests[0]);
+        assert!(requests[1].contains("pageToken=page-2"), "{}", requests[1]);
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["auto", "glm-5p3", "kimi-k3", "kimi-latest"]);
+        let latest = models
+            .iter()
+            .find(|model| model.id == "kimi-latest")
+            .unwrap();
+        assert!(latest.supports_vision);
+        assert_eq!(latest.off_peak.output, 15.0);
+        assert_eq!(
+            latest.source,
+            format!("{}/v1/serverless/models?use_cases=coding", server.base_url)
+        );
+    }
+
+    #[tokio::test]
     async fn offline_refresh_skips_network() {
         let dir = temp_dir("offline");
         let options = CatalogOptions {
@@ -1321,6 +1460,7 @@ mod tests {
             opengateway_base_url: None,
             flyrouter_base_url: None,
             opencode_base_url: None,
+            fireworks: None,
             ttl_secs: 60,
             offline: true,
             cache_path: dir.join("models.json"),

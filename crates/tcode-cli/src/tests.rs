@@ -219,6 +219,31 @@ fn project_variant_keeps_saved_thinking_disabled() {
 }
 
 #[test]
+fn fireworks_provider_defaults_to_auto_and_accepts_base_url_override() {
+    let config = LoadedConfig::default();
+    let args = Args::parse_from(["tcode", "--provider", "fireworks"]);
+    let settings = provider_settings(&args, &config, "fireworks", None).unwrap();
+    assert_eq!(settings.kind, "fireworks");
+    assert_eq!(settings.model, "auto");
+    assert_eq!(settings.base_url, "https://api.fireworks.ai/inference/v1");
+    assert_eq!(settings.api_key_env, "FIREWORKS_API_KEY");
+
+    let args = Args::parse_from([
+        "tcode",
+        "--provider",
+        "fireworks",
+        "--base-url",
+        "https://us.api.fireworks.ai/inference/v1",
+    ]);
+    let settings = provider_settings(&args, &config, "fireworks", Some("glm-latest")).unwrap();
+    assert_eq!(settings.model, "glm-latest");
+    assert_eq!(
+        settings.base_url,
+        "https://us.api.fireworks.ai/inference/v1"
+    );
+}
+
+#[test]
 fn saved_mode_restores_only_for_tui_and_cli_flags_win() {
     let mut config = LoadedConfig {
         user: tcode_core::FileConfig {
