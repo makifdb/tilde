@@ -1181,34 +1181,66 @@ pub fn is_protected_write(tool: &str, args: &serde_json::Value) -> bool {
 /// Path-based protection check. Matching is case-insensitive so a case-variant
 /// spelling on a case-insensitive filesystem cannot slip past the raw-name
 /// comparison.
+///
+/// The list follows Claude Code's protected paths: repository state and the
+/// agent's own configuration. Project files such as `Cargo.toml`, `package.json`
+/// or `AGENTS.md` are ordinary working files in Claude Code, codex, pi, omp and
+/// jcode, so they are not protected here either.
 pub fn is_protected_path(path: &Path) -> bool {
     let normalized = path.to_string_lossy().replace('\\', "/").to_lowercase();
     let name = normalized.rsplit('/').next().unwrap_or("");
     matches!(
         name,
-        "agents.md"
-            | "agents.override.md"
-            | "claude.md"
-            | "package.json"
-            | "cargo.toml"
-            | "build.rs"
-            | "makefile"
-            | ".npmrc"
-            | "bunfig.toml"
-            | ".envrc"
-            | ".zshrc"
+        ".gitconfig"
+            | ".gitmodules"
             | ".bashrc"
+            | ".bash_profile"
+            | ".bash_login"
+            | ".bash_aliases"
+            | ".bash_logout"
+            | ".zshrc"
+            | ".zprofile"
+            | ".zshenv"
+            | ".zlogin"
+            | ".zlogout"
             | ".profile"
-    ) || normalized.contains("/.git/")
-        || normalized.starts_with(".git/")
-        || normalized.ends_with("/.git")
-        || normalized == ".git"
-        || normalized.contains("/.cargo/")
-        || normalized.starts_with(".cargo/")
-        || normalized.contains("/.github/workflows/")
-        || normalized.starts_with(".github/workflows/")
-        || normalized.contains("/.tcode/")
-        || normalized.starts_with(".tcode/")
+            | ".envrc"
+            | ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".mcp.json"
+            | ".claude.json"
+            | ".bunfig.toml"
+            | "bunfig.toml"
+    ) || PROTECTED_DIRS
+        .iter()
+        .any(|dir| normalized_has_dir(&normalized, dir))
+}
+
+/// Directories whose contents hold repository state or agent configuration.
+const PROTECTED_DIRS: &[&str] = &[
+    ".git",
+    ".cargo",
+    ".tcode",
+    ".claude",
+    ".vscode",
+    ".idea",
+    ".husky",
+    ".devcontainer",
+    ".yarn",
+    ".mvn",
+    ".config/git",
+];
+
+/// Whether `normalized` names `dir` or lives inside it, using `/` separators.
+fn normalized_has_dir(normalized: &str, dir: &str) -> bool {
+    let nested = format!("/{dir}/");
+    let at_root = format!("{dir}/");
+    let leaf = format!("/{dir}");
+    normalized.contains(&nested)
+        || normalized.starts_with(&at_root)
+        || normalized == dir
+        || normalized.ends_with(&leaf)
 }
 
 /// Path fragments whose contents are credentials or secrets. Shell review and
@@ -2362,22 +2394,27 @@ mod tests {
 
     #[test]
     fn protected_paths_match_case_insensitively_and_through_aliases() {
-        assert!(is_protected_path(Path::new("AGENTS.md")));
-        assert!(is_protected_path(Path::new("agents.md")));
+        assert!(is_protected_path(Path::new(".git/hooks/pre-commit")));
         assert!(is_protected_path(Path::new(".Git/hooks/pre-commit")));
+        assert!(is_protected_path(Path::new(".tcode/permissions.json")));
+        assert!(is_protected_path(Path::new(".claude/settings.json")));
+        assert!(is_protected_path(Path::new(".bashrc")));
+        assert!(!is_protected_path(Path::new("AGENTS.md")));
+        assert!(!is_protected_path(Path::new("Cargo.toml")));
         assert!(!is_protected_path(Path::new("src/main.rs")));
 
         let root = temp_dir();
         let workspace = root.join("ws");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
         std::fs::create_dir_all(workspace.join("docs")).unwrap();
-        std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+        std::fs::write(workspace.join(".git/config"), "[core]\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(workspace.join("AGENTS.md"), workspace.join("notes.md"))
+        std::os::unix::fs::symlink(workspace.join(".git/config"), workspace.join("notes.txt"))
             .unwrap();
         let context = ToolContext::new_with_blob_dir(&workspace, &[], root.join("blobs")).unwrap();
 
-        let alias = serde_json::json!({"path": "notes.md"});
-        let traversal = serde_json::json!({"path": "docs/../AGENTS.md"});
+        let alias = serde_json::json!({"path": "notes.txt"});
+        let traversal = serde_json::json!({"path": "docs/../.git/config"});
         #[cfg(unix)]
         assert!(is_protected_resolved_write(&context, "write", &alias));
         assert!(is_protected_resolved_write(&context, "edit", &traversal));

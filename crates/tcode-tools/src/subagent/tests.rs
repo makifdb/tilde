@@ -242,15 +242,17 @@ async fn worker_scope_is_enforced_and_passed_to_child() {
 #[tokio::test]
 async fn worker_cannot_write_protected_files() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Cargo.toml");
-    std::fs::write(&path, "[package]\nname = \"demo\"\n").unwrap();
+    // `.git` is protected metadata; project manifests are ordinary files.
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let path = dir.path().join(".git/config");
+    std::fs::write(&path, "[core]\nrepositoryformatversion = 0\n").unwrap();
     let ctx = ToolContext::new(dir.path(), &[]).unwrap();
     let scripted = Arc::new(ScriptedProvider::new(vec![
-        scripted_tool("read", "c1", r#"{"path":"Cargo.toml"}"#),
+        scripted_tool("read", "c1", r#"{"path":".git/config"}"#),
         scripted_tool(
             "write",
             "c2",
-            r#"{"path":"Cargo.toml","content":"[package]\nname = \"changed\"\n"}"#,
+            r#"{"path":".git/config","content":"[core]\nrepositoryformatversion = 9\n"}"#,
         ),
         scripted_text("blocked"),
     ]));
@@ -259,7 +261,7 @@ async fn worker_cannot_write_protected_files() {
     let out = tool
         .execute(
             &ctx,
-            json!({"prompt": "edit Cargo.toml", "background": false}),
+            json!({"prompt": "edit .git/config", "background": false}),
             CancellationToken::new(),
         )
         .await
@@ -267,7 +269,7 @@ async fn worker_cannot_write_protected_files() {
     assert!(out.content.contains("blocked"), "{}", out.content);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "[package]\nname = \"demo\"\n"
+        "[core]\nrepositoryformatversion = 0\n"
     );
     assert!(
         out.trailer.contains("files changed: none"),

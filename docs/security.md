@@ -43,8 +43,14 @@ approval policy).
 
 File tools (`write`/`edit`) canonicalize paths, enforce workspace roots
 (`--add-dir`) and per-subagent write scopes, snapshot pre-images for `/undo`,
-and protect agent/build/CI paths (`AGENTS.md`, `package.json`, `Cargo.toml`,
-`.github/workflows/`, `.tcode/`, etc.) from auto approval. Each user turn
+and protect repository state and agent configuration from auto approval:
+`.git`, `.cargo`, `.tcode`, `.claude`, `.vscode`, `.idea`, `.husky`,
+`.devcontainer`, `.yarn`, `.mvn`, `.config/git` and the shell/agent config files
+(`.bashrc`, `.zshrc`, `.profile`, `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`,
+`.claude.json`). That list follows Claude Code's protected paths: project files
+such as `AGENTS.md`, `package.json`, `Cargo.toml` or `.github/workflows/` are
+ordinary working files in Claude Code, codex, pi, omp and jcode, so they are not
+gated here either. Each user turn
 also captures a gitignore-respecting workspace checkpoint (files, symlinks and
 directories, excluding `.git`/`.hg`/`.svn`) under the owner-only session undo
 root, so `/undo` and `/retry` restore bash side effects too; ignored files and
@@ -58,6 +64,20 @@ with bash word splitting. `sed`, `xargs`, git pager options (`-O`,
 `--open-files-in-pager`) and `cd` outside the workspace are never auto-approved;
 path checks normalize `.`/`..`, `~` and duplicate slashes before matching
 sensitive fragments, and legacy `cat ...` approvals are not auto-allowed.
+
+## Destructive command reflection
+
+A destructive command (`rm`, `find -delete`, `git clean`, `chmod -R`, `dd`,
+overwrites) that targets the workspace root, protected metadata or a runtime
+expansion the shell cannot resolve is refused until the model re-issues it with a
+substantive `justification`. Ordinary workspace files, concrete paths elsewhere
+(jcode's `classify_target` returns `Low` for those), project manifests such as
+`Cargo.toml`, and variables assigned a scratch path in the same command
+(`TMP=$(mktemp -d); ... > "$TMP/a.txt"`) do not need a justification. `git
+reset --hard`, `git checkout --` and `git restore` are routine workspace
+operations and are not gated; `git clean` still is. Catastrophic commands
+(`rm -rf /`, `~`, credential stores, block devices, fork bombs, `sudo reboot`)
+are hard-blocked and cannot be unlocked by a justification.
 
 ## MCP trust
 

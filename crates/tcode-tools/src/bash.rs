@@ -1816,8 +1816,9 @@ mod tests {
         let workspace = std::env::current_dir().unwrap();
         let ctx = ToolContext::new(&workspace, &[]).unwrap();
         let tool = BashTool::default();
+        // `.tcode` is protected agent metadata; project manifests are not.
         let refused = tool
-            .preflight(&ctx, &json!({"command": "rm -f Cargo.toml"}))
+            .preflight(&ctx, &json!({"command": "rm -rf .tcode/plans"}))
             .unwrap_err()
             .to_string();
         assert!(refused.contains("re-issue"), "{refused}");
@@ -1825,13 +1826,15 @@ mod tests {
         tool.preflight(
             &ctx,
             &json!({
-                "command": "rm -f Cargo.toml",
+                "command": "rm -rf .tcode/plans",
                 "justification": "User asked to delete the obsolete entry file"
             }),
         )
         .unwrap();
         // Ordinary workspace files do not need a justification.
         tool.preflight(&ctx, &json!({"command": "rm -f src/main.rs"}))
+            .unwrap();
+        tool.preflight(&ctx, &json!({"command": "rm -f Cargo.toml"}))
             .unwrap();
         tool.preflight(&ctx, &json!({"command": "rm -f /tmp/tcode-scratch"}))
             .unwrap();

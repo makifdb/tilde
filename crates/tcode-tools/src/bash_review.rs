@@ -1086,13 +1086,14 @@ fn check_destructive_target(
     unknown: bool,
     overwrite_redirect: bool,
     cwd: &Path,
+    scratch_vars: &[String],
     reasons: &mut Vec<String>,
 ) {
     if raw.is_empty() || raw == "/dev/null" {
         return;
     }
     if unknown || raw.contains(['$', '`', '*', '?']) {
-        if !expansion_prefix_is_scratch(raw, cwd) {
+        if !expansion_prefix_is_scratch(raw, cwd, scratch_vars) {
             reasons.push(format!(
                 "target `{raw}` contains a glob or runtime expansion, so its blast radius is unknown"
             ));
@@ -1107,6 +1108,14 @@ fn check_destructive_target(
         return;
     }
     if is_destructive_target_allowed(&resolved, cwd) {
+        return;
+    }
+    if tcode_core::is_protected_path(&resolved) {
+        // Protected metadata stays gated even when the file does not exist yet:
+        // `echo x > .git/config` creates a file that did not exist before.
+        reasons.push(format!(
+            "destructive operation targets protected path `{raw}`"
+        ));
         return;
     }
     if overwrite_redirect && std::fs::symlink_metadata(&resolved).is_err() {
@@ -1126,25 +1135,49 @@ fn check_destructive_target(
 }
 
 /// Destructive targets the agent may handle without reflection: scratch/build
-/// paths, and ordinary workspace files. The workspace root itself and protected
-/// metadata paths (`.git`, `.tcode`, agent/build config files) still require a
-/// substantive justification.
+/// paths, ordinary workspace files, and concrete paths elsewhere. Protected
+/// metadata (`.git`, `.tcode`, agent config) and the workspace root itself
+/// still require a substantive justification; credential stores and system
+/// roots are caught by the catastrophic tier before this runs.
+///
+/// A concrete path being outside the workspace is not, by itself, a reason to
+/// interrupt the agent: jcode's command-risk returns `Low` for the same case.
 fn is_destructive_target_allowed(path: &Path, cwd: &Path) -> bool {
+    // Protected metadata wins over the scratch extension list: `.tcode`,
+    // `.git` and agent config stay gated even when they hold `.json` files.
+    if tcode_core::is_protected_path(path) {
+        return false;
+    }
     if is_scratch_target(path, cwd) {
         return true;
     }
-    let Ok(relative) = path.strip_prefix(cwd) else {
-        return false;
-    };
-    !relative.as_os_str().is_empty() && !tcode_core::is_protected_path(path)
+    if path.starts_with(cwd) {
+        let Ok(relative) = path.strip_prefix(cwd) else {
+            return false;
+        };
+        return !relative.as_os_str().is_empty();
+    }
+    // Concrete path outside the workspace: only the protected and sensitive
+    // checks above decide, matching jcode's `classify_target`.
+    !tcode_core::is_sensitive_path(path)
 }
 
 /// A target with a runtime expansion or glob is still safe when the static
-/// directory prefix before it stays inside a scratch root.
-fn expansion_prefix_is_scratch(raw: &str, cwd: &Path) -> bool {
+/// directory prefix before it stays inside a scratch root or the workspace
+/// (jcode's `classify_target` returns `Low` for the same case), or when the
+/// variable it starts with was assigned a scratch path in the same command
+/// (`TMP=$(mktemp -d); ... > "$TMP/a.txt"`).
+fn expansion_prefix_is_scratch(raw: &str, cwd: &Path, scratch_vars: &[String]) -> bool {
     let Some(index) = raw.find(['$', '`', '*', '?']) else {
         return false;
     };
+    // `$VAR` / `${VAR}` at the start of the target: the variable was assigned
+    // earlier in the same command, so expand it to the recorded value.
+    if let Some(name) = leading_variable_name(raw) {
+        if scratch_vars.iter().any(|var| var == name) {
+            return true;
+        }
+    }
     let prefix = &raw[..index];
     let Some(slash) = prefix.rfind('/') else {
         return false;
@@ -1153,7 +1186,21 @@ fn expansion_prefix_is_scratch(raw: &str, cwd: &Path) -> bool {
     if directory.is_empty() {
         return false;
     }
-    is_destructive_target_allowed(&resolve_destructive_target(directory, cwd), cwd)
+    let resolved = resolve_destructive_target(directory, cwd);
+    is_scratch_target(&resolved, cwd) || resolved.starts_with(cwd)
+}
+
+/// Variable name when `raw` begins with `$NAME` or `${NAME}`.
+fn leading_variable_name(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('$')?;
+    if let Some(braced) = rest.strip_prefix('{') {
+        let end = braced.find('}')?;
+        return Some(&braced[..end]);
+    }
+    let end = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
 }
 
 enum DestructiveOp {
@@ -1166,6 +1213,7 @@ enum DestructiveOp {
 }
 
 fn collect_destructive_reasons(command: &str, cwd: &Path, reasons: &mut Vec<String>) {
+    let scratch_vars = scratch_assigned_variables(command, cwd);
     let mut ops = Vec::new();
     collect_destructive_ops(command, 0, &mut ops);
     for op in ops {
@@ -1175,11 +1223,69 @@ fn collect_destructive_reasons(command: &str, cwd: &Path, reasons: &mut Vec<Stri
                 unknown,
                 overwrite_redirect,
             } => {
-                check_destructive_target(&raw, unknown, overwrite_redirect, cwd, reasons);
+                check_destructive_target(
+                    &raw,
+                    unknown,
+                    overwrite_redirect,
+                    cwd,
+                    &scratch_vars,
+                    reasons,
+                );
             }
             DestructiveOp::Reason(reason) => reasons.push(reason),
         }
     }
+}
+
+/// Variable names assigned a scratch path in `command`, for example
+/// `TMP=$(mktemp -d)` or `LOG=/tmp/run.log`. A target that starts with one of
+/// these variables is a temporary path, not an unknown blast radius.
+fn scratch_assigned_variables(command: &str, cwd: &Path) -> Vec<String> {
+    let mut parser = Parser::new();
+    let language = tree_sitter_bash::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(command, None) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variable_assignment" {
+            if let Some(name) = variable_assignment_scratch(node, command, cwd) {
+                names.push(name);
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Returns the assigned variable name when the right-hand side is a scratch
+/// path or `mktemp`.
+fn variable_assignment_scratch(node: Node<'_>, source: &str, cwd: &Path) -> Option<String> {
+    let text = node_text(node, source);
+    let (name, value) = text.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let value = value.trim();
+    if value.contains("mktemp") {
+        return Some(name.to_string());
+    }
+    let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+    if value.is_empty() {
+        return None;
+    }
+    let resolved = resolve_destructive_target(value, cwd);
+    is_scratch_target(&resolved, cwd).then(|| name.to_string())
 }
 
 fn collect_destructive_ops(command: &str, depth: usize, ops: &mut Vec<DestructiveOp>) {
@@ -1336,21 +1442,10 @@ fn analyze_destructive_command(
                             .to_string(),
                     ));
                 }
-                "reset" if args.iter().any(|word| word.text == "--hard") => {
-                    ops.push(DestructiveOp::Reason(
-                        "`git reset --hard` discards uncommitted changes".to_string(),
-                    ));
-                }
-                "checkout" if args.iter().any(|word| word.text == "--") => {
-                    ops.push(DestructiveOp::Reason(
-                        "`git checkout --` discards uncommitted file changes".to_string(),
-                    ));
-                }
-                "restore" => {
-                    ops.push(DestructiveOp::Reason(
-                        "`git restore` discards uncommitted file changes".to_string(),
-                    ));
-                }
+                // `git reset --hard`, `git checkout --` and `git restore` are
+                // not on jcode's conditionally-destructive list (only `git
+                // clean` is); they are routine workspace operations the user
+                // usually asked for, so they do not need a justification retry.
                 _ => {}
             }
         }
@@ -2529,15 +2624,20 @@ mod tests {
         assert!(reflection_prompt("rm -f src/main.rs", cwd, None).is_none());
         assert!(reflection_prompt("rm -rf crates/engine", cwd, None).is_none());
         assert!(reflection_prompt("git rm crates/world/src/biome.rs", cwd, None).is_none());
-        // Outside the workspace still requires reflection.
-        assert!(reflection_prompt("rm -f ../other/src/main.rs", cwd, None).is_some());
-        assert!(reflection_prompt("rm -rf /workspace/other/crates/engine", cwd, None).is_some());
-        assert!(reflection_prompt("git rm /workspace/other/src/biome.rs", cwd, None).is_some());
+        // A concrete path outside the workspace is not a reason to interrupt
+        // the agent (jcode's classify_target returns Low for the same case).
+        assert!(reflection_prompt("rm -f ../other/src/main.rs", cwd, None).is_none());
+        assert!(reflection_prompt("rm -rf /workspace/other/crates/engine", cwd, None).is_none());
+        assert!(reflection_prompt("git rm /workspace/other/src/biome.rs", cwd, None).is_none());
+        // The working directory itself still needs a justification.
         assert!(reflection_prompt("rm -rf .", cwd, None).is_some());
         // Protected metadata inside the workspace still needs a justification.
         assert!(reflection_prompt("rm -rf .git", cwd, None).is_some());
+        assert!(reflection_prompt("rm -f .tcode/permissions.json", cwd, None).is_some());
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert!(reflection_prompt("echo x > Cargo.toml", workspace, None).is_some());
+        // Cargo.toml is an ordinary project file in Claude Code, codex, pi,
+        // omp and jcode, so it no longer needs a justification.
+        assert!(reflection_prompt("echo x > Cargo.toml", workspace, None).is_none());
         // Creating a new file with a redirect overwrites nothing.
         assert!(reflection_prompt(
             "cat > crates/tideglass/Cargo.toml <<'EOF'\n[package]\nname = \"tideglass\"\nEOF",
@@ -2555,7 +2655,24 @@ mod tests {
         .is_none());
         assert!(reflection_prompt("rm -f $TARGET", cwd, None).is_some());
         assert!(reflection_prompt("rm -rf", cwd, None).is_some());
-        assert!(reflection_prompt("git reset --hard", cwd, None).is_some());
+        // A variable assigned a scratch path in the same command is scratch.
+        assert!(reflection_prompt(
+            "TMP=$(mktemp -d); printf 'hello\\n' > \"$TMP/a.txt\"; rm -rf \"$TMP\"",
+            cwd,
+            None
+        )
+        .is_none());
+        assert!(reflection_prompt(
+            "LOG=/tmp/sokoban_smoke.log; echo hi >\"$LOG\" 2>&1; rm -f \"$LOG\"",
+            cwd,
+            None
+        )
+        .is_none());
+        // `git reset --hard`, `checkout --` and `restore` are routine in jcode.
+        assert!(reflection_prompt("git reset --hard", cwd, None).is_none());
+        assert!(reflection_prompt("git checkout -- crates/game/src/main.rs", cwd, None).is_none());
+        assert!(reflection_prompt("git restore src/main.rs", cwd, None).is_none());
+        assert!(reflection_prompt("git clean -fd", cwd, None).is_some());
         assert!(reflection_prompt(
             "rm -f ../other/src/main.rs",
             cwd,
@@ -2607,16 +2724,16 @@ mod tests {
 
     #[test]
     fn real_redirection_and_nested_shells_still_need_reflection() {
-        // Protected workspace metadata still requires reflection even though
-        // ordinary workspace files do not.
+        // Protected metadata (`.git`, `.tcode`) still requires reflection even
+        // though ordinary workspace files and project manifests do not.
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         for command in [
-            "echo hi > Cargo.toml",
-            "cat > Cargo.toml <<'EOF'\nfn main() {}\nEOF",
-            "bash -c 'rm -f Cargo.toml'",
-            "sh -c \"echo hi > Cargo.toml\"",
-            "bash <<'EOF'\nrm -f Cargo.toml\nEOF",
-            "bash <<< 'rm -f Cargo.toml'",
+            "echo hi > .git/config",
+            "cat > .tcode/permissions.json <<'EOF'\n{}\nEOF",
+            "bash -c 'rm -f .tcode/permissions.json'",
+            "sh -c \"echo hi > .git/hooks/pre-commit\"",
+            "bash <<'EOF'\nrm -rf .git\nEOF",
+            "bash <<< 'rm -rf .git'",
             "find . -type d -name __pycache__ -exec rm -r {} +",
             "rm -rf .git",
         ] {
@@ -2629,10 +2746,14 @@ mod tests {
             "echo hi > src/lib.rs",
             "bash -c 'rm -f src/lib.rs'",
             "find src -name '*.rs' -exec rm -f {} \\;",
+            // Project manifests are ordinary files, as in Claude Code and jcode.
+            "echo hi > Cargo.toml",
+            "cat > Cargo.toml <<'EOF'\nfn main() {}\nEOF",
+            "bash -c 'rm -f Cargo.toml'",
         ] {
             assert!(
                 reflection_prompt(command, cwd, None).is_none(),
-                "ordinary workspace files should not trigger reflection: {command}"
+                "ordinary files should not trigger reflection: {command}"
             );
         }
         for command in [

@@ -3917,28 +3917,32 @@ async fn interrupt_on_steer_cuts_the_stream_and_continues_the_run() {
 
 #[test]
 fn protected_writes_cover_agent_and_build_files() {
-    assert!(is_protected_write("write", &json!({"path": "AGENTS.md"})));
+    // Protected paths follow Claude Code: repository state and agent config.
     assert!(is_protected_write(
         "write",
-        &json!({"path": "AGENTS.override.md"})
-    ));
-    assert!(is_protected_write(
-        "edit",
         &json!({"path": ".git/hooks/pre-commit"})
-    ));
-    assert!(is_protected_write(
-        "write",
-        &json!({"path": ".github/workflows/ci.yml"})
     ));
     assert!(is_protected_write(
         "write",
         &json!({"path": ".tcode/permissions.json"})
     ));
+    assert!(is_protected_write(
+        "write",
+        &json!({"path": ".claude/settings.json"})
+    ));
+    assert!(is_protected_write("edit", &json!({"path": ".bashrc"})));
+    // Project files are ordinary working files, as in Claude Code and jcode.
+    assert!(!is_protected_write("write", &json!({"path": "AGENTS.md"})));
+    assert!(!is_protected_write("write", &json!({"path": "Cargo.toml"})));
+    assert!(!is_protected_write(
+        "write",
+        &json!({"path": ".github/workflows/ci.yml"})
+    ));
     assert!(!is_protected_write(
         "write",
         &json!({"path": "src/main.rs"})
     ));
-    assert!(!is_protected_write("read", &json!({"path": "AGENTS.md"})));
+    assert!(!is_protected_write("read", &json!({"path": ".git/config"})));
 }
 struct CaptureApprover {
     seen: Arc<Mutex<Vec<Option<Arc<ReviewContext>>>>>,
