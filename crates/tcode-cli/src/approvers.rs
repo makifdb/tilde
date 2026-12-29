@@ -2,16 +2,18 @@
 
 use super::*;
 
-/// Enforces `restricted_folders` in front of a headless approver that has no
-/// prompt channel: every call touching a restricted folder is denied.
-pub(crate) struct RestrictedApprover {
+/// Enforces permission rules in front of a headless approver that has no
+/// prompt channel: deny rules block, ask rules cannot prompt so they deny, and
+/// every call touching a restricted folder is denied. Deny rules apply in every
+/// mode, including `--yes` (yolo).
+pub(crate) struct RuleGuardApprover {
     pub(crate) inner: Arc<dyn Approver>,
     pub(crate) rules: RuleStore,
     pub(crate) cwd: std::path::PathBuf,
 }
 
 #[async_trait::async_trait]
-impl Approver for RestrictedApprover {
+impl Approver for RuleGuardApprover {
     async fn approve(
         &self,
         request: ApprovalRequest,
@@ -19,6 +21,15 @@ impl Approver for RestrictedApprover {
     ) -> ApprovalOutcome {
         if cancel.is_cancelled() {
             return ApprovalOutcome::deny("approval cancelled");
+        }
+        match self.rules.evaluate(&request) {
+            Some(RuleEffect::Deny) => {
+                return ApprovalOutcome::deny("denied by approval rule");
+            }
+            Some(RuleEffect::Ask) => {
+                return ApprovalOutcome::deny("approval required by rule; this run has no prompt");
+            }
+            _ => {}
         }
         if let Some(folder) = self.rules.restricted_hit(&request, &self.cwd) {
             return ApprovalOutcome::deny(format!(
@@ -34,6 +45,10 @@ impl Approver for RestrictedApprover {
 
     fn system_instruction(&self) -> Option<&'static str> {
         self.inner.system_instruction()
+    }
+
+    fn is_plan_mode(&self) -> bool {
+        self.inner.is_plan_mode()
     }
 }
 

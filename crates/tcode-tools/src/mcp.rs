@@ -26,8 +26,37 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Maximum bytes accepted for one JSON-RPC line from a stdio server.
 const MAX_MCP_STDIO_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum HTTP response body accepted from a remote MCP server.
+const MAX_MCP_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on `tools/list` cursor pagination.
 const MAX_MCP_TOOL_PAGES: usize = 100;
+
+/// Rejects non-loopback plain HTTP and URLs with credentials. Loopback HTTP is
+/// allowed because local MCP servers commonly use it.
+fn validate_mcp_http_url(name: &str, url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|error| format!("mcp server {name}: invalid url: {error}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "mcp server {name}: url must not embed credentials; use headers or oauth"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("mcp server {name}: url has no host"))?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        "http" => Err(format!(
+            "mcp server {name}: non-loopback MCP endpoints must use https"
+        )),
+        other => Err(format!("mcp server {name}: unsupported url scheme {other}")),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
@@ -269,13 +298,22 @@ impl HttpClient {
             .url
             .clone()
             .ok_or_else(|| format!("mcp server {name}: missing url"))?;
+        // Non-loopback MCP endpoints must use HTTPS and redirects must not be
+        // followed, so a remote server cannot redirect the client onto a
+        // private or link-local address (codex uses the same policy for its
+        // remote MCP connections).
+        validate_mcp_http_url(name, &url)?;
         let bearer = if let Some(oauth) = &config.oauth {
             Some(oauth::access_token(name, oauth, &url).await?)
         } else {
             None
         };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("mcp http client: {error}"))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             url,
             headers: config.headers.clone(),
             bearer,
@@ -351,8 +389,15 @@ impl HttpClient {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = response
-            .text()
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_MCP_HTTP_BODY_BYTES as u64)
+        {
+            return Err(format!(
+                "mcp http body exceeds {MAX_MCP_HTTP_BODY_BYTES} bytes"
+            ));
+        }
+        let text = read_bounded_http_body(response, MAX_MCP_HTTP_BODY_BYTES)
             .await
             .map_err(|error| format!("mcp http body failed: {error}"))?;
         if let Some(id) = expected_id {
@@ -379,6 +424,22 @@ impl HttpClient {
         }
         Ok((None, None))
     }
+}
+
+/// Reads a response body while enforcing a byte cap, so a hostile or broken
+/// MCP server cannot exhaust memory.
+async fn read_bounded_http_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<String, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("mcp http body exceeds {limit} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn parse_sse(text: &str, id: u64) -> Result<Value, String> {
@@ -746,6 +807,19 @@ pub fn verify_mcp_config_trust(
     allow_new: bool,
     trust_file: Option<&Path>,
 ) -> Result<McpTrustRecord, String> {
+    let (record, _) = verify_mcp_config_bytes(path, allow_new, trust_file)?;
+    Ok(record)
+}
+
+/// Reads the config once, verifies or pins its hash, and returns the exact
+/// bytes that were verified so the caller parses and runs the same content.
+/// Re-reading the file after verification let a swap between the two reads
+/// execute an unverified config.
+fn verify_mcp_config_bytes(
+    path: &Path,
+    allow_new: bool,
+    trust_file: Option<&Path>,
+) -> Result<(McpTrustRecord, Vec<u8>), String> {
     let canonical = canonical_config_path(path)?;
     let key = canonical.to_string_lossy().to_string();
     let bytes = std::fs::read(&canonical)
@@ -756,11 +830,14 @@ pub fn verify_mcp_config_trust(
         .unwrap_or_else(default_mcp_trust_file);
     let mut store = load_trust_file(&store_path)?;
     match store.configs.get(&key) {
-        Some(entry) if entry.sha256 == hash => Ok(McpTrustRecord {
-            path: key,
-            sha256: hash,
-            approved_at: entry.approved_at,
-        }),
+        Some(entry) if entry.sha256 == hash => Ok((
+            McpTrustRecord {
+                path: key,
+                sha256: hash,
+                approved_at: entry.approved_at,
+            },
+            bytes,
+        )),
         Some(entry) => {
             if !allow_new {
                 return Err(format!(
@@ -783,11 +860,14 @@ pub fn verify_mcp_config_trust(
                 },
             );
             save_trust_file(&store_path, &store)?;
-            Ok(McpTrustRecord {
-                path: key,
-                sha256: hash,
-                approved_at: now,
-            })
+            Ok((
+                McpTrustRecord {
+                    path: key,
+                    sha256: hash,
+                    approved_at: now,
+                },
+                bytes,
+            ))
         }
         None => {
             if !allow_new {
@@ -809,11 +889,14 @@ pub fn verify_mcp_config_trust(
                 },
             );
             save_trust_file(&store_path, &store)?;
-            Ok(McpTrustRecord {
-                path: key,
-                sha256: hash,
-                approved_at: now,
-            })
+            Ok((
+                McpTrustRecord {
+                    path: key,
+                    sha256: hash,
+                    approved_at: now,
+                },
+                bytes,
+            ))
         }
     }
 }
@@ -839,12 +922,18 @@ pub fn list_mcp_trust(trust_file: Option<&Path>) -> Result<Vec<McpTrustRecord>, 
         .collect())
 }
 
-fn verify_or_trust(path: &Path, allow_new: bool, trust_file: Option<&Path>) -> Result<(), String> {
-    verify_mcp_config_trust(path, allow_new, trust_file).map(|_| ())
+fn verify_or_trust(
+    path: &Path,
+    allow_new: bool,
+    trust_file: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    verify_mcp_config_bytes(path, allow_new, trust_file).map(|(_, bytes)| bytes)
 }
 
 /// Trust-checked MCP registration. When `allow_new` is true, a new or changed
-/// config hash is pinned before connecting.
+/// config hash is pinned before connecting. The config is read once and the
+/// verified bytes are parsed, so a swap after verification cannot execute an
+/// unverified config.
 pub async fn register_mcp_servers_trusted(
     registry: &mut ToolRegistry,
     path: &Path,
@@ -852,9 +941,7 @@ pub async fn register_mcp_servers_trusted(
     trust_file: Option<&Path>,
     sandbox: Option<&Sandbox>,
 ) -> Result<usize, String> {
-    verify_or_trust(path, allow_new, trust_file)?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("cannot read MCP config {}: {error}", path.display()))?;
+    let bytes = verify_or_trust(path, allow_new, trust_file)?;
     let config: ConfigFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid MCP config {}: {error}", path.display()))?;
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -955,6 +1042,45 @@ mod tests {
         assert!(verify_mcp_config_trust(&config, true, Some(&trust)).is_ok());
         assert_eq!(list_mcp_trust(Some(&trust)).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verified_config_bytes_are_the_bytes_that_are_parsed() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-mcp-verified-bytes-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("mcp.json");
+        let trust = dir.join("trust.json");
+        let body = r#"{"servers":{"echo":{"command":"echo"}}}"#;
+        std::fs::write(&config, body).unwrap();
+        trust_mcp_config(&config, Some(&trust)).unwrap();
+        let (_, bytes) = verify_mcp_config_bytes(&config, false, Some(&trust)).unwrap();
+        assert_eq!(bytes, body.as_bytes());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_urls_require_https_off_loopback_and_no_credentials() {
+        assert!(validate_mcp_http_url("local", "http://127.0.0.1:8080/mcp").is_ok());
+        assert!(validate_mcp_http_url("local", "http://localhost:8080/mcp").is_ok());
+        assert!(validate_mcp_http_url("remote", "https://example.com/mcp").is_ok());
+        assert!(validate_mcp_http_url("remote", "http://example.com/mcp")
+            .unwrap_err()
+            .contains("must use https"));
+        assert!(
+            validate_mcp_http_url("remote", "https://user:pass@example.com/mcp")
+                .unwrap_err()
+                .contains("credentials")
+        );
+        assert!(validate_mcp_http_url("remote", "ftp://example.com/mcp")
+            .unwrap_err()
+            .contains("unsupported url scheme"));
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl ApprovalRule {
                 .args
                 .get("path")
                 .and_then(Value::as_str)
-                .is_some_and(|path| match_path(pattern, path)),
+                .is_some_and(|path| match_path(pattern, path, request_cwd(request).as_deref())),
             ArgKind::None => glob_match(pattern, &request.tool),
         }
     }
@@ -171,7 +171,9 @@ const LAUNCHER_COMMANDS: &[&str] = &[
     "timeout",
 ];
 
-const OPAQUE_COMMANDS: &[&str] = &["eval", "xargs", "source", "."];
+const OPAQUE_COMMANDS: &[&str] = &[
+    "eval", "xargs", "source", ".", "awk", "gawk", "nawk", "mawk",
+];
 
 fn is_simple_literal_command(command: &str) -> bool {
     let Some(words) = literal_shell_words(command) else {
@@ -277,24 +279,61 @@ fn reinterpretable_exec_arg(executable: &str, args: &[String]) -> bool {
         "sort" | "tree" => has_short_flag(args, 'o'),
         "date" => has_short_flag(args, 's'),
         "sed" => has_short_flag(args, 'i') || args.iter().any(|arg| sed_script_writes(arg)),
-        "awk" | "gawk" | "nawk" | "mawk" => has_short_flag(args, 'i'),
         _ => false,
     }
 }
 
-fn match_path(pattern: &str, path: &str) -> bool {
-    let pattern = normalize_rule_path(pattern);
-    let path = normalize_rule_path(path);
+/// Directory the request path should be resolved against. The reviewer
+/// context carries the session cwd; headless callers without one fall back to
+/// the process directory.
+fn request_cwd(request: &ApprovalRequest) -> Option<PathBuf> {
+    request
+        .context
+        .as_ref()
+        .map(|context| context.cwd.clone())
+        .or_else(|| std::env::current_dir().ok())
+}
+
+/// Matches a path rule against both the raw spelling and the workspace-relative
+/// spelling of an absolute path, so `Write(src/*)` still denies
+/// `/abs/repo/src/main.rs` (opencode resolves the target against the project
+/// directory before comparing).
+fn match_path(pattern: &str, path: &str, cwd: Option<&Path>) -> bool {
+    let normalized_pattern = normalize_rule_path(pattern);
+    let normalized_path = normalize_rule_path(path);
+    if path_matches(&normalized_pattern, &normalized_path) {
+        return true;
+    }
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let normalized_cwd = normalize_rule_path(&cwd.to_string_lossy());
+    if normalized_path.starts_with('/') {
+        if let Some(relative) = normalized_path.strip_prefix(&format!("{normalized_cwd}/")) {
+            if path_matches(&normalized_pattern, relative) {
+                return true;
+            }
+        }
+    } else if normalized_pattern.starts_with('/') {
+        let absolute = normalize_rule_path(&format!("{normalized_cwd}/{normalized_path}"));
+        if path_matches(&normalized_pattern, &absolute) {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_matches(pattern: &str, path: &str) -> bool {
     if pattern == "*" {
         return true;
     }
     if pattern.contains(['*', '?']) {
         // `*` and `?` do not cross a path separator, so `src/*` cannot match
         // `src/../AGENTS.md` or `src/a/b.rs`.
-        globset::GlobBuilder::new(&pattern)
+        globset::GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
-            .map(|glob| glob.compile_matcher().is_match(&path))
+            .map(|glob| glob.compile_matcher().is_match(path))
             .unwrap_or(false)
     } else {
         path == pattern
@@ -962,6 +1001,8 @@ mod tests {
             ("Bash(eval:*)", "eval ls"),
             ("Bash(xargs:*)", "xargs rm"),
             ("Bash(env:*)", "env FOO=1 rm -rf /"),
+            ("Bash(awk:*)", "awk 'BEGIN{system(\"rm -rf /\")}'"),
+            ("Bash(gawk:*)", "gawk 'BEGIN{system(\"id\")}'"),
         ];
         for (rule, command) in cases {
             let rule = ApprovalRule::parse(RuleEffect::Allow, rule).unwrap();
@@ -1008,5 +1049,27 @@ mod tests {
         let boundary = ApprovalRule::parse(RuleEffect::Deny, "Write(src/foo*)").unwrap();
         assert!(boundary.matches(&write("src/foobar")));
         assert!(!boundary.matches(&write("src/foobar/baz")));
+    }
+
+    #[test]
+    fn path_rules_match_absolute_paths_inside_the_workspace() {
+        let rule = ApprovalRule::parse(RuleEffect::Deny, "Write(src/*)").unwrap();
+        let cwd = std::path::Path::new("/work/repo");
+        let request = |path: &str| {
+            let mut request = request("write", ToolTier::Write, json!({"path": path}));
+            request.context = Some(std::sync::Arc::new(crate::review::ReviewContext {
+                user_messages: Vec::new(),
+                recent_actions: Vec::new(),
+                project: None,
+                cwd: cwd.to_path_buf(),
+            }));
+            request
+        };
+        assert!(rule.matches(&request("/work/repo/src/main.rs")));
+        assert!(!rule.matches(&request("/work/repo/docs/readme.md")));
+        assert!(!rule.matches(&request("/other/src/main.rs")));
+
+        let absolute = ApprovalRule::parse(RuleEffect::Deny, "Write(/work/repo/src/*)").unwrap();
+        assert!(absolute.matches(&request("src/main.rs")));
     }
 }

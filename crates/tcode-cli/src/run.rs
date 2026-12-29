@@ -110,7 +110,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         (None, None)
     };
 
-    let wrap_restricted = approver_override.is_none() && rules.has_restricted_folders();
+    let wrap_rules = approver_override.is_none();
     let mut setup = build_setup(
         &args,
         &settings,
@@ -121,8 +121,8 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         &loaded_config,
     )
     .await?;
-    if wrap_restricted {
-        setup.approver = Arc::new(RestrictedApprover {
+    if wrap_rules {
+        setup.approver = Arc::new(RuleGuardApprover {
             inner: setup.approver.clone(),
             rules: rules.clone(),
             cwd: cwd.clone(),

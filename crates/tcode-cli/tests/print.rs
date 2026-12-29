@@ -964,3 +964,47 @@ fn auto_mode_deny_rule_beats_an_allow_rule() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("denied"), "{stderr}");
 }
+
+#[test]
+fn yolo_mode_still_honors_deny_rules() {
+    let dir = std::env::temp_dir().join(format!(
+        "tcode-yolo-deny-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = dir.join("write.jsonl");
+    std::fs::write(
+        &fixture,
+        concat!(
+            "{\"ToolCallDelta\":{\"index\":0,\"id\":\"c\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"denied.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}\n",
+            "{\"Done\":{\"stop\":\"stop\"}}\n",
+            "{\"Text\":\"done\"}\n",
+            "{\"Done\":{\"stop\":\"stop\"}}\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "--yes",
+            "--deny",
+            "Write(*)",
+            "--replay",
+            fixture.to_str().unwrap(),
+            "-p",
+            "run",
+        ])
+        .output()
+        .expect("spawn tcode");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("denied by approval rule"), "{stderr}");
+    assert!(
+        !dir.join("denied.txt").exists(),
+        "deny rule must block writes in yolo mode"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

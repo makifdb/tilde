@@ -273,7 +273,10 @@ fn is_protected_rm_target(arg: &str) -> bool {
     if let Some(rest) = shell_home_rest(arg) {
         return rest.is_empty() || rest == "Library" || covers_home_glob(rest);
     }
-    let trimmed = arg.trim_end_matches('/');
+    // Normalize lexical aliases (`//etc`, `/./etc`, `/etc/../etc`) before
+    // matching, mirroring jcode's command-risk path normalization.
+    let normalized = normalize_target_path(arg);
+    let trimmed = normalized.trim_end_matches('/');
     if trimmed.is_empty() {
         return true;
     }
@@ -295,7 +298,13 @@ fn is_protected_rm_target(arg: &str) -> bool {
             | "/var/tmp"
             | "/tmp"
             | "/private"
+            | "/opt"
+            | "/root"
+            | "/srv"
+            | "/home"
+            | "/boot"
     ) || is_user_home_root(core)
+        || is_linux_home_root(core)
 }
 
 /// Returns the part of a `~`/`$HOME`/`${HOME}` argument after the prefix.
@@ -342,24 +351,22 @@ fn is_user_home_root(target: &str) -> bool {
     !rest.is_empty() && !rest.contains('/') && rest != "*"
 }
 
+/// `/home/<name>`: a Linux user's home directory itself, not a project below it.
+fn is_linux_home_root(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("/home/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest != "*"
+}
+
 fn catastrophic_reason(command: &str) -> Option<String> {
     let normalized = command.replace('\n', " ");
-    let lower = normalized.to_ascii_lowercase();
 
     if fork_bomb(command) {
         return Some("fork bomb".to_string());
     }
-    for token in ["mkfs", "shutdown", "reboot", "poweroff", "halt"] {
-        if first_word_is(&lower, token)
-            || (token == "mkfs"
-                && lower
-                    .split_whitespace()
-                    .next()
-                    .map(|first| first.starts_with("mkfs"))
-                    .unwrap_or(false))
-        {
-            return Some(format!("catastrophic command: {token}"));
-        }
+    if let Some(token) = catastrophic_command_token(command) {
+        return Some(format!("catastrophic command: {token}"));
     }
     if dd_writes_block_device(command) {
         return Some("dd to a block device".to_string());
@@ -392,12 +399,71 @@ fn destructive_sensitive_target(command: &str) -> bool {
     })
 }
 
-fn first_word_is(command: &str, word: &str) -> bool {
-    command
-        .split_whitespace()
-        .next()
-        .map(|first| first.trim_matches(|ch| ch == '\'' || ch == '"') == word)
-        .unwrap_or(false)
+/// Matches a system power/format command after unwrapping launchers such as
+/// `sudo`, `env X=1`, `nohup` or `timeout 5`, mirroring codex's
+/// `is_dangerous_command` wrapper unwrapping. Matching only the first literal
+/// word let `sudo reboot` and `env X=1 reboot` fall through to `Confirm`, which
+/// yolo mode auto-allows.
+fn catastrophic_command_token(command: &str) -> Option<String> {
+    const TOKENS: &[&str] = &["mkfs", "shutdown", "reboot", "poweroff", "halt"];
+    for words in split_shell_segments(command) {
+        let index = leading_command_index(&words);
+        let Some(first) = words.get(index) else {
+            continue;
+        };
+        let name = first
+            .text
+            .rsplit('/')
+            .next()
+            .unwrap_or(&first.text)
+            .to_ascii_lowercase();
+        for token in TOKENS {
+            if name == *token || (token == &"mkfs" && name.starts_with("mkfs")) {
+                return Some((*token).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Lexically normalizes a path argument so `//etc`, `/./etc` and `/etc/../etc`
+/// compare like `/etc`. Expands a leading `~`/`$HOME`/`${HOME}` to `/` so the
+/// caller's home-relative handling sees the same shape.
+fn normalize_target_path(raw: &str) -> String {
+    let expanded = expand_home_prefix(raw);
+    let absolute = expanded.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in expanded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Replaces a leading `~`/`$HOME`/`${HOME}` with `/` so the remainder is an
+/// absolute path. Other inputs are returned unchanged.
+fn expand_home_prefix(raw: &str) -> String {
+    for prefix in ["${HOME}", "$HOME", "~"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return "/".to_string();
+            }
+            if rest.starts_with('/') {
+                return rest.to_string();
+            }
+        }
+    }
+    raw.to_string()
 }
 
 fn dd_writes_block_device(command: &str) -> bool {
@@ -454,14 +520,13 @@ fn recursive_permission_root(command: &str) -> bool {
         if !recursive {
             continue;
         }
-        let Some(target) = args
+        // Every operand counts, not just the last: `chmod -R 000 / /tmp/x`
+        // puts the root first and a harmless path last.
+        if args
             .iter()
-            .rev()
-            .find(|word| !word.text.is_empty() && !word.text.starts_with('-'))
-        else {
-            continue;
-        };
-        if target.text == "/" || target.text == "/*" || is_protected_rm_target(&target.text) {
+            .filter(|word| !word.text.is_empty() && !word.text.starts_with('-'))
+            .any(|word| is_protected_rm_target(&word.text))
+        {
             return true;
         }
     }
@@ -1348,15 +1413,38 @@ fn lex_word(text: &str) -> Option<ShellWord> {
 fn leading_command_index(words: &[ShellWord]) -> usize {
     let mut index = 0usize;
     let mut wrapped = false;
-    // Skip wrappers and leading environment assignments.
+    let mut positional_skip = 0usize;
+    // Skip wrappers and leading environment assignments, matching the wrapper
+    // set jcode's command-risk uses. Option arity is wrapper-specific so
+    // `nice -n 10 reboot` and `timeout 5 reboot` unwrap correctly.
     while let Some(word) = words.get(index) {
         let text = word.text.as_str();
         let name = text.rsplit('/').next().unwrap_or(text);
         if matches!(
             name,
-            "sudo" | "doas" | "env" | "command" | "nohup" | "time" | "builtin" | "exec"
+            "sudo"
+                | "doas"
+                | "env"
+                | "command"
+                | "nohup"
+                | "time"
+                | "builtin"
+                | "exec"
+                | "nice"
+                | "ionice"
+                | "timeout"
+                | "setsid"
+                | "stdbuf"
+                | "chroot"
+                | "su"
+                | "watch"
         ) {
             wrapped = true;
+            // `timeout DURATION COMMAND` and `chroot NEWROOT COMMAND` take one
+            // positional operand before the real command.
+            if matches!(name, "timeout" | "chroot") {
+                positional_skip = positional_skip.saturating_add(1);
+            }
             index += 1;
             continue;
         }
@@ -1365,8 +1453,30 @@ fn leading_command_index(words: &[ShellWord]) -> usize {
             continue;
         }
         if wrapped && text.starts_with('-') {
-            let takes_value = matches!(text, "-u" | "--user" | "-g" | "--group" | "-C" | "--chdir");
+            let takes_value = matches!(
+                text,
+                "-u" | "--user"
+                    | "-g"
+                    | "--group"
+                    | "-C"
+                    | "--chdir"
+                    | "-n"
+                    | "--adjustment"
+                    | "-s"
+                    | "--signal"
+                    | "-k"
+                    | "--kill-after"
+                    | "-c"
+                    | "--class"
+                    | "-P"
+                    | "--max-procs"
+            );
             index += if takes_value { 2 } else { 1 };
+            continue;
+        }
+        if positional_skip > 0 {
+            positional_skip -= 1;
+            index += 1;
             continue;
         }
         break;
@@ -2287,6 +2397,46 @@ mod tests {
             assert!(
                 !auto_exec_allowed_in(command, Some(cwd)),
                 "must not be auto-allowed: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn catastrophic_commands_unwrap_launchers_and_normalize_paths() {
+        for command in [
+            "sudo reboot",
+            "env X=1 reboot",
+            "nohup shutdown",
+            "timeout 5 reboot",
+            "nice -n 10 poweroff",
+            "doas halt",
+            "command reboot",
+            "rm -rf //etc",
+            "rm -rf /./etc",
+            "rm -rf /etc/../etc",
+            "rm -rf /home/someone",
+            "rm -rf /opt",
+            "rm -rf /root",
+            "rm -rf /srv",
+            "chmod -R 000 / /tmp/x",
+            "chown -R nobody /tmp/x /",
+        ] {
+            assert_eq!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should be catastrophic: {command}"
+            );
+        }
+        for command in [
+            "rm -rf /home/someone/project/target",
+            "rm -rf /opt/homebrew/Cellar/foo",
+            "chmod -R 755 /tmp/foo",
+            "timeout 5 cargo test",
+        ] {
+            assert_ne!(
+                review_command(command).risk,
+                RiskLevel::Catastrophic,
+                "should not be catastrophic: {command}"
             );
         }
     }

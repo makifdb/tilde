@@ -114,6 +114,37 @@ pub struct Sandbox {
     network: bool,
     workspace_under_temp: bool,
     temp_dir: Option<PathBuf>,
+    /// Resolved bubblewrap path captured once at construction so a PATH change
+    /// after probing cannot swap the sandbox wrapper.
+    bwrap_path: PathBuf,
+}
+
+/// Lexically normalizes a path without touching the filesystem: collapses `.`
+/// and `..` segments so a root that does not exist yet is still a clean path.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != ".." && last != "/") {
+                    parts.pop();
+                } else {
+                    parts.push(component.as_os_str().to_os_string());
+                }
+            }
+            other => parts.push(other.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
 }
 
 fn is_under_temp(path: &Path, temp_dir: Option<&Path>) -> bool {
@@ -134,7 +165,12 @@ impl Sandbox {
     pub fn new(kind: SandboxKind, cwd: &Path, roots: &[PathBuf]) -> Self {
         let mut writable = Vec::new();
         for path in std::iter::once(cwd).chain(roots.iter().map(PathBuf::as_path)) {
-            let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            // Resolve symlinks when the root exists; fall back to lexical
+            // normalization so a non-existent root is still a normalized path
+            // instead of being added verbatim.
+            let path = path
+                .canonicalize()
+                .unwrap_or_else(|_| lexical_normalize(path));
             if !writable.iter().any(|existing| existing == &path) {
                 writable.push(path);
             }
@@ -156,6 +192,7 @@ impl Sandbox {
             }
         }
         let profile = seatbelt_profile(&writable, false);
+        let bwrap_path = resolve_bwrap_path();
         Self {
             kind,
             profile,
@@ -164,6 +201,7 @@ impl Sandbox {
             network: false,
             workspace_under_temp,
             temp_dir,
+            bwrap_path,
         }
     }
 
@@ -244,7 +282,7 @@ impl Sandbox {
                 args.push(self.cwd.to_string_lossy().into_owned());
                 args.push(shell.to_string_lossy().into_owned());
                 args.extend(shell_args.iter().cloned());
-                (PathBuf::from("bwrap"), args)
+                (self.bwrap_path.clone(), args)
             }
             SandboxKind::Landlock => {
                 let exe =
@@ -438,6 +476,22 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Resolves the bubblewrap binary once. On Linux the probe result is reused so
+/// the wrapper cannot be swapped by a PATH change between probing and spawn
+/// (codex resolves its bundled bwrap the same way).
+fn resolve_bwrap_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(program) = find_in_path("bwrap") {
+            if let Ok(canonical) = program.canonicalize() {
+                return canonical;
+            }
+            return program;
+        }
+    }
+    PathBuf::from("bwrap")
 }
 
 #[cfg(target_os = "linux")]
