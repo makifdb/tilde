@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A new push to a pull request cancels its stale run; pushes to main keep a
+  # group per commit so every commit gets a verdict (opencode/pi do the same).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -33,10 +39,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Install tmux
         run: |
@@ -46,7 +52,7 @@ jobs:
           fi
 
       - name: Build release binary
-        run: cargo build --release -p tcode
+        run: cargo build --release --locked -p tcode
 
       - name: Binary size gate
         run: ./scripts/check_binary_size.sh target/release/tcode
@@ -76,6 +82,56 @@ jobs:
           path: ${{ runner.temp }}/eval-deterministic.json
           if-no-files-found: ignore
 
+  msrv:
+    name: MSRV check (rust-version from Cargo.toml)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read MSRV from Cargo.toml
+        id: msrv
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ -z "$msrv" ]; then
+            echo "Could not find rust-version in workspace Cargo.toml" >&2
+            exit 1
+          fi
+          echo "msrv=$msrv" >> "$GITHUB_OUTPUT"
+          echo "MSRV: $msrv"
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.msrv }}
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # goose runs the same `cargo check --workspace --locked --all-targets`
+      # gate against the workspace `rust-version`.
+      - name: Check with MSRV toolchain
+        run: cargo check --workspace --locked --all-targets
+        env:
+          CARGO_INCREMENTAL: "0"
+
+  deny:
+    name: cargo-deny (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # codex, goose and omp all run cargo-deny in CI; the config lives in
+      # deny.toml at the workspace root.
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ./Cargo.toml
+          command: check advisories licenses sources bans
+
   macos:
     name: test and smoke (macos)
     runs-on: macos-latest
@@ -96,13 +152,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release -p tcode
+        run: cargo build --release --locked -p tcode
 
       - name: Binary size gate
         run: ./scripts/check_binary_size.sh target/release/tcode
@@ -115,7 +171,7 @@ jobs:
           done
 
   windows:
-    name: build and check (windows)
+    name: build, check and test (windows)
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:
@@ -137,13 +193,23 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check all targets
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --locked
+
+      # jcode compiles its tests on Windows on every push and opencode runs the
+      # full Windows unit suite on pushes to its main branch. Running the tests
+      # on push only keeps PRs fast while still covering platform-specific code.
+      - name: Compile tests
+        run: cargo test --workspace --locked --no-run
+
+      - name: Test (push to main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release -p tcode
+        run: cargo build --release --locked -p tcode
 
       - name: Windows sandbox smoke
         shell: pwsh

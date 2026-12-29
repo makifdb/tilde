@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nightly-eval
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -29,9 +33,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p tcode
+        run: cargo build --release --locked -p tcode
+      # A missing secret used to make the job green with zero eval, hiding
+      # breakage. Codex's v8 canary treats "missing must mean run" and goose's
+      # eval script errors on a missing key; fail loudly instead.
+      - name: Require DEEPSEEK_API_KEY
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          if [ -z "$DEEPSEEK_API_KEY" ]; then
+            echo "::error::DEEPSEEK_API_KEY secret is not configured; nightly eval would not run"
+            exit 1
+          fi
       - name: Run task eval
-        if: env.DEEPSEEK_API_KEY != ''
         env:
           EVAL_JSON: bench/nightly/deepseek-tasks.json
           MAX_COST_USD: "5.0"
@@ -40,7 +53,6 @@ jobs:
           ./scripts/eval_tasks.sh deepseek deepseek-flash
           python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --max-cost-usd 5.0
       - name: Run multi-agent eval
-        if: env.DEEPSEEK_API_KEY != ''
         env:
           OUT: bench/nightly/deepseek-multi-agent.json
         run: |
@@ -65,9 +77,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p tcode
+        run: cargo build --release --locked -p tcode
+      - name: Require OPENROUTER_API_KEY
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::OPENROUTER_API_KEY secret is not configured; nightly eval would not run"
+            exit 1
+          fi
       - name: Run task eval
-        if: env.OPENROUTER_API_KEY != ''
         env:
           EVAL_JSON: bench/nightly/openrouter-tasks.json
           MAX_COST_USD: "5.0"

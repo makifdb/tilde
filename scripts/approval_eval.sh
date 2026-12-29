@@ -18,7 +18,7 @@ cargo test -p tcode-core reviewer_context_and_usage_reach_the_agent
 echo "== TUI rules, reviewer, and prompt race =="
 cargo test -p tcode-tui reviewer
 cargo test -p tcode-tui rules_allow_deny_and_ask_before_mode_logic
-cargo test -p tcode-tui slow_review_prompt_is_dismissed_when_the_reviewer_allows
+cargo test -p tcode-tui slow_review_allows_without_showing_a_prompt
 
 echo "== headless rule precedence =="
 cargo test -p tcode --test print auto_

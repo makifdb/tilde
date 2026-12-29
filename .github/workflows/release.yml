@@ -48,7 +48,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release -p tcode --target ${{ matrix.target }}
+        run: cargo build --release --locked -p tcode --target ${{ matrix.target }}
 
       - name: Package
         shell: bash

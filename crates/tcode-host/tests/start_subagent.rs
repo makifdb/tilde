@@ -30,6 +30,9 @@ async fn subagent_started_in_an_empty_session_survives_the_first_prompt() {
     let _ = std::fs::remove_dir_all(&root);
     let cwd = root.join("workspace");
     std::fs::create_dir_all(&cwd).unwrap();
+    // Save and restore the process-wide override so a sibling test in this
+    // binary cannot inherit a stale session root.
+    let previous = std::env::var_os(SESSION_DIR_ENV);
     std::env::set_var(SESSION_DIR_ENV, root.join("sessions"));
 
     let manager = Arc::new(SubagentManager::new());
@@ -110,5 +113,9 @@ async fn subagent_started_in_an_empty_session_survives_the_first_prompt() {
         .filter(|message| message.kind == Some(MessageKind::SubagentLaunch))
         .count();
     assert_eq!(launches, 1, "only the started subagent is announced");
+    match previous {
+        Some(value) => std::env::set_var(SESSION_DIR_ENV, value),
+        None => std::env::remove_var(SESSION_DIR_ENV),
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
