@@ -132,14 +132,16 @@ also carry a stable per-session `prompt_cache_key`.
 ## Retries and timeouts
 
 Transport failures are classified instead of surfaced as strings. A connect
-error, a 429 or a 5xx is retried up to 4 attempts with 400 ms → 8 s exponential
-backoff (±10% jitter); `Retry-After` is honored but never exceeds the 8 s cap or
-the attempt budget. A 400/401/404 fails immediately with the status, the response
-body and one next step (`check the API key ...`, `check --model and --base-url`).
-Requests time out after 30 s waiting for headers, and a stream that delivers no
-bytes for 120 s fails as stalled. A retry only happens before any text or tool
-call reached the transcript; later failures end the run instead of duplicating
-output.
+error, a 429 or a 5xx is retried by the provider (3 attempts, 400 ms → 800 ms
+exponential backoff with ±10% jitter) and by the agent turn loop (2 more
+attempts when nothing was streamed yet), so a turn makes at most 3 stream
+attempts. `Retry-After` is honored but capped at 60 s and never exceeds the
+attempt budget. A 400/401/404 fails immediately with the status, the response
+body (bounded to 64 KiB) and one next step (`check the API key ...`,
+`check --model and --base-url`). Requests time out after 30 s waiting for
+headers, and a stream that delivers no bytes for 120 s fails as stalled. A retry
+only happens before any text or tool call reached the transcript; later
+failures end the run instead of duplicating output.
 
 ## Compaction
 
@@ -195,11 +197,17 @@ spills its selected window when byte-capped.
 
 Sessions are append-only JSONL with a single-writer lock: a second process on
 the same file is refused instead of interleaving records, the log is fsynced at
-every turn boundary, and a partially written last line is ignored on load.
+every turn boundary, and a partially written last line is truncated and saved to
+`<session>.jsonl.bak` (a recovery notice is shown on open). A complete line that
+cannot be parsed (corrupt JSON, a non-UTF-8 line, or an unknown record type from
+a newer release) is skipped instead of truncating the log, and its raw bytes are
+saved to `<session>.corrupt.jsonl`.
 A rebuildable `<session>.idx` sidecar caches the entry offsets and session
 metadata so resume does not rescan the log; it is validated against file-length
 and head/tail fingerprints, catches up appended tails, and falls back to a full
-scan (rewriting itself) when missing or stale.
+scan (rewriting itself) when missing or stale. Metadata updates mark the sidecar
+stale and flush it on the next `sync()` or structural switch instead of
+rewriting it on every todo/usage update.
 `--continue` opens the newest session of the current directory.
 
 ```sh

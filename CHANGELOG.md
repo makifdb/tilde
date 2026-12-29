@@ -32,6 +32,18 @@ semantic versioning once releases begin.
 
 ### Changed
 
+- **Rule enforcement in every mode**: deny and ask rules now apply to headless `--yes`/`--auto` runs through a shared rule guard; a headless ask rule denies because there is no prompt. Previously `--yes` used `ApprovalPolicy::AllowAll`, which bypassed the rule store entirely, so `--deny 'Write(*)'` still wrote the file.
+- **Session recovery**: a complete but unparseable session line (corrupt JSON, a non-UTF-8 line, or an unknown record type from a newer release) is skipped instead of truncating the log at that offset; the raw bytes are saved to `<session>.corrupt.jsonl`. Only an unterminated final line is a torn tail and gets the `.jsonl.bak` treatment.
+- **Sidecar writes**: metadata updates mark the sidecar stale and flush on the next `sync()` or structural switch instead of rewriting the whole index on every todo/usage/title update.
+- **Bash catastrophic guard**: launchers (`sudo`, `env`, `nohup`, `timeout`, `nice`, ...) are unwrapped before matching power/format commands, paths are lexically normalized (`//etc`, `/./etc`, `/etc/../etc`), `/home/<user>`, `/opt`, `/root`, `/srv` and `/boot` are protected, and `chmod`/`chown -R` checks every operand. `awk` joins the opaque programs that allow rules cannot match.
+- **Path rules**: `Write(src/*)` and friends now match absolute paths inside the workspace by resolving them against the session cwd.
+- **MCP**: the trust check reads the config once and parses the same verified bytes; remote HTTP endpoints require HTTPS (loopback HTTP allowed), reject embedded credentials, do not follow redirects, and cap response bodies at 8 MiB.
+- **Sandbox**: bubblewrap's path is resolved once at construction and reused; unresolvable writable roots are lexically normalized instead of added verbatim.
+- **Provider retries**: the default retry policy now retries (3 attempts) instead of making one attempt; a server `Retry-After` is capped at 60 s; error response bodies are read with a 64 KiB cap and the connect timeout; the SSE decoder uses a scan cursor instead of rescanning the buffer per chunk; Gemini `thoughtSignature` values are recorded and replayed on the next request.
+- **Compaction**: a summarization call retries retryable failures; `CompactionFailed` is emitted on cancellation and checkpoint-write failure; a compaction failure ends the run as `RunEnd::Error` instead of `Aborted`.
+- **TUI**: pasted attachment paths are sniffed and decoded off the UI thread, the session picker lists sessions off the UI thread, `display_width_from` walks graphemes without allocating, the composer caches its wrapped rows per frame, `truncate_text` uses display width, and one `active_modal()` priority drives input, rendering and footers.
+- **Manual `/compact`** is cancellable: `Abort` stops it instead of blocking the host loop.
+- **CI**: concurrency group, `--locked` everywhere, an MSRV job, a cargo-deny job with `deny.toml`, Windows test compilation plus main-branch tests, and nightly evals fail when their secret is missing instead of silently passing.
 - **Claude thinking**: Claude 4.6 and later now receive adaptive thinking with `output_config.effort` and no `temperature`; they rejected the previous `budget_tokens` form with a 400. Older models keep the token budget.
 - **Rename**: binary, crates, environment variables (`TCODE_*`), XDG config/data/cache/state paths and the project state directory (`.tcode/`) now consistently use the `tcode` name; legacy `t-agent` paths are no longer read.
 - **Session recovery**: a torn, unterminated or non-UTF-8 session tail is saved to a `.jsonl.bak` backup and truncated at the last intact record instead of silently hiding later records; opening the session surfaces a recovery notice.

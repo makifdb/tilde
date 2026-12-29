@@ -28,7 +28,11 @@
 Modes: `manual` (prompt), `auto` (deterministic safe allowlist + reviewer),
 `yolo` (allow everything without prompting; deny rules and catastrophic
 commands still block), and `plan` (the read-only mode: reads plus the `plan`
-tool under `.tcode/plans/`). `--yes` starts in yolo mode.
+tool under `.tcode/plans/`). `--yes` starts in yolo mode. Deny and ask rules
+apply in every mode, including `yolo`/`--yes`; a headless run has no prompt, so
+an ask rule denies (Claude Code blocks deny rules in every mode, including
+`bypassPermissions`, and codex applies `Decision::Forbidden` regardless of the
+approval policy).
 
 `--sandbox` enables the OS bash sandbox:
 
@@ -67,9 +71,13 @@ tcode --mcp-config path/to/mcp.json --trust-mcp ...
 ```
 
 Pins live in `$XDG_CONFIG_HOME/tcode/mcp-trust.json` (or
-`TCODE_MCP_TRUST_FILE`). When `--sandbox` is active, stdio MCP servers are
-launched through the same sandbox wrapper. MCP tools are lazy, `Exec` tier and
-require approval outside yolo mode (`--yes`).
+`TCODE_MCP_TRUST_FILE`). The config is read once: the hash is verified against
+the exact bytes that are then parsed and executed, so a swap between verification
+and use cannot run an unverified config. Remote HTTP MCP endpoints must use
+HTTPS (loopback HTTP is allowed), URLs must not embed credentials, redirects are
+not followed, and response bodies are capped at 8 MiB. When `--sandbox` is
+active, stdio MCP servers are launched through the same sandbox wrapper. MCP
+tools are lazy, `Exec` tier and require approval outside yolo mode (`--yes`).
 
 ## Hooks and project files
 
@@ -162,6 +170,12 @@ repository cannot grant itself permission.
   "deny": ["Bash(rm -rf /*)"]
 }
 ```
+
+Path rules match both the raw spelling and the workspace-relative spelling of an
+absolute path, so `Write(src/*)` still denies `/abs/repo/src/main.rs`. Allow
+rules never match a launcher (`sudo`, `env`, ...) or an opaque program (`awk`,
+`eval`, `xargs`, interpreters with `-c`), because those can run arbitrary
+commands.
 
 ## Bash sandbox details
 

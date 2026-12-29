@@ -99,6 +99,9 @@ Environment overrides:
 - `TCODE_AUTH_STORE` — credential backend.
 - `TCODE_API_KEY_HELPER` — shell command printing an API key.
 - `TCODE_MODEL_CATALOG_URL`, `TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`, `TCODE_OFFLINE`.
+- `TCODE_SESSION_DIR` — override the sessions root (`$XDG_DATA_HOME/tcode/sessions`).
+- `TCODE_SEARCH_PROVIDER`, `TCODE_SEARCH_PROVIDERS`, `TCODE_SEARCH_KEYLESS`, `TCODE_SEARCH_TIMEOUT_SECS`, `TCODE_SEARCH_BASE_URL`, `TCODE_SEARCH_API_KEY_ENV`, `TCODE_SEARCH_API_KEY`, `TCODE_WEB_FETCH_BACKEND`, `TCODE_WEB_FETCH_TIMEOUT_SECS` — web tool configuration.
+- `TCODE_HOME` — install prefix used by `scripts/install_tcode.sh`.
 - `TCODE_HOOKS_DISABLED=1` — disable all hooks.
 - `TCODE_NOTIFY=off|0|false` — disable completion notifications (`on|1|true` enables; the environment wins over config).
 - `TCODE_MCP_TRUST_FILE` — override MCP trust pin file.
