@@ -1895,7 +1895,7 @@ fn invalid_utf8_tail_is_repaired_instead_of_hiding_records() {
         std::process::id(),
         crate::storage::random_token()
     ));
-    let backup = path.with_extension("jsonl.bak");
+    let backup = path.with_extension("corrupt.jsonl");
     let files = [path.clone(), sidecar_path(&path), backup.clone()];
     for file in &files {
         let _ = std::fs::remove_file(file);
@@ -1917,6 +1917,56 @@ fn invalid_utf8_tail_is_repaired_instead_of_hiding_records() {
     assert_eq!(messages[0].text(), "kept");
     assert!(session.take_recovery_notice().is_some());
     assert_eq!(std::fs::read(&backup).unwrap(), b"\xff\xfe\n");
+    for file in &files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[test]
+fn corrupt_middle_line_is_skipped_without_truncating_the_log() {
+    let path = std::env::temp_dir().join(format!(
+        "tcode-session-corrupt-{}-{}.jsonl",
+        std::process::id(),
+        crate::storage::random_token()
+    ));
+    let corrupt_backup = path.with_extension("corrupt.jsonl");
+    let torn_backup = path.with_extension("jsonl.bak");
+    let files = [
+        path.clone(),
+        sidecar_path(&path),
+        corrupt_backup.clone(),
+        torn_backup.clone(),
+    ];
+    for file in &files {
+        let _ = std::fs::remove_file(file);
+    }
+    {
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.append(&Message::user("first")).unwrap();
+    }
+    // Insert a complete but unparseable record in the middle of the log.
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{not json}\n").unwrap();
+        file.write_all(b"{\"type\":\"future_record_type\",\"x\":1}\n")
+            .unwrap();
+    }
+    {
+        let (mut session, messages) = Session::open(&path).unwrap();
+        assert_eq!(messages.len(), 1);
+        let notice = session.take_recovery_notice().expect("recovery notice");
+        assert!(notice.contains("corrupt record"), "{notice}");
+        session.append(&Message::user("second")).unwrap();
+    }
+    let (_session, messages) = Session::open(&path).unwrap();
+    let texts: Vec<String> = messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["first", "second"]);
+    assert_eq!(std::fs::read(&corrupt_backup).unwrap(), b"{not json}\n");
+    assert!(!torn_backup.exists());
     for file in &files {
         let _ = std::fs::remove_file(file);
     }
@@ -2157,4 +2207,59 @@ fn append_record_serializes_and_writes_in_one_call() {
     let value: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();
     assert_eq!(value["type"], "leaf");
     assert_eq!(value["id"], 7);
+}
+
+#[test]
+fn metadata_mutations_defer_sidecar_writes_until_sync() {
+    let path = std::env::temp_dir().join(format!(
+        "tcode-sidecar-defer-{}-{}.jsonl",
+        std::process::id(),
+        crate::storage::random_token()
+    ));
+    let sidecar = sidecar_path(&path);
+    for file in [&path, &sidecar] {
+        let _ = std::fs::remove_file(file);
+    }
+    let (mut session, _) = Session::open(&path).unwrap();
+    session.append(&Message::user("one")).unwrap();
+    session.sync().unwrap();
+    let before = std::fs::metadata(&sidecar).unwrap().len();
+
+    // Metadata-only updates must not rewrite the sidecar every time.
+    session.record_model("deepseek-chat").unwrap();
+    session.record_variant(Some("max")).unwrap();
+    session
+        .record_usage(Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        })
+        .unwrap();
+    session
+        .record_todos(&[crate::tool::TodoItem {
+            id: 1,
+            text: "task".to_string(),
+            status: crate::tool::TodoStatus::Pending,
+            evidence: None,
+            waiting_on: None,
+        }])
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&sidecar).unwrap().len(),
+        before,
+        "metadata updates must not rewrite the sidecar before sync"
+    );
+
+    // sync() folds the accumulated metadata into one sidecar write.
+    session.sync().unwrap();
+    let scan = load_scan(&path).unwrap();
+    assert!(scan.sidecar_current);
+    assert_eq!(scan.model.as_deref(), Some("deepseek-chat"));
+    assert_eq!(scan.variant.as_deref(), Some("max"));
+    assert_eq!(scan.total_usage.input, 10);
+    assert_eq!(scan.todos.len(), 1);
+    drop(session);
+    for file in [&path, &sidecar] {
+        let _ = std::fs::remove_file(file);
+    }
 }

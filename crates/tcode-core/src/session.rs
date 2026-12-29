@@ -124,6 +124,10 @@ pub struct Session {
     checkpoints: Vec<CheckpointMeta>,
     compaction_boundary: Option<usize>,
     recovery_notice: Option<String>,
+    /// True when in-memory metadata changed since the sidecar was last written.
+    /// Metadata mutations mark this instead of rewriting the whole sidecar on
+    /// every todo/usage update; `sync()` and structural switches flush it.
+    sidecar_dirty: bool,
 }
 
 impl Session {
@@ -205,6 +209,7 @@ impl Session {
             checkpoints: scan.checkpoints,
             compaction_boundary,
             recovery_notice,
+            sidecar_dirty: false,
         };
         if needs_sidecar {
             session.persist_sidecar()?;
@@ -295,7 +300,14 @@ impl Session {
             self.message_count,
             updated_at,
         )?;
+        self.sidecar_dirty = false;
         Ok(())
+    }
+
+    /// Marks the sidecar stale without rewriting it. The next `sync()` or
+    /// structural switch persists the accumulated metadata in one write.
+    fn mark_sidecar_dirty(&mut self) {
+        self.sidecar_dirty = true;
     }
 
     pub fn path(&self) -> &Path {
@@ -349,7 +361,7 @@ impl Session {
             todos: snapshot.clone(),
         });
         self.todos = snapshot;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -369,7 +381,7 @@ impl Session {
             goal: snapshot.clone(),
         });
         self.goal = snapshot;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -411,7 +423,7 @@ impl Session {
         };
         self.append_record(&record)?;
         self.prompt_baseline = sections;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -426,7 +438,7 @@ impl Session {
         };
         self.append_record(&record)?;
         self.prompt_sent = sections;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -437,7 +449,7 @@ impl Session {
         self.append_record(&record)?;
         self.subagent_usage.merge(usage);
         self.total_usage.merge(usage);
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -451,7 +463,7 @@ impl Session {
         self.append_record(&record)?;
         self.total_usage.merge(usage);
         self.usage_recorded = true;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -475,7 +487,7 @@ impl Session {
         };
         self.append_record(&record)?;
         self.variant = variant.map(str::to_string);
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -498,7 +510,7 @@ impl Session {
         for name in added {
             self.tools.insert(name.clone());
         }
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -508,7 +520,7 @@ impl Session {
         };
         self.append_record(&record)?;
         self.model = Some(model.to_string());
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -517,7 +529,9 @@ impl Session {
     pub fn sync(&mut self) -> std::io::Result<()> {
         self.file.flush()?;
         self.file.sync_data()?;
-        self.persist_sidecar()?;
+        if self.sidecar_dirty {
+            self.persist_sidecar()?;
+        }
         Ok(())
     }
 
@@ -715,6 +729,7 @@ impl Session {
         let line_len = encoded.len() as u64;
         self.index.insert(id, parent, offset, line_len);
         self.next_id += 1;
+        self.mark_sidecar_dirty();
         Ok(id)
     }
 
@@ -878,7 +893,7 @@ impl Session {
             fallback,
         };
         self.append_record(&record)?;
-        self.persist_sidecar()?;
+        self.mark_sidecar_dirty();
         Ok(())
     }
 
@@ -947,6 +962,7 @@ impl Session {
             checkpoints: scan.checkpoints,
             compaction_boundary,
             recovery_notice,
+            sidecar_dirty: false,
         };
         session.persist_sidecar()?;
         Ok((session, messages))

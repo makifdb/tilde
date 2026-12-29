@@ -6,6 +6,9 @@ pub(super) const SIDECAR_VERSION: u32 = 10;
 
 const SIDECAR_FINGERPRINT_BYTES: usize = 256;
 
+/// Upper bound on remembered skipped-line ranges for the recovery backup.
+const MAX_SKIPPED_RANGES: usize = 256;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct SidecarIndex {
     pub(super) version: u32,
@@ -148,6 +151,7 @@ fn apply_index_record(
         }),
         IndexRecord::Goal { anchor, goal } => scan.goals.push(GoalMeta { anchor, goal }),
         IndexRecord::Todo { anchor, todos } => scan.todos.push(TodoMeta { anchor, todos }),
+        IndexRecord::Unknown => {}
     }
     Ok(())
 }
@@ -199,6 +203,8 @@ fn scan_from_sidecar(sidecar: SidecarIndex) -> Option<SessionScan> {
         goals: sidecar.goals,
         todos: sidecar.todos,
         torn_tail: None,
+        skipped_lines: 0,
+        skipped_ranges: Vec::new(),
         sidecar_current: true,
     })
 }
@@ -341,23 +347,63 @@ fn repair_torn_tail(path: &Path, file: &mut File, torn: TornTail) -> std::io::Re
     Ok(backup)
 }
 
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("corrupt.jsonl")
+}
+
+/// Copies the unparseable lines of a log into `<session>.corrupt.jsonl` so the
+/// raw bytes are preserved for inspection after they are skipped on load.
+fn backup_skipped_lines(path: &Path, ranges: &[(u64, u64)]) -> std::io::Result<PathBuf> {
+    let mut source = File::open(path)?;
+    let mut saved = Vec::new();
+    for &(offset, len) in ranges {
+        source.seek(SeekFrom::Start(offset))?;
+        let mut line = vec![0u8; len as usize];
+        source.read_exact(&mut line)?;
+        saved.extend_from_slice(&line);
+    }
+    let backup = corrupt_backup_path(path);
+    crate::storage::write_private_file(&backup, &saved)?;
+    Ok(backup)
+}
+
 /// Scans a session log, repairing a torn tail by saving it to a `.bak` file
-/// and truncating the log at the last complete record.
+/// and truncating the log at the last complete record. Complete lines that
+/// fail to parse are skipped instead of truncating the log, and their raw
+/// bytes are saved to `.corrupt.jsonl`.
 pub(super) fn load_or_repair_scan(
     path: &Path,
     file: &mut File,
 ) -> std::io::Result<(SessionScan, Option<String>)> {
     let mut scan = load_scan(path)?;
-    let Some(torn) = scan.torn_tail.take() else {
+    let torn = scan.torn_tail.take();
+    let skipped = scan.skipped_lines;
+    let skipped_ranges = std::mem::take(&mut scan.skipped_ranges);
+    if torn.is_none() && skipped == 0 {
         return Ok((scan, None));
-    };
-    let backup = repair_torn_tail(path, file, torn)?;
-    scan.sidecar_current = false;
+    }
+    let mut notices = Vec::new();
+    if let Some(torn) = torn {
+        let backup = repair_torn_tail(path, file, torn)?;
+        scan.sidecar_current = false;
+        notices.push(format!(
+            "truncated {} bytes of torn tail, backup saved to {}",
+            torn.bytes,
+            backup.display()
+        ));
+    }
+    if skipped > 0 {
+        scan.sidecar_current = false;
+        let backup = backup_skipped_lines(path, &skipped_ranges)?;
+        notices.push(format!(
+            "skipped {skipped} corrupt record(s), raw lines saved to {}",
+            backup.display()
+        ));
+    }
     let notice = format!(
-        "recovered session {}: truncated {} bytes of torn tail, backup saved to {}",
+        "recovered session {}: {}",
         path.display(),
-        torn.bytes,
-        backup.display()
+        notices.join("; ")
     );
     Ok((scan, Some(notice)))
 }
@@ -382,7 +428,24 @@ fn scan_session_index(path: &Path) -> std::io::Result<SessionScan> {
         let complete = line.last() == Some(&b'\n');
         let text = match std::str::from_utf8(&line) {
             Ok(text) if complete => text,
-            _ => {
+            Ok(_) => {
+                // Only an unterminated final line is a torn write.
+                scan.torn_tail = Some(TornTail {
+                    offset: line_offset,
+                    bytes: file_len.saturating_sub(line_offset),
+                });
+                break;
+            }
+            Err(_) if complete => {
+                // A complete but non-UTF-8 line is corrupt data, not a torn
+                // write; skip it and keep scanning.
+                scan.skipped_lines += 1;
+                if scan.skipped_ranges.len() < MAX_SKIPPED_RANGES {
+                    scan.skipped_ranges.push((line_offset, bytes as u64));
+                }
+                continue;
+            }
+            Err(_) => {
                 scan.torn_tail = Some(TornTail {
                     offset: line_offset,
                     bytes: file_len.saturating_sub(line_offset),
@@ -396,14 +459,27 @@ fn scan_session_index(path: &Path) -> std::io::Result<SessionScan> {
         let record: IndexRecord = match serde_json::from_str(text) {
             Ok(record) => record,
             Err(_) => {
-                scan.torn_tail = Some(TornTail {
-                    offset: line_offset,
-                    bytes: file_len.saturating_sub(line_offset),
-                });
-                break;
+                // A complete but unparseable line in the middle of the log is
+                // corrupt data, not a torn write. Skip it and keep scanning so
+                // one bad record never hides the rest of the transcript.
+                scan.skipped_lines += 1;
+                if scan.skipped_ranges.len() < MAX_SKIPPED_RANGES {
+                    scan.skipped_ranges.push((line_offset, bytes as u64));
+                }
+                continue;
             }
         };
-        apply_index_record(&mut scan, &mut ids, record, line_offset, bytes as u64)?;
+        if matches!(record, IndexRecord::Unknown) {
+            continue;
+        }
+        if apply_index_record(&mut scan, &mut ids, record, line_offset, bytes as u64).is_err() {
+            // Duplicate or zero ids are corrupt records; skip them rather than
+            // refusing to open the whole session.
+            scan.skipped_lines += 1;
+            if scan.skipped_ranges.len() < MAX_SKIPPED_RANGES {
+                scan.skipped_ranges.push((line_offset, bytes as u64));
+            }
+        }
     }
     Ok(scan)
 }

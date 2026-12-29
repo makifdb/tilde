@@ -221,6 +221,11 @@ pub(super) enum IndexRecord {
         #[serde(default)]
         todos: Vec<TodoItem>,
     },
+    /// A record type written by a newer release. Unknown records are skipped
+    /// instead of being treated as a torn tail so a forward-compatible log
+    /// keeps its later entries.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Default)]
@@ -247,6 +252,12 @@ pub(super) struct SessionScan {
     pub(super) todos: Vec<TodoMeta>,
     /// Set when the log ends in a malformed or unterminated record.
     pub(super) torn_tail: Option<TornTail>,
+    /// Number of complete lines skipped because they could not be parsed.
+    /// A corrupt record in the middle of the log must not hide later entries.
+    pub(super) skipped_lines: usize,
+    /// Byte ranges of skipped lines, capped so a heavily corrupted log cannot
+    /// grow memory during a scan.
+    pub(super) skipped_ranges: Vec<(u64, u64)>,
     /// True when the sidecar already covered the exact current file state.
     pub(super) sidecar_current: bool,
 }
