@@ -36,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Extra attempts for a failed model call when nothing was streamed yet.
 const MAX_STREAM_RETRIES: u32 = 2;
+/// Upper bound on a server-advised `Retry-After` wait before a retry.
+const MAX_RETRY_AFTER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A compaction is skipped when fewer messages than this arrived since the last one.
 const MIN_MESSAGES_BETWEEN_COMPACTIONS: usize = 4;
 /// Auto compaction summary budget bounds and scaling divisor. A summary uses
@@ -1268,8 +1270,16 @@ impl Agent {
             }
             self.refresh_project_context();
             if !self.compact_if_due(&cancel).await {
-                self.finish(RunEnd::Aborted);
-                return Ok(RunEnd::Aborted);
+                // A cancelled run is aborted; a failed compaction (summary
+                // error or unwritable checkpoint) is an error, not a user
+                // cancellation. Reporting both as `Aborted` hid the failure.
+                let reason = if cancel.is_cancelled() {
+                    RunEnd::Aborted
+                } else {
+                    RunEnd::Error
+                };
+                self.finish(reason);
+                return Ok(reason);
             }
             self.inject_workspace_notices();
             self.inject_goal_context_if_pending();
@@ -1493,12 +1503,19 @@ impl Agent {
                         continue;
                     }
                     if !emitted && error.is_retryable() && attempt <= MAX_STREAM_RETRIES {
+                        // Server advice is honored but capped like the provider
+                        // retry policy (goose, opencode, jcode and pi all cap
+                        // Retry-After); an uncapped value let one header stall
+                        // the run for an hour.
                         let now = tokio::time::Instant::now();
-                        let deadline = error.retry_after_deadline().unwrap_or_else(|| {
-                            now + std::time::Duration::from_millis(
-                                400 * 2u64.saturating_pow(attempt - 1),
-                            )
-                        });
+                        let deadline = error
+                            .retry_after_deadline()
+                            .map(|deadline| deadline.min(now + MAX_RETRY_AFTER_WAIT))
+                            .unwrap_or_else(|| {
+                                now + std::time::Duration::from_millis(
+                                    400 * 2u64.saturating_pow(attempt - 1),
+                                )
+                            });
                         let wait = deadline.saturating_duration_since(now);
                         self.emit(AgentEvent::Notice {
                             message: format!(

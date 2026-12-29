@@ -455,12 +455,43 @@ impl LoopState {
             Some(AgentCommand::Compact(focus)) => {
                 if !self.agent.can_compact() {
                     emit_notice(event_tx, "nothing to compact");
-                } else if !self
-                    .agent
-                    .compact_with_focus(focus.as_deref(), &CancellationToken::new())
-                    .await
-                {
-                    emit_notice(event_tx, "compaction aborted");
+                } else {
+                    // A manual compaction used to run with an uncancellable
+                    // token and blocked the host loop until it finished.
+                    // Selecting on commands lets Abort stop it (codex passes
+                    // its turn cancellation into the compact task).
+                    let cancel = CancellationToken::new();
+                    let compact = self.agent.compact_with_focus(focus.as_deref(), &cancel);
+                    tokio::pin!(compact);
+                    let mut shutdown = false;
+                    let result = loop {
+                        tokio::select! {
+                            result = &mut compact => break result,
+                            command = commands.recv() => match command {
+                                Some(AgentCommand::Abort) => {
+                                    cancel.cancel();
+                                    break compact.await;
+                                }
+                                Some(AgentCommand::Shutdown { ack }) => {
+                                    cancel.cancel();
+                                    self.shutdown_ack = ack;
+                                    shutdown = true;
+                                    break compact.await;
+                                }
+                                Some(other) => self.inbox.push_back(other),
+                                None => {
+                                    cancel.cancel();
+                                    break compact.await;
+                                }
+                            },
+                        }
+                    };
+                    if !result {
+                        emit_notice(event_tx, "compaction aborted");
+                    }
+                    if shutdown {
+                        return true;
+                    }
                 }
             }
             Some(AgentCommand::Rename(title)) => {

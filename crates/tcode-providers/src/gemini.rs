@@ -145,6 +145,20 @@ impl Provider for GeminiProvider {
                                         arguments: Arc::from(args.to_string()),
                                     };
                                 }
+                                // Gemini 3 signs each part and rejects a replay
+                                // whose signature is missing, so keep it in a
+                                // reasoning item next to the part it belongs to.
+                                if let Some(signature) =
+                                    part.get("thoughtSignature").and_then(Value::as_str)
+                                {
+                                    if !signature.is_empty() {
+                                        let item = json!({
+                                            "type": "gemini_thought_signature",
+                                            "signature": signature,
+                                        });
+                                        yield ProviderEvent::ReasoningItem(Arc::from(item.to_string()));
+                                    }
+                                }
                             }
                         }
                     }
@@ -238,11 +252,14 @@ fn build_request(request: &CompletionRequest) -> Value {
             }
             Role::Assistant => {
                 let mut parts = Vec::new();
+                // Index of the last part a `thoughtSignature` can attach to.
+                let mut signable: Option<usize> = None;
                 for block in &message.blocks {
                     match block {
                         ContentBlock::Text(text) => {
                             if !text.is_empty() {
                                 parts.push(json!({"text": text.as_ref()}));
+                                signable = Some(parts.len() - 1);
                             }
                         }
                         ContentBlock::ToolCall(call) => {
@@ -254,6 +271,21 @@ fn build_request(request: &CompletionRequest) -> Value {
                                     "args": args,
                                 }
                             }));
+                            signable = Some(parts.len() - 1);
+                        }
+                        ContentBlock::ReasoningItem { data, .. } => {
+                            // Gemini 3 signs each part and rejects a replay whose
+                            // signature is missing, so re-attach the recorded
+                            // signature to the part it was produced with.
+                            if let Ok(item) = serde_json::from_str::<Value>(data) {
+                                if item["type"] == "gemini_thought_signature" {
+                                    if let (Some(index), Some(signature)) =
+                                        (signable, item["signature"].as_str())
+                                    {
+                                        parts[index]["thoughtSignature"] = Value::from(signature);
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -658,6 +690,37 @@ mod tests {
         assert!(body["tools"][0]["functionDeclarations"][0]["parameters"]
             .get("additionalProperties")
             .is_none());
+    }
+
+    #[test]
+    fn thought_signatures_round_trip_into_the_next_request() {
+        let mut assistant = Message::assistant("answer", Usage::default(), StopReason::Stop);
+        assistant.blocks.push(ContentBlock::ReasoningItem {
+            origin: Arc::from("digest"),
+            data: Arc::from(r#"{"type":"gemini_thought_signature","signature":"sig-1"}"#),
+        });
+        assistant.blocks.push(ContentBlock::ToolCall(ToolCall {
+            id: Arc::from("call_1"),
+            name: Arc::from("read"),
+            arguments: Arc::from(r#"{"path":"a"}"#),
+        }));
+        let mut tool = Message::user("");
+        tool.role = Role::Tool;
+        tool.blocks = vec![ContentBlock::ToolResult(ToolResult {
+            call_id: Arc::from("call_1"),
+            content: "ok".to_string(),
+            is_error: false,
+            usage: None,
+            attachments: Vec::new(),
+        })];
+        let request = CompletionRequest {
+            model: "gemini-3-test".to_string(),
+            messages: vec![Message::user("hi"), assistant, tool],
+            ..CompletionRequest::default()
+        };
+        let body = build_request(&request);
+        let parts = body["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["thoughtSignature"], "sig-1");
     }
 
     #[test]

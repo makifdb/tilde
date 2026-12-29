@@ -50,10 +50,11 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            // The Agent owns turn-level retries, so a provider makes one
-            // attempt by default; explicit policies can enable transport
-            // retries for non-agent callers and tests.
-            max_attempts: 1,
+            // One retry inside the provider plus the agent's own two attempts.
+            // A transport retry here lets non-agent callers (catalog refresh,
+            // tests) survive a transient failure, and the agent's loop still
+            // owns the turn-level retry budget.
+            max_attempts: 3,
             base_delay: Duration::from_millis(400),
             max_delay: Duration::from_secs(8),
             retry_on: RetryOn::default(),

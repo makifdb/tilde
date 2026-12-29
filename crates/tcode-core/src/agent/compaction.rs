@@ -50,7 +50,48 @@ enum PendingPoll {
 
 /// Streams a summary request in a background task. Usage is returned even when
 /// the stream fails or is cancelled because the provider may have billed it.
+/// Retries a failed summarization call on transient errors, mirroring pi's
+/// `completeSummarization` which wraps every compaction call in the retry
+/// policy. Deterministic errors and cancellation return immediately.
 async fn run_summary_stream(
+    provider: Arc<dyn Provider>,
+    request: CompletionRequest,
+    cancel: CancellationToken,
+    usage_out: &mut Usage,
+    provider_name: &str,
+    model: &str,
+) -> Result<Option<String>, ProviderError> {
+    const MAX_ATTEMPTS: u32 = 2;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match run_summary_stream_once(
+            Arc::clone(&provider),
+            request.clone(),
+            cancel.clone(),
+            usage_out,
+            provider_name,
+            model,
+        )
+        .await
+        {
+            Err(error) if attempt < MAX_ATTEMPTS && error.is_retryable() => {
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                let delay =
+                    std::time::Duration::from_millis(400 * 2u64.saturating_pow(attempt - 1));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn run_summary_stream_once(
     provider: Arc<dyn Provider>,
     request: CompletionRequest,
     cancel: CancellationToken,
@@ -688,6 +729,10 @@ impl Agent {
         };
         self.record_compaction_usage(summary_usage);
         if cancel.is_cancelled() {
+            self.emit(AgentEvent::CompactionFailed {
+                reason: reason.to_string(),
+                message: "compaction cancelled".to_string(),
+            });
             return false;
         }
         let (summary, summary_failure) = match summary_result {
@@ -734,6 +779,10 @@ impl Agent {
             tokens_before,
             fallback_used,
         ) else {
+            self.emit(AgentEvent::CompactionFailed {
+                reason: reason.to_string(),
+                message: "compaction checkpoint could not be written".to_string(),
+            });
             return false;
         };
         let post_hook = run_hooks(
@@ -1091,6 +1140,10 @@ impl Agent {
             tokens_before,
             false,
         ) else {
+            self.emit(AgentEvent::CompactionFailed {
+                reason: reason.to_string(),
+                message: "compaction checkpoint could not be written".to_string(),
+            });
             return false;
         };
         let post_hook = run_hooks(

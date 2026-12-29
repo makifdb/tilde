@@ -87,7 +87,7 @@ where
             .and_then(|value| value.to_str().ok())
             .and_then(parse_retry_after)
             .and_then(RetryAfter::from_delay);
-        let message = response.text().await.unwrap_or_default();
+        let message = read_error_body(response).await;
         if status == 429 && is_budget_exceeded(&message) {
             // A spending limit does not clear on retry; report it as payment.
             status = 402;
@@ -104,6 +104,33 @@ where
         }
         return Err(error);
     }
+}
+
+/// Reads an error response body with a size cap and the connect timeout, so a
+/// stalled or huge error body cannot hang the request or exhaust memory
+/// (goose's `read_response_body_with_limit` and codex's bounded stream do the
+/// same).
+const ERROR_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_error_body(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    let read = async {
+        while let Some(chunk) = response.chunk().await.transpose() {
+            let Ok(chunk) = chunk else { break };
+            let room = ERROR_BODY_BYTES.saturating_sub(body.len());
+            if room == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if body.len() >= ERROR_BODY_BYTES {
+                break;
+            }
+        }
+    };
+    if tokio::time::timeout(CONNECT_TIMEOUT, read).await.is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// Reads the next body chunk under the stream idle timeout and cancellation.
