@@ -284,7 +284,14 @@ fn run_highlight(syntax: &SyntaxReference, text: &str) -> Option<Vec<Vec<Span<'s
 
 const CACHE_CAPACITY: usize = 32;
 
-type HighlightCache = RefCell<VecDeque<(u64, String, Vec<Vec<Span<'static>>>)>>;
+struct HighlightEntry {
+    hash: u64,
+    language: String,
+    text: String,
+    lines: Vec<Vec<Span<'static>>>,
+}
+
+type HighlightCache = RefCell<VecDeque<HighlightEntry>>;
 
 thread_local! {
     /// Small per-thread LRU of highlighted blocks keyed by language + source.
@@ -292,36 +299,40 @@ thread_local! {
     static HIGHLIGHT_CACHE: HighlightCache = const { RefCell::new(VecDeque::new()) };
 }
 
-fn cache_key(language: &str, text: &str) -> (u64, String) {
-    let key = format!("{language}\0{text}");
+fn cache_hash(language: &str, text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    (hasher.finish(), key)
+    language.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
-fn cache_lookup(hash: u64, key: &str) -> Option<Vec<Vec<Span<'static>>>> {
+fn cache_lookup(hash: u64, language: &str, text: &str) -> Option<Vec<Vec<Span<'static>>>> {
     HIGHLIGHT_CACHE.with(|cell| {
         let cache = cell.borrow();
         cache
             .iter()
-            .find(|(cached_hash, cached_key, _)| *cached_hash == hash && cached_key == key)
-            .map(|(_, _, lines)| lines.clone())
+            .find(|entry| entry.hash == hash && entry.language == language && entry.text == text)
+            .map(|entry| entry.lines.clone())
     })
 }
 
-fn cache_store(hash: u64, key: String, lines: &[Vec<Span<'static>>]) {
+fn cache_store(hash: u64, language: &str, text: &str, lines: &[Vec<Span<'static>>]) {
     HIGHLIGHT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(position) = cache
-            .iter()
-            .position(|(cached_hash, cached_key, _)| *cached_hash == hash && cached_key == &key)
-        {
+        if let Some(position) = cache.iter().position(|entry| {
+            entry.hash == hash && entry.language == language && entry.text == text
+        }) {
             cache.remove(position);
         }
         while cache.len() >= CACHE_CAPACITY {
             cache.pop_back();
         }
-        cache.push_front((hash, key, lines.to_vec()));
+        cache.push_front(HighlightEntry {
+            hash,
+            language: language.to_string(),
+            text: text.to_string(),
+            lines: lines.to_vec(),
+        });
     });
 }
 
@@ -359,15 +370,15 @@ pub(crate) fn highlight_code_lines(
         bytes += line_bytes;
     }
     let prefix = all_lines[..take].join("\n");
-    let (hash, key) = cache_key(&normalized, &prefix);
-    let mut lines = match cache_lookup(hash, &key) {
+    let hash = cache_hash(&normalized, &prefix);
+    let mut lines = match cache_lookup(hash, &normalized, &prefix) {
         Some(lines) => lines,
         None => {
             let lines = run_highlight(syntax, &prefix)?;
             if lines.len() != take {
                 return None;
             }
-            cache_store(hash, key, &lines);
+            cache_store(hash, &normalized, &prefix, &lines);
             lines
         }
     };

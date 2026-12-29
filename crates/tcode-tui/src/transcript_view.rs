@@ -1106,10 +1106,24 @@ impl<'a> TranscriptSequence<'a> {
     /// Renders up to `height` rows starting at `top`. Returns the rendered
     /// lines, the plain-text rows (for selection), and whether the viewport
     /// reached the end of the transcript before filling.
-    fn render_rows(&mut self, top: RowAnchor, height: usize, width: usize) -> RenderedRows {
+    ///
+    /// `collect_links` is false unless hyperlinks are on; building a link list
+    /// per visible row was copied into every frame for terminals that never
+    /// read it.
+    fn render_rows(
+        &mut self,
+        top: RowAnchor,
+        height: usize,
+        width: usize,
+        collect_links: bool,
+    ) -> RenderedRows {
         let mut lines = Vec::with_capacity(height);
         let mut rows = Vec::with_capacity(height);
-        let mut links = Vec::with_capacity(height);
+        let mut links = if collect_links {
+            Vec::with_capacity(height)
+        } else {
+            Vec::new()
+        };
         let mut copy = Vec::with_capacity(height);
         let mut visible_cells: Vec<(usize, u64, u64)> = Vec::new();
         let mut cursor = Some(top);
@@ -1136,7 +1150,9 @@ impl<'a> TranscriptSequence<'a> {
                     let blank = StoredLine::blank();
                     let view = stored_line_view(&blank, width);
                     rows.push(line_plain(&view, width));
-                    links.push(Vec::new());
+                    if collect_links {
+                        links.push(Vec::new());
+                    }
                     copy.push(CopyMeta::default());
                     lines.push(view);
                 }
@@ -1153,7 +1169,9 @@ impl<'a> TranscriptSequence<'a> {
                     };
                     let view = stored_line_view(stored, width);
                     rows.push(line_plain(&view, width));
-                    links.push(stored.links.clone());
+                    if collect_links {
+                        links.push(stored.links.clone());
+                    }
                     copy.push(stored.copy);
                     lines.push(view);
                 }
@@ -1201,7 +1219,8 @@ fn render_latest(
             visible_cell_ranges: Vec::new(),
         };
     };
-    let (lines, rows, links, copy, _, visible_cell_ranges) = seq.render_rows(latest, height, width);
+    let (lines, rows, links, copy, _, visible_cell_ranges) =
+        seq.render_rows(latest, height, width, seq.config.hyperlinks);
     let short = rows.len() < height;
     scroll.pos = ScrollPos::Latest;
     scroll.last_top = Some(latest);
@@ -1332,7 +1351,7 @@ pub(crate) fn render_viewport(
         return render_latest(seq, scroll, height, width);
     };
     let (lines, rows, links, copy, reached_end, visible_cell_ranges) =
-        seq.render_rows(top, height, width);
+        seq.render_rows(top, height, width, seq.config.hyperlinks);
     if reached_end && (rows.len() < height || scrolled_down) {
         // Scrolled down into the last screen, or the anchor is invalid after
         // a resize/content shrink: bottom-align and follow latest output.
@@ -1505,6 +1524,40 @@ mod tests {
             .map(|line| line_plain(&stored_line_view(line, config.width), config.width))
             .collect();
         assert_eq!(virtual_rows, expected_rows);
+    }
+
+    #[test]
+    fn links_are_only_collected_when_hyperlinks_are_enabled() {
+        let cells = vec![TranscriptCell::Markdown {
+            text: "see [docs](https://example.com) for details".into(),
+            dim: false,
+        }];
+        let mut cache = CellChunkCache::new();
+        let mut scroll = TranscriptScroll::new();
+        let render = |config: LayoutConfig,
+                      cache: &mut CellChunkCache,
+                      scroll: &mut TranscriptScroll| {
+            let mut sequence =
+                TranscriptSequence::new(config, vec![CellSection::new(&cells, cache)], Vec::new());
+            render_viewport(&mut sequence, scroll, 20, config.width).links
+        };
+        let with_links = render(
+            LayoutConfig {
+                hyperlinks: true,
+                ..config(40, true)
+            },
+            &mut cache,
+            &mut scroll,
+        );
+        assert!(
+            with_links.iter().any(|row| !row.is_empty()),
+            "enabled hyperlinks must report link spans"
+        );
+        let without_links = render(config(40, true), &mut cache, &mut scroll);
+        assert!(
+            without_links.iter().all(Vec::is_empty),
+            "disabled hyperlinks must skip building link spans"
+        );
     }
 
     #[test]
