@@ -384,7 +384,7 @@ async fn background_result_session_message_renders_as_notice() {
         notice.starts_with("background job #1 killed · 31s · grep -o 'pattern'"),
         "{notice}"
     );
-    assert!(notice.ends_with("..."), "{notice}");
+    assert!(notice.ends_with('…'), "{notice}");
     assert!(!notice.contains("[background-job-result]"), "{notice}");
     assert!(!notice.contains("automated event"), "{notice}");
     assert!(!notice.contains("Use job action"), "{notice}");

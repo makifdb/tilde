@@ -1010,13 +1010,24 @@ pub(crate) fn format_tool_result(summary: &str) -> String {
     truncate_text(summary, 160)
 }
 
+/// Truncates `text` to at most `max` display columns, appending an ellipsis
+/// when anything was dropped. The byte-based version counted bytes, so CJK and
+/// emoji labels were cut far shorter than the budget and a wide character could
+/// still overflow the column count callers laid out for.
 pub(crate) fn truncate_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
+    if UnicodeWidthStr::width(text) <= max {
         return text.to_string();
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let budget = max.saturating_sub(1);
+    let mut width = 0usize;
+    let mut end = 0usize;
+    for (offset, cluster) in text.grapheme_indices(true) {
+        let cluster_width = UnicodeWidthStr::width(cluster);
+        if width + cluster_width > budget {
+            break;
+        }
+        width += cluster_width;
+        end = offset + cluster.len();
     }
-    format!("{}...", &text[..end])
+    format!("{}…", &text[..end])
 }

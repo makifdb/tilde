@@ -777,9 +777,14 @@ impl App {
                     modal.comment_input.clear();
                 }
                 KeyCode::Backspace => {
-                    modal.comment_input.pop();
+                    // Grapheme-aware delete so a combining mark or emoji sequence
+                    // is removed as one character, matching the composer.
+                    let start = prev_boundary(&modal.comment_input, modal.comment_input.len());
+                    modal.comment_input.truncate(start);
                 }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !ch.is_ascii_control() =>
+                {
                     modal.comment_input.push(ch);
                 }
                 _ => {}

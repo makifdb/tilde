@@ -424,6 +424,55 @@ struct PendingLiveCommit {
     markdown_lead: Option<usize>,
 }
 
+/// Cached composer row map for the last input+width pair.
+struct ComposerRowsCache {
+    input: String,
+    width: usize,
+    rows: Vec<(usize, usize)>,
+}
+
+/// Which modal owns input and the screen. One source of truth for both the
+/// input dispatcher and the renderer: they used to disagree (render put the
+/// plan modal before tasks, input the other way around), so with both open
+/// keys went to one modal while the other was drawn on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveModal {
+    Auth,
+    Approval,
+    Plan,
+    Tasks,
+    Usage,
+    Btw,
+    Shell,
+}
+
+impl App {
+    pub(crate) fn active_modal(&self) -> Option<ActiveModal> {
+        if self.auth_modal.is_some() {
+            return Some(ActiveModal::Auth);
+        }
+        if !self.pending_approvals.is_empty() {
+            return Some(ActiveModal::Approval);
+        }
+        if self.plan_modal.is_some() {
+            return Some(ActiveModal::Plan);
+        }
+        if self.tasks_modal.is_some() {
+            return Some(ActiveModal::Tasks);
+        }
+        if self.usage_modal.is_some() {
+            return Some(ActiveModal::Usage);
+        }
+        if self.btw_modal.is_some() {
+            return Some(ActiveModal::Btw);
+        }
+        if self.shell_modal.is_some() {
+            return Some(ActiveModal::Shell);
+        }
+        None
+    }
+}
+
 struct App {
     handle: AgentHandle,
     model: String,
@@ -474,14 +523,25 @@ struct App {
     input: String,
     cursor: usize,
     composer_scroll: usize,
+    /// Cached `composer_rows` for the last input+width pair. Each frame wrapped
+    /// the composer four times (`composer_height`, `render_composer`,
+    /// `composer_cursor_at`, `place_composer_cursor`).
+    composer_rows_cache: Option<ComposerRowsCache>,
     pasted_texts: Vec<PastedText>,
     paste_seq: u64,
     draft_attachments: Vec<AttachmentBlock>,
     pending_clipboard: bool,
+    /// Pasted paths whose attachment sniffing/decoding runs off the UI thread.
+    /// A large image paste froze the event loop and stopped the spinner.
+    pending_pastes: Vec<String>,
     /// Text the event loop still has to copy to the clipboard.
     pending_copy: Option<String>,
     /// `/diff` view the event loop still has to load.
     diff_request: Option<DiffView>,
+    /// True when `/resume` asked the event loop to list sessions off the UI
+    /// thread. Listing used to read_dir/stat every session inside the input
+    /// handler before the palette opened.
+    sessions_request: bool,
     undo: Vec<(String, usize)>,
     kill_ring: Vec<String>,
     input_history: InputHistory,
@@ -746,12 +806,14 @@ pub async fn run_tui(
     app.load_input_history(tcode_core::history::history_path(), &cwd);
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<AuthOutcome>();
     let (clipboard_tx, mut clipboard_rx) = mpsc::unbounded_channel::<ClipboardOutcome>();
+    let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<PasteOutcome>();
     let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<ShellEvent>();
     let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogOutcome>();
     let (plan_tx, mut plan_rx) = mpsc::unbounded_channel::<PlanUsage>();
     let (files_tx, mut files_rx) = mpsc::unbounded_channel::<Vec<String>>();
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffOutcome>();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
+    let (sessions_tx, mut sessions_rx) = mpsc::unbounded_channel::<Vec<PaletteItem>>();
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
         initial_catalog.filter(|options| catalog_refresh_needed(options, &app.catalog_snapshot))
@@ -789,11 +851,22 @@ pub async fn run_tui(
                         if app.take_clipboard_request() {
                             spawn_clipboard_read(clipboard_tx.clone());
                         }
+                        for text in app.take_paste_requests() {
+                            spawn_paste_attachment(text, paste_tx.clone());
+                        }
                         if let Some(text) = app.pending_copy.take() {
                             spawn_clipboard_copy(text, clipboard_tx.clone());
                         }
                         if let Some(view) = app.diff_request.take() {
                             spawn_diff(view, diff_tx.clone());
+                        }
+                        if app.take_sessions_request() {
+                            let current = app.session_path.clone();
+                            let tx = sessions_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let items = session_palette_items(current.as_deref());
+                                let _ = tx.send(items);
+                            });
                         }
                         if let Some(request) = app.take_shell_request() {
                             spawn_shell(request, shell_tx.clone());
@@ -845,6 +918,10 @@ pub async fn run_tui(
                 app.on_clipboard_outcome(outcome);
                 app.commit_pending();
             }
+            Some(outcome) = paste_rx.recv() => {
+                app.on_paste_outcome(outcome);
+                app.commit_pending();
+            }
             Some(outcome) = shell_rx.recv() => {
                 app.on_shell_event(outcome);
                 app.commit_pending();
@@ -865,6 +942,10 @@ pub async fn run_tui(
             }
             Some(info) = git_rx.recv() => {
                 app.on_git_info(info);
+            }
+            Some(items) = sessions_rx.recv() => {
+                app.on_session_palette_items(items);
+                app.commit_pending();
             }
             _ = ticker.tick() => {
                 app.expire_toast();
@@ -961,12 +1042,15 @@ impl App {
             input: String::new(),
             cursor: 0,
             composer_scroll: 0,
+            composer_rows_cache: None,
             pasted_texts: Vec::new(),
             paste_seq: 0,
             draft_attachments: Vec::new(),
             pending_clipboard: false,
+            pending_pastes: Vec::new(),
             pending_copy: None,
             diff_request: None,
+            sessions_request: false,
             undo: Vec::new(),
             kill_ring: Vec::new(),
             input_history: InputHistory::default(),

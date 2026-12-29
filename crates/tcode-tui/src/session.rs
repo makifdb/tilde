@@ -1441,7 +1441,18 @@ impl App {
             self.push_local("abort the active run first (Esc)");
             return;
         }
-        let items = session_palette_items(self.session_path.as_deref());
+        // The list is loaded off the UI thread by the event loop; a synchronous
+        // read_dir/stat per session froze the palette before it opened.
+        self.sessions_request = true;
+        self.dirty = true;
+    }
+
+    pub(crate) fn take_sessions_request(&mut self) -> bool {
+        std::mem::take(&mut self.sessions_request)
+    }
+
+    /// Applies the off-thread session listing and opens the palette.
+    pub(crate) fn on_session_palette_items(&mut self, items: Vec<PaletteItem>) {
         if items.is_empty() {
             let dir = session_dir(self.session_path.as_deref());
             self.push_local(&format!("no other sessions in {}", dir.display()));

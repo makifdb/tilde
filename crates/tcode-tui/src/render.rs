@@ -548,7 +548,9 @@ impl App {
             segments.push((format!(" · {git}"), 4));
         }
         if self.sandbox != "none" {
-            segments.push((format!(" · sandbox: {}", self.sandbox), 5));
+            // The sandbox backend is a security indicator, so it outlives
+            // lower-value chips like git status or jobs when the bar is narrow.
+            segments.push((format!(" · sandbox: {}", self.sandbox), 3));
         }
         let running = self.jobs.running_len();
         if running > 0 {
@@ -839,92 +841,119 @@ impl App {
     }
 
     fn render_overlays(&mut self, frame: &mut Frame, transcript_area: Rect) {
-        if self.auth_modal.is_some() {
-            let spinner = self.spinner_icon();
-            if let Some(modal) = &self.auth_modal {
-                render_auth_modal(frame, transcript_area, modal, spinner);
-            }
-        } else if let Some(pending) = self.pending_approvals.front_mut() {
-            render_permission_modal(
-                frame,
-                transcript_area,
-                &pending.prompt.request,
-                pending.selected,
-                &mut pending.scroll,
-            );
-        } else if let Some(modal) = self.plan_modal.clone() {
-            render_plan_modal(frame, transcript_area, &modal);
-        } else if let Some(mut modal) = self.tasks_modal.take() {
-            let entries = self.tasks.list();
-            let steps = modal.detail.and_then(|id| self.tasks.steps(id));
-            let spinner = self.spinner_icon().to_string();
-            render_tasks_modal(
-                frame,
-                transcript_area,
-                &mut modal,
-                &entries,
-                steps.as_deref(),
-                &spinner,
-            );
-            self.tasks_modal = Some(modal);
-        } else if let Some(modal) = self.usage_modal.clone() {
-            let lines =
-                self.usage_modal_lines(transcript_area.width.saturating_sub(2).max(1) as usize);
-            render_usage_modal(frame, transcript_area, &modal, &lines);
-        } else if self.btw_modal.is_some() {
-            let spinner = self.spinner_icon().to_string();
-            let expanded = self.expanded_tools;
-            let verbosity = self.tool_verbosity;
-            let show_reasoning = self.show_reasoning;
-            let edit_diff_style = self.edit_diff_style;
-            let selection = self.btw_modal.as_ref().and_then(|modal| modal.selection);
-            let modal_id = self.btw_modal.as_ref().map(|modal| modal.id);
-            let mut near_top = false;
-            let mut placeholder_visible = false;
-            if let Some(modal) = self.btw_modal.as_mut() {
-                let (
-                    body_area,
-                    screen_rows,
-                    screen_copy,
-                    modal_near_top,
-                    modal_placeholder_visible,
-                    budget_changed,
-                ) = render_btw_modal(
-                    frame,
-                    transcript_area,
-                    modal,
-                    &spinner,
-                    expanded,
-                    verbosity,
-                    show_reasoning,
-                    edit_diff_style,
-                    self.hyperlinks,
-                );
-                near_top = modal_near_top;
-                placeholder_visible = modal_placeholder_visible;
-                self.btw_body_area = body_area;
-                self.btw_screen_rows = screen_rows;
-                self.btw_screen_copy = screen_copy;
-                paint_selection(frame, body_area, selection);
-                if budget_changed {
-                    self.dirty = true;
+        // Same priority the input dispatcher uses, so keys always go to the
+        // modal that is drawn on top.
+        match self.active_modal() {
+            Some(ActiveModal::Auth) => {
+                let spinner = self.spinner_icon();
+                if let Some(modal) = &self.auth_modal {
+                    render_auth_modal(frame, transcript_area, modal, spinner);
                 }
+                return;
             }
-            if let Some(id) = modal_id {
-                self.maybe_request_btw_history(id, near_top);
-                self.maybe_request_btw_newer_history(id, placeholder_visible);
+            Some(ActiveModal::Approval) => {
+                if let Some(pending) = self.pending_approvals.front_mut() {
+                    render_permission_modal(
+                        frame,
+                        transcript_area,
+                        &pending.prompt.request,
+                        pending.selected,
+                        &mut pending.scroll,
+                    );
+                }
+                return;
             }
-        } else if self.shell_modal.is_some() {
-            let spinner = self.spinner_icon().to_string();
-            let selection = self.shell_modal.as_ref().and_then(|modal| modal.selection);
-            if let Some(modal) = self.shell_modal.as_mut() {
-                let (body_area, screen_rows) =
-                    render_shell_modal(frame, transcript_area, modal, &spinner);
-                modal.body_area = body_area;
-                modal.screen_rows = screen_rows;
-                paint_selection(frame, body_area, selection);
+            Some(ActiveModal::Plan) => {
+                if let Some(modal) = self.plan_modal.clone() {
+                    render_plan_modal(frame, transcript_area, &modal);
+                }
+                return;
             }
-        } else if let Some(palette) = self.palette.as_mut() {
+            Some(ActiveModal::Tasks) => {
+                if let Some(mut modal) = self.tasks_modal.take() {
+                    let entries = self.tasks.list();
+                    let steps = modal.detail.and_then(|id| self.tasks.steps(id));
+                    let spinner = self.spinner_icon().to_string();
+                    render_tasks_modal(
+                        frame,
+                        transcript_area,
+                        &mut modal,
+                        &entries,
+                        steps.as_deref(),
+                        &spinner,
+                    );
+                    self.tasks_modal = Some(modal);
+                }
+                return;
+            }
+            Some(ActiveModal::Usage) => {
+                if let Some(modal) = self.usage_modal.clone() {
+                    let lines = self
+                        .usage_modal_lines(transcript_area.width.saturating_sub(2).max(1) as usize);
+                    render_usage_modal(frame, transcript_area, &modal, &lines);
+                }
+                return;
+            }
+            Some(ActiveModal::Btw) => {
+                let spinner = self.spinner_icon().to_string();
+                let expanded = self.expanded_tools;
+                let verbosity = self.tool_verbosity;
+                let show_reasoning = self.show_reasoning;
+                let edit_diff_style = self.edit_diff_style;
+                let selection = self.btw_modal.as_ref().and_then(|modal| modal.selection);
+                let modal_id = self.btw_modal.as_ref().map(|modal| modal.id);
+                let mut near_top = false;
+                let mut placeholder_visible = false;
+                if let Some(modal) = self.btw_modal.as_mut() {
+                    let (
+                        body_area,
+                        screen_rows,
+                        screen_copy,
+                        modal_near_top,
+                        modal_placeholder_visible,
+                        budget_changed,
+                    ) = render_btw_modal(
+                        frame,
+                        transcript_area,
+                        modal,
+                        &spinner,
+                        expanded,
+                        verbosity,
+                        show_reasoning,
+                        edit_diff_style,
+                        self.hyperlinks,
+                    );
+                    near_top = modal_near_top;
+                    placeholder_visible = modal_placeholder_visible;
+                    self.btw_body_area = body_area;
+                    self.btw_screen_rows = screen_rows;
+                    self.btw_screen_copy = screen_copy;
+                    paint_selection(frame, body_area, selection);
+                    if budget_changed {
+                        self.dirty = true;
+                    }
+                }
+                if let Some(id) = modal_id {
+                    self.maybe_request_btw_history(id, near_top);
+                    self.maybe_request_btw_newer_history(id, placeholder_visible);
+                }
+                return;
+            }
+            Some(ActiveModal::Shell) => {
+                let spinner = self.spinner_icon().to_string();
+                let selection = self.shell_modal.as_ref().and_then(|modal| modal.selection);
+                if let Some(modal) = self.shell_modal.as_mut() {
+                    let (body_area, screen_rows) =
+                        render_shell_modal(frame, transcript_area, modal, &spinner);
+                    modal.body_area = body_area;
+                    modal.screen_rows = screen_rows;
+                    paint_selection(frame, body_area, selection);
+                }
+                return;
+            }
+            None => {}
+        }
+        if let Some(palette) = self.palette.as_mut() {
             palette.run_active = self.active;
             let preview_rows =
                 palette_preview_rows(palette.kind, transcript_area.width, transcript_area.height);
@@ -1009,43 +1038,54 @@ impl App {
     }
 
     fn render_footer(&mut self, frame: &mut Frame, area: Rect, composer_area: Rect) {
-        if self.auth_modal.is_some() {
-            self.render_auth_footer(frame, composer_area);
-        } else if !self.pending_approvals.is_empty() {
-            let footer = if self.typing_guard_until.is_some() {
-                " typing goes to your draft · pause to answer · Esc denies and cancels the run"
-            } else {
-                " permission modal — Esc denies and cancels the run"
-            };
-            render_modal_footer(frame, composer_area, footer);
-        } else if let Some(modal) = &self.plan_modal {
-            let footer = if self.typing_guard_until.is_some() {
-                " typing goes to your draft · pause to review the plan · Esc close ".to_string()
-            } else {
-                plan_modal_footer(modal)
-            };
-            render_modal_footer(frame, composer_area, &footer);
-        } else if let Some(modal) = &self.tasks_modal {
-            let footer = task_modal_footer(modal);
-            render_modal_footer(frame, composer_area, &footer);
-        } else if self.usage_modal.is_some() {
-            render_modal_footer(frame, composer_area, usage_modal_footer());
-        } else if let Some(modal) = &self.btw_modal {
-            let footer = btw_modal_footer(modal);
-            render_modal_footer(frame, composer_area, &footer);
-        } else if let Some(modal) = &self.shell_modal {
-            let footer = shell_modal_footer(modal);
-            render_modal_footer(frame, composer_area, &footer);
-        } else {
-            self.render_composer(frame, composer_area);
-            self.place_composer_cursor(frame, composer_area, area);
+        match self.active_modal() {
+            Some(ActiveModal::Auth) => self.render_auth_footer(frame, composer_area),
+            Some(ActiveModal::Approval) => {
+                let footer = if self.typing_guard_until.is_some() {
+                    " typing goes to your draft · pause to answer · Esc denies and cancels the run"
+                } else {
+                    " permission modal — Esc denies and cancels the run"
+                };
+                render_modal_footer(frame, composer_area, footer);
+            }
+            Some(ActiveModal::Plan) => {
+                if let Some(modal) = &self.plan_modal {
+                    let footer = if self.typing_guard_until.is_some() {
+                        " typing goes to your draft · pause to review the plan · Esc close "
+                            .to_string()
+                    } else {
+                        plan_modal_footer(modal)
+                    };
+                    render_modal_footer(frame, composer_area, &footer);
+                }
+            }
+            Some(ActiveModal::Tasks) => {
+                if let Some(modal) = &self.tasks_modal {
+                    let footer = task_modal_footer(modal);
+                    render_modal_footer(frame, composer_area, &footer);
+                }
+            }
+            Some(ActiveModal::Usage) => {
+                render_modal_footer(frame, composer_area, usage_modal_footer());
+            }
+            Some(ActiveModal::Btw) => {
+                if let Some(modal) = &self.btw_modal {
+                    let footer = btw_modal_footer(modal);
+                    render_modal_footer(frame, composer_area, &footer);
+                }
+            }
+            Some(ActiveModal::Shell) => {
+                if let Some(modal) = &self.shell_modal {
+                    let footer = shell_modal_footer(modal);
+                    render_modal_footer(frame, composer_area, &footer);
+                }
+            }
+            None => {
+                self.render_composer(frame, composer_area);
+                self.place_composer_cursor(frame, composer_area, area);
+            }
         }
-        if self.tasks_modal.is_none()
-            && self.plan_modal.is_none()
-            && self.usage_modal.is_none()
-            && self.btw_modal.is_none()
-            && self.shell_modal.is_none()
-        {
+        if self.active_modal().is_none() {
             paint_selection(frame, self.transcript_area, self.selection);
         }
     }
@@ -1055,24 +1095,42 @@ impl App {
         composer_text_width(self.width)
     }
 
-    pub(crate) fn composer_height(&self, area: Rect) -> u16 {
-        composer_area_height_with_attachments(
-            &self.input,
-            composer_text_width(area.width),
-            area.height,
-            !self.draft_attachments.is_empty(),
-        )
+    /// Returns the cached composer row map, recomputing only when the input or
+    /// width changed.
+    pub(crate) fn composer_rows_cached(&mut self, width: usize) -> Vec<(usize, usize)> {
+        if let Some(cache) = &self.composer_rows_cache {
+            if cache.width == width && cache.input == self.input {
+                return cache.rows.clone();
+            }
+        }
+        let rows = composer_rows(&self.input, width);
+        self.composer_rows_cache = Some(ComposerRowsCache {
+            input: self.input.clone(),
+            width,
+            rows: rows.clone(),
+        });
+        rows
+    }
+
+    pub(crate) fn composer_height(&mut self, area: Rect) -> u16 {
+        let width = composer_text_width(area.width);
+        let lines = self
+            .composer_rows_cached(width)
+            .len()
+            .min(COMPOSER_MAX_LINES)
+            .saturating_add(usize::from(!self.draft_attachments.is_empty()));
+        (lines as u16 + 2).min(area.height.saturating_sub(2).max(3))
     }
 
     pub(crate) fn render_composer(&mut self, frame: &mut Frame, area: Rect) {
         let width = composer_text_width(area.width);
-        let rows = composer_rows(&self.input, width);
+        let rows = self.composer_rows_cached(width);
         let total = rows.len();
         let content_height = area.height.saturating_sub(2) as usize;
         let strip = attachments_strip(&self.draft_attachments).filter(|_| content_height > 1);
         let strip_rows = usize::from(strip.is_some());
         let visible = content_height.saturating_sub(strip_rows).max(1);
-        let (cursor_row, _) = composer_cursor_at(&self.input, self.cursor, width);
+        let (cursor_row, _) = composer_cursor_at_with_rows(&self.input, self.cursor, width, &rows);
         self.composer_scroll =
             composer_scroll_adjust(self.composer_scroll, total, visible, cursor_row);
         let start = self.composer_scroll;
@@ -1131,10 +1189,11 @@ impl App {
         frame.render_widget(Paragraph::new(Text::from(text)).block(block), area);
     }
 
-    pub(crate) fn place_composer_cursor(&self, frame: &mut Frame, area: Rect, screen: Rect) {
+    pub(crate) fn place_composer_cursor(&mut self, frame: &mut Frame, area: Rect, screen: Rect) {
         let width = composer_text_width(area.width);
-        let total = composer_rows(&self.input, width).len();
-        let (line, column) = composer_cursor_at(&self.input, self.cursor, width);
+        let rows = self.composer_rows_cached(width);
+        let total = rows.len();
+        let (line, column) = composer_cursor_at_with_rows(&self.input, self.cursor, width, &rows);
         let content_height = area.height.saturating_sub(2) as usize;
         let strip_rows = usize::from(!self.draft_attachments.is_empty() && content_height > 1);
         let visible = content_height.saturating_sub(strip_rows).max(1);

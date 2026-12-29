@@ -122,6 +122,7 @@ async fn pasted_image_path_attaches_while_text_and_text_files_stay_text() {
     let path = temp_png("a b.png");
     let mut app = image_test_app("mock", "mock-model");
     app.on_input(Event::Paste(format!("\"{}\"", path.display())));
+    app.resolve_pending_pastes();
     assert_eq!(app.draft_attachments.len(), 1);
     assert!(app.input.is_empty());
 
@@ -131,6 +132,7 @@ async fn pasted_image_path_attaches_while_text_and_text_files_stay_text() {
     let text_path = path.with_file_name("note.txt");
     std::fs::write(&text_path, "hello\n").unwrap();
     app.on_input(Event::Paste(text_path.to_string_lossy().into_owned()));
+    app.resolve_pending_pastes();
     assert!(app.input.contains("note.txt"));
     assert_eq!(app.draft_attachments.len(), 1);
 
@@ -138,6 +140,7 @@ async fn pasted_image_path_attaches_while_text_and_text_files_stay_text() {
     std::fs::write(&broken, b"not an image").unwrap();
     app.input.clear();
     app.on_input(Event::Paste(broken.to_string_lossy().into_owned()));
+    app.resolve_pending_pastes();
     assert!(app.input.is_empty());
     assert_eq!(app.draft_attachments.len(), 1);
     assert!(app.pending.iter().any(|cell| matches!(
@@ -154,6 +157,7 @@ async fn pasted_pdf_attaches_and_guard_blocks_documentless_model() {
     let path = temp_pdf("spec.pdf");
     let mut app = image_test_app("mock", "mock-model");
     app.on_input(Event::Paste(path.to_string_lossy().into_owned()));
+    app.resolve_pending_pastes();
     assert_eq!(app.draft_attachments.len(), 1);
     assert_eq!(app.draft_attachments[0].modality(), Modality::Document);
     assert!(app.input.is_empty());

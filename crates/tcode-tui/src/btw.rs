@@ -857,7 +857,7 @@ impl App {
                             self.dirty = true;
                         }
                     }
-                    KeyCode::Char(ch) if !control => {
+                    KeyCode::Char(ch) if !control && !ch.is_ascii_control() => {
                         if let Some(modal) = self.btw_modal.as_mut() {
                             if modal.input_enabled() {
                                 modal.insert_char(ch);

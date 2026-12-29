@@ -596,3 +596,63 @@ async fn todo_strip_aligns_with_status_chip_and_composer_left_edge() {
         .expect("composer frame row");
     assert!(composer_row.starts_with('\u{250c}'), "{composer_row:?}");
 }
+
+#[tokio::test]
+async fn tiny_and_resized_terminals_render_without_panicking() {
+    let mut app = auth_test_app(None);
+    app.input = "hello composer\nwith two lines".to_string();
+    app.cursor = app.input.len();
+    for (width, height) in [
+        (1, 1),
+        (2, 3),
+        (3, 4),
+        (10, 2),
+        (20, 4),
+        (40, 10),
+        (120, 40),
+    ] {
+        let rows = render_screen(&mut app, width, height);
+        assert_eq!(rows.len(), usize::from(height));
+        for row in &rows {
+            assert_eq!(
+                UnicodeWidthStr::width(row.as_str()),
+                usize::from(width),
+                "row width must match the terminal width at {width}x{height}: {row:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resize_keeps_the_composer_cursor_inside_the_screen() {
+    let mut app = auth_test_app(None);
+    app.input = "wide 你好 text".to_string();
+    app.cursor = app.input.len();
+    let _ = render_screen(&mut app, 80, 24);
+    let _ = render_screen(&mut app, 12, 6);
+    let (line, column) = composer_cursor_at(&app.input, app.cursor, composer_text_width(12));
+    assert!(column < composer_text_width(12));
+    assert!(line < composer_rows(&app.input, composer_text_width(12)).len());
+    // A narrower width never increases the row count of a wrapped line.
+    let wide_rows = composer_rows(&app.input, composer_text_width(80)).len();
+    let narrow_rows = composer_rows(&app.input, composer_text_width(12)).len();
+    assert!(narrow_rows >= wide_rows);
+}
+
+#[test]
+fn truncate_text_respects_display_width_for_wide_characters() {
+    let text = "你好世界你好世界你好世界";
+    let truncated = truncate_text(text, 10);
+    assert!(
+        UnicodeWidthStr::width(truncated.as_str()) <= 10,
+        "{truncated:?} is {} columns",
+        UnicodeWidthStr::width(truncated.as_str())
+    );
+    assert!(truncated.ends_with('…'), "{truncated:?}");
+    assert_eq_truncate_short();
+}
+
+fn assert_eq_truncate_short() {
+    assert_eq!(truncate_text("abc", 10), "abc");
+    assert_eq!(truncate_text("", 10), "");
+}

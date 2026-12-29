@@ -153,11 +153,20 @@ pub fn display_cells(text: &str, start_column: usize) -> Vec<DisplayCell> {
 }
 
 /// Display width of `text` when it starts in column `start_column`.
+///
+/// Walks graphemes directly instead of materializing `DisplayCell`s: every
+/// span of every visible line is measured per frame, and allocating a `String`
+/// per grapheme was the dominant per-frame allocation.
 pub fn display_width_from(text: &str, start_column: usize) -> usize {
-    display_cells(text, start_column)
-        .iter()
-        .map(|cell| cell.width)
-        .sum()
+    let mut column = start_column;
+    for grapheme in grapheme_slices(text) {
+        if grapheme == "\t" {
+            column += TAB_WIDTH - (column % TAB_WIDTH);
+        } else {
+            column += grapheme_width(grapheme);
+        }
+    }
+    column - start_column
 }
 
 /// Display width of `text` starting at column zero, with tabs projected.

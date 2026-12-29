@@ -197,6 +197,52 @@ pub(crate) struct HistorySearch {
 }
 
 #[derive(Debug)]
+pub(crate) enum PasteOutcome {
+    /// A pasted path resolved to a supported attachment.
+    Attachment(Result<tcode_media::NormalizedAttachment, String>),
+    /// Not an attachment path: insert the text into the composer.
+    Text(String),
+}
+
+/// Sniffs and decodes a pasted file path. Shared by the off-thread worker and
+/// the synchronous fallback used by tests.
+pub(crate) fn paste_attachment_outcome(text: String) -> PasteOutcome {
+    let Some(path) = pasted_path_candidate(&text) else {
+        return PasteOutcome::Text(text);
+    };
+    match tcode_media::sniff_file_mime(&path) {
+        Ok(Some(mime)) if tcode_media::is_supported_attachment_mime(mime) => {
+            match tcode_media::load_attachment_file(&path) {
+                Ok(normalized) => PasteOutcome::Attachment(Ok(normalized)),
+                Err(error) => PasteOutcome::Attachment(Err(format!(
+                    "cannot attach {}: {error}",
+                    path.display()
+                ))),
+            }
+        }
+        Ok(Some(mime)) if mime != "text/plain" => PasteOutcome::Attachment(Err(format!(
+            "cannot attach {}: unsupported attachment type: {mime} — supported: {}",
+            path.display(),
+            tcode_media::SUPPORTED_ATTACHMENTS_HINT
+        ))),
+        Ok(_) if tcode_media::is_attachment_path(&path) => PasteOutcome::Attachment(Err(format!(
+            "cannot attach {}: invalid attachment",
+            path.display()
+        ))),
+        _ => PasteOutcome::Text(text),
+    }
+}
+
+/// Sniffs and decodes a pasted file path off the UI thread. Pasting a large
+/// image path used to read and resize it synchronously inside the input
+/// handler, freezing the event loop and stopping the spinner.
+pub(crate) fn spawn_paste_attachment(text: String, tx: mpsc::UnboundedSender<PasteOutcome>) {
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(paste_attachment_outcome(text));
+    });
+}
+
+#[derive(Debug)]
 pub(crate) enum ClipboardOutcome {
     Image(Result<tcode_media::NormalizedAttachment, String>),
     Text(String),
@@ -377,9 +423,20 @@ pub(crate) fn composer_cursor_row(rows: &[(usize, usize)], cursor: usize) -> usi
 }
 
 pub(crate) fn composer_cursor_at(input: &str, cursor: usize, width: usize) -> (usize, usize) {
-    let width = width.max(1);
     let rows = composer_rows(input, width);
-    let row = composer_cursor_row(&rows, cursor);
+    composer_cursor_at_with_rows(input, cursor, width, &rows)
+}
+
+/// Cursor row/column from a precomputed row map, so callers that already
+/// wrapped the composer do not re-segment the whole input.
+pub(crate) fn composer_cursor_at_with_rows(
+    input: &str,
+    cursor: usize,
+    width: usize,
+    rows: &[(usize, usize)],
+) -> (usize, usize) {
+    let width = width.max(1);
+    let row = composer_cursor_row(rows, cursor);
     let column = UnicodeWidthStr::width(&input[rows[row].0..cursor]);
     (row, column.min(width - 1))
 }
@@ -548,6 +605,7 @@ pub(crate) fn composer_area_height(input: &str, width: usize, screen_height: u16
     composer_area_height_with_attachments(input, width, screen_height, false)
 }
 
+#[cfg(test)]
 pub(crate) fn composer_area_height_with_attachments(
     input: &str,
     width: usize,
@@ -772,40 +830,55 @@ impl App {
         self.add_draft_attachment(normalized)
     }
 
+    /// Routes a pasted text: a path candidate is sniffed/decoded off the UI
+    /// thread through the event loop (`pending_pastes`), everything else is
+    /// inserted into the composer immediately.
     pub(crate) fn handle_pasted_text(&mut self, text: &str) {
-        if let Some(path) = pasted_path_candidate(text) {
-            match tcode_media::sniff_file_mime(&path) {
-                Ok(Some(mime)) if tcode_media::is_supported_attachment_mime(mime) => {
-                    if let Err(error) = self.load_attachment_into_draft(&path) {
-                        self.push_attachment_error(format!(
-                            "cannot attach {}: {error}",
-                            path.display()
-                        ));
-                    }
-                    return;
-                }
-                Ok(Some(mime)) if mime != "text/plain" => {
-                    self.push_attachment_error(format!(
-                        "cannot attach {}: unsupported attachment type: {mime} — supported: {}",
-                        path.display(),
-                        tcode_media::SUPPORTED_ATTACHMENTS_HINT
-                    ));
-                    return;
-                }
-                Ok(_) if tcode_media::is_attachment_path(&path) => {
-                    self.push_attachment_error(format!(
-                        "cannot attach {}: invalid attachment",
-                        path.display()
-                    ));
-                    return;
-                }
-                _ => {}
-            }
+        if pasted_path_candidate(text).is_some() {
+            self.pending_pastes.push(text.to_string());
+            return;
         }
         if should_collapse_paste(text) {
             self.insert_pasted_text(text);
         } else {
             self.insert_text(text);
+        }
+    }
+
+    /// Applies the result of an off-thread paste attachment load.
+    pub(crate) fn on_paste_outcome(&mut self, outcome: PasteOutcome) {
+        match outcome {
+            PasteOutcome::Attachment(Ok(normalized)) => {
+                if let Err(error) = self.add_draft_attachment(normalized) {
+                    self.push_attachment_error(error);
+                }
+            }
+            PasteOutcome::Attachment(Err(error)) => {
+                self.push_attachment_error(error);
+            }
+            PasteOutcome::Text(text) => {
+                if should_collapse_paste(&text) {
+                    self.insert_pasted_text(&text);
+                } else {
+                    self.insert_text(&text);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn take_paste_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_pastes)
+    }
+
+    /// Synchronously resolves queued pastes. Used by tests and any caller
+    /// without an event loop.
+    #[cfg(test)]
+    pub(crate) fn resolve_pending_pastes(&mut self) {
+        let pending = self.take_paste_requests();
+        for text in pending {
+            let outcome = paste_attachment_outcome(text);
+            self.on_paste_outcome(outcome);
         }
     }
 

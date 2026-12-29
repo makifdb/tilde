@@ -272,32 +272,32 @@ impl App {
         if self.handle_guarded_typing(&event) {
             return;
         }
-        // Approvals render above the modals below, so they take input first.
-        if !self.pending_approvals.is_empty() {
-            self.handle_pending_approval_input(&event);
-            return;
-        }
-        if self.tasks_modal.is_some() {
-            self.handle_tasks_modal_event(event);
-            return;
-        }
-        if self.plan_modal.is_some() {
-            self.handle_plan_modal_event(event);
-            return;
-        }
-        if self.usage_modal.is_some() {
-            self.handle_usage_modal_event(event);
-            return;
-        }
-
-        if self.btw_modal.is_some() {
-            self.handle_btw_modal_event(event);
-            return;
-        }
-
-        if self.shell_modal.is_some() {
-            self.handle_shell_modal_event(event);
-            return;
+        match self.active_modal() {
+            Some(ActiveModal::Approval) => {
+                self.handle_pending_approval_input(&event);
+                return;
+            }
+            Some(ActiveModal::Plan) => {
+                self.handle_plan_modal_event(event);
+                return;
+            }
+            Some(ActiveModal::Tasks) => {
+                self.handle_tasks_modal_event(event);
+                return;
+            }
+            Some(ActiveModal::Usage) => {
+                self.handle_usage_modal_event(event);
+                return;
+            }
+            Some(ActiveModal::Btw) => {
+                self.handle_btw_modal_event(event);
+                return;
+            }
+            Some(ActiveModal::Shell) => {
+                self.handle_shell_modal_event(event);
+                return;
+            }
+            Some(ActiveModal::Auth) | None => {}
         }
 
         if self.history_search.is_some() && self.handle_history_search(&event) {
