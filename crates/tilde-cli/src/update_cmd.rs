@@ -18,6 +18,15 @@ pub(crate) async fn run(args: UpdateArgs) -> Result<ExitCode, String> {
     }
     let target = update::release_target()
         .ok_or_else(|| "no prebuilt release for this platform and architecture".to_string())?;
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("cannot locate running binary: {error}"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    if homebrew_managed(&exe) {
+        return Err(format!(
+            "{} is managed by Homebrew; run `brew upgrade tilde`",
+            exe.display()
+        ));
+    }
     let archive_name = update::archive_name(&release.version, target);
     let archive = release
         .asset(&archive_name)
@@ -30,7 +39,7 @@ pub(crate) async fn run(args: UpdateArgs) -> Result<ExitCode, String> {
     let bytes = update::download_bytes(&client, &archive.url).await?;
     update::verify_sha256(&bytes, &expected)?;
     let temp = extract_dir(&release.version)?;
-    let result = install_archive(&bytes, &archive_name, &temp, &release.version, target);
+    let result = install_archive(&bytes, &archive_name, &temp, &release.version, target, &exe);
     let _ = std::fs::remove_dir_all(&temp);
     result?;
     update::record_checked_version(&release.version);
@@ -60,18 +69,21 @@ fn extract_dir(version: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn homebrew_managed(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    path.contains("/Cellar/") || path.contains("/homebrew/") || path.contains("/linuxbrew/")
+}
+
 fn install_archive(
     bytes: &[u8],
     archive_name: &str,
     temp: &Path,
     version: &str,
     target: &str,
+    exe: &Path,
 ) -> Result<(), String> {
     let extracted = extract_binary(bytes, archive_name, temp, version, target)?;
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("cannot locate running binary: {error}"))?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    replace_binary(&exe, &extracted)
+    replace_binary(exe, &extracted)
 }
 
 fn extract_binary(
@@ -209,6 +221,21 @@ mod tests {
     fn check_report_mentions_newer_release() {
         report_check("0.2.0", "0.1.0");
         report_check("0.1.0", "0.1.0");
+    }
+
+    #[test]
+    fn homebrew_managed_paths_are_detected() {
+        assert!(homebrew_managed(Path::new(
+            "/opt/homebrew/Cellar/tilde/0.2.0/bin/tilde"
+        )));
+        assert!(homebrew_managed(Path::new(
+            "/usr/local/Cellar/tilde/0.2.0/bin/tilde"
+        )));
+        assert!(homebrew_managed(Path::new(
+            "/home/linuxbrew/.linuxbrew/Cellar/tilde/0.2.0/bin/tilde"
+        )));
+        assert!(!homebrew_managed(Path::new("/home/dev/.local/bin/tilde")));
+        assert!(!homebrew_managed(Path::new("/usr/local/bin/tilde")));
     }
 
     #[test]
