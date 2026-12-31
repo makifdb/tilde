@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -26,10 +27,13 @@ trap cleanup EXIT
 
 tmux new-session -d -s "$SESSION" -x 120 -y 40 \
   "env XDG_CONFIG_HOME='$PROFILE' TILDE_SESSION_DIR='$PROFILE/sessions' '$BIN' --tui --provider mock"
-sleep 0.8
+wait_for_tui "$SESSION" || {
+  echo "PTY smoke FAILED: TUI did not start" >&2
+  exit 1
+}
 tmux send-keys -t "$SESSION" -l 'hello'
 tmux send-keys -t "$SESSION" Enter
-sleep 1.0
+wait_for_text "$SESSION" 'Hello from the mock provider' 60 || true
 tmux capture-pane -p -S -200 -t "$SESSION" >"$OUT"
 
 if ! grep -q "Hello from the mock provider" "$OUT"; then

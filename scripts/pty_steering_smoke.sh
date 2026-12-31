@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -40,7 +41,7 @@ start_tui() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 \
     "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --yes --replay '$TMP/steering.jsonl'"
-  sleep 0.8
+  wait_for_tui "$SESSION" || fail "TUI did not start"
 }
 
 # 1. Enter while active is a steer: pending band shows it until delivery, then
@@ -48,14 +49,15 @@ start_tui() {
 start_tui
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
-sleep 0.5
+wait_for_text "$SESSION" 'Bash(sleep 2)' 60 || fail "sleep tool did not start"
 tmux send-keys -t "$SESSION" -l 'steer now'
 tmux send-keys -t "$SESSION" Enter
-sleep 0.2
+wait_for_text "$SESSION" 'Alt+Up/click edit' 40 || true
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'steer now' <<<"$CAP" || fail "steer text missing from pending band"
 grep -q 'Alt+Up/click edit' <<<"$CAP" || fail "pending band hint missing"
-sleep 2.4
+wait_for_text "$SESSION" 'steered answer' 80 || true
+sleep 0.2
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'steered answer' <<<"$CAP" || fail "steered answer not delivered"
 if grep -q 'Alt+Up/click edit' <<<"$CAP"; then
@@ -66,12 +68,12 @@ fi
 start_tui
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
-sleep 0.5
+wait_for_text "$SESSION" 'Bash(sleep 2)' 60 || fail "sleep tool did not start"
 tmux send-keys -t "$SESSION" -l 'interrupt now'
 tmux send-keys -t "$SESSION" Enter
 sleep 0.2
 tmux send-keys -t "$SESSION" Escape
-sleep 0.8
+wait_for_text "$SESSION" 'steered answer' 80 || true
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'interrupt now' <<<"$CAP" || fail "interrupted steer not in transcript"
 grep -q 'steered answer' <<<"$CAP" || fail "Esc did not send queued steer immediately"
@@ -83,22 +85,22 @@ sleep 0.2
 start_tui
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
-sleep 0.5
+wait_for_text "$SESSION" 'Bash(sleep 2)' 60 || fail "sleep tool did not start"
 tmux send-keys -t "$SESSION" -l 'follow up later'
 tmux send-keys -t "$SESSION" C-q
-sleep 0.2
+wait_for_text "$SESSION" 'after run' 40 || true
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'after run' <<<"$CAP" || fail "follow-up label missing from pending band"
 grep -q 'follow up later' <<<"$CAP" || fail "follow-up text missing from pending band"
 tmux send-keys -t "$SESSION" S-Up
-sleep 0.2
+wait_for_text "$SESSION" 'restored follow-up' 40 || true
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'restored follow-up' <<<"$CAP" || fail "dequeue did not restore follow-up"
 tmux send-keys -t "$SESSION" Enter
 sleep 0.2
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'after run' <<<"$CAP" || fail "restored follow-up lost its queue mode"
-sleep 2.4
+wait_for_text "$SESSION" 'followup answer' 100 || true
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 grep -q 'followup answer' <<<"$CAP" || fail "follow-up did not run after the task"
 tmux send-keys -t "$SESSION" C-d

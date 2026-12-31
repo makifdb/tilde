@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -19,7 +20,10 @@ trap cleanup EXIT
 
 tmux new-session -d -s "$SESSION" -x 90 -y 24 -c "$TMP" \
   "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --provider mock"
-sleep 1
+wait_for_tui "$SESSION" || {
+  echo "redraw smoke FAILED: TUI did not start" >&2
+  exit 1
+}
 tmux send-keys -t "$SESSION" -l '!sleep 5'
 tmux send-keys -t "$SESSION" Enter
 sleep 1

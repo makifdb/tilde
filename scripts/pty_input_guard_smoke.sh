@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -37,7 +38,10 @@ PY
 
 tmux new-session -d -s "$SESSION" -x 90 -y 24 -c "$TMP" \
   "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --ask 'Bash(*)' --replay '$TMP/replay.jsonl'"
-sleep 1
+wait_for_tui "$SESSION" || {
+  echo "input guard smoke FAILED: TUI did not start" >&2
+  exit 1
+}
 tmux send-keys -t "$SESSION" -l 'go'
 tmux send-keys -t "$SESSION" Enter
 # Keep typing across the moment the permission card opens.
@@ -45,7 +49,7 @@ for ch in m a y b e y y y; do
   tmux send-keys -t "$SESSION" -l "$ch"
   sleep 0.1
 done
-sleep 0.2
+wait_for_text "$SESSION" 'Permission' 40 || true
 CAPTURE=$(screen)
 grep -q 'Permission' <<<"$CAPTURE" || fail "typing closed the permission card"
 grep -q 'more lines' <<<"$CAPTURE" || fail "hidden command lines are not reported"

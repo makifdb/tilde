@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -26,11 +27,12 @@ run_once() {
   local bell_before bell_after
   tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 \
     "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' TILDE_NOTIFY='$notify_value' '$BIN' --tui --auto --no-session --replay '$SAFE_FIXTURE'"
-  sleep 0.8
+  wait_for_tui "$SESSION" || return 1
   bell_before=$(tmux display-message -p -t "$SESSION" '#{window_bell_flag}')
   tmux send-keys -t "$SESSION" -l 'run'
   tmux send-keys -t "$SESSION" Enter
-  sleep 1.2
+  wait_for_text "$SESSION" 'done' 60 || true
+  sleep 0.3
   bell_after=$(tmux display-message -p -t "$SESSION" '#{window_bell_flag}')
   tmux send-keys -t "$SESSION" C-d
   sleep 0.2

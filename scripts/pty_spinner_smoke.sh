@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -19,10 +20,13 @@ TMP=$(mktemp -d)
 mkdir -p "$TMP/config" "$TMP/data"
 tmux new-session -d -s "$SESSION" -x 120 -y 40 -c "$TMP" \
   "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --yes --replay '$FIXTURE'"
-sleep 1
+wait_for_tui "$SESSION" || {
+  echo "spinner smoke: TUI did not start" >&2
+  exit 1
+}
 tmux send-keys -t "$SESSION" -l "run the sleep check"
 tmux send-keys -t "$SESSION" Enter
-sleep 0.7
+wait_for_text "$SESSION" 'Bash(sleep 2)' 60 || true
 FIRST=$(tmux capture-pane -p -t "$SESSION")
 sleep 0.6
 SECOND=$(tmux capture-pane -p -t "$SESSION")

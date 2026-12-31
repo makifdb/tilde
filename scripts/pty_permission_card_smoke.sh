@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/pty_common.sh"
 cd "$(dirname "$0")/.."
 
 BIN=${1:-target/release/tilde}
@@ -21,10 +22,13 @@ trap cleanup EXIT
 # Auto mode denies unresolved exec; an explicit ask rule opens the permission modal.
 tmux new-session -d -s "$SESSION" -x 120 -y 40 -c "$TMP" \
   "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --ask 'Bash(*)' --replay '$FIXTURE'"
-sleep 1
+wait_for_tui "$SESSION" || {
+  echo "permission smoke: TUI did not start" >&2
+  exit 1
+}
 tmux send-keys -t "$SESSION" -l "run the long command"
 tmux send-keys -t "$SESSION" Enter
-sleep 1
+wait_for_text "$SESSION" 'Permission' 60 || true
 
 CAP=$(tmux capture-pane -p -S -200 -t "$SESSION")
 COUNT=$(printf '%s' "$CAP" | tr -cd 'x' | wc -c | tr -d ' ')
@@ -38,6 +42,7 @@ if grep -q '…' <<<"$CAP"; then
   exit 1
 fi
 
+sleep 0.6
 tmux send-keys -t "$SESSION" n
 sleep 0.2
 tmux send-keys -t "$SESSION" C-d
