@@ -594,6 +594,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(cwd);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_skills_cannot_escape_their_root() {
         let cwd = temp_dir("symlink");

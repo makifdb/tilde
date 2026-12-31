@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use futures_util::stream;
 use serde_json::json;
 use std::path::{Path, PathBuf};

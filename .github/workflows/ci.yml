@@ -212,7 +212,7 @@ jobs:
 
       - name: Test (push to main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
         run: cargo build --release --locked -p tcode
