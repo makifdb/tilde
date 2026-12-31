@@ -23,31 +23,47 @@ cleanup() {
 trap cleanup EXIT
 
 tmux new-session -d -s "$SESSION" -c "$TMP" -x 120 -y 40 "XDG_CONFIG_HOME='$TMP/config' XDG_DATA_HOME='$TMP/data' '$BIN' --tui --no-session --replay '$FIXTURE'"
-sleep 0.8
+wait_for() {
+  local pattern="$1" tries="${2:-50}"
+  for _ in $(seq 1 "$tries"); do
+    tmux capture-pane -p -S -200 -t "$SESSION" | grep -q "$pattern" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+wait_for '· auto' || {
+  echo "PTY approval smoke FAILED: TUI did not start" >&2
+  tmux capture-pane -p -S -200 -t "$SESSION" | sed -n '1,40p' >&2
+  exit 1
+}
 # --tui starts in auto mode; cycle auto -> yolo -> plan -> manual so the write opens a modal.
 tmux send-keys -t "$SESSION" BTab
 tmux send-keys -t "$SESSION" BTab
 tmux send-keys -t "$SESSION" BTab
-sleep 0.2
-CAPTURE=$(tmux capture-pane -p -S -200 -t "$SESSION")
-if ! grep -q '· manual' <<<"$CAPTURE"; then
+wait_for '· manual' || {
   echo "PTY approval smoke FAILED: manual mode not selected" >&2
-  sed -n '1,40p' <<<"$CAPTURE" >&2
+  tmux capture-pane -p -S -200 -t "$SESSION" | sed -n '1,40p' >&2
   exit 1
-fi
+}
 tmux send-keys -t "$SESSION" -l 'run'
 tmux send-keys -t "$SESSION" Enter
-sleep 0.6
-
+wait_for "Allow once" || {
+  echo "PTY approval smoke FAILED: permission modal not shown" >&2
+  tmux capture-pane -p -S -200 -t "$SESSION" | sed -n '1,40p' >&2
+  exit 1
+}
 CAPTURE=$(tmux capture-pane -p -S -200 -t "$SESSION")
-if ! grep -q "Permission" <<<"$CAPTURE" || ! grep -q "Allow once" <<<"$CAPTURE"; then
+if ! grep -q "Permission" <<<"$CAPTURE"; then
   echo "PTY approval smoke FAILED: permission modal not shown" >&2
   sed -n '1,40p' <<<"$CAPTURE" >&2
   exit 1
 fi
 
 tmux send-keys -t "$SESSION" 'y'
-sleep 0.8
+for _ in $(seq 1 30); do
+  [[ -f "$TMP/tui-approved.txt" ]] && break
+  sleep 0.1
+done
 if [[ ! -f "$TMP/tui-approved.txt" ]]; then
   echo "PTY approval smoke FAILED: file was not written" >&2
   tmux capture-pane -p -S -200 -t "$SESSION" | sed -n '1,40p' >&2
