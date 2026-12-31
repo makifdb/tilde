@@ -130,6 +130,29 @@ pub struct Session {
     sidecar_dirty: bool,
 }
 
+/// Takes the exclusive advisory lock on a session file.
+///
+/// The lock lives on the open file description, and a child process forked by
+/// a concurrent tool call inherits that description until it execs (CLOEXEC
+/// fires at exec, not at fork). Reopening a session in the same process right
+/// after closing it can therefore see a transient `WouldBlock` held by its own
+/// child; retry briefly before reporting the session as busy.
+fn try_lock_session(file: &File) -> Result<(), std::fs::TryLockError> {
+    const ATTEMPTS: u32 = 20;
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+    let mut attempt = 0;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if attempt + 1 < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Session {
     /// Opens an existing append-only session or creates it with a meta line.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<(Self, Vec<Message>)> {
@@ -147,7 +170,7 @@ impl Session {
         }
 
         let mut file = crate::storage::open_private_append(&path)?;
-        if let Err(error) = file.try_lock() {
+        if let Err(error) = try_lock_session(&file) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(
@@ -908,7 +931,7 @@ impl Session {
             ));
         }
         let mut file = crate::storage::open_private_append(&path)?;
-        if let Err(error) = file.try_lock() {
+        if let Err(error) = try_lock_session(&file) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(

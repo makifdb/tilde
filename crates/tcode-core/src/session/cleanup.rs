@@ -31,7 +31,7 @@ pub fn remove_session(path: impl AsRef<Path>) -> std::io::Result<()> {
         return Ok(());
     }
     let file = OpenOptions::new().append(true).open(path)?;
-    if let Err(error) = file.try_lock() {
+    if let Err(error) = try_lock_session(&file) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             format!(
@@ -327,7 +327,7 @@ fn log_has_message_record(path: &Path) -> std::io::Result<bool> {
 
 fn session_lock_available(path: &Path) -> std::io::Result<bool> {
     let file = OpenOptions::new().append(true).open(path)?;
-    Ok(file.try_lock().is_ok())
+    Ok(try_lock_session(&file).is_ok())
 }
 
 fn sweep_kept_session_blobs(path: &Path, report: &mut SessionCleanupReport) -> std::io::Result<()> {
