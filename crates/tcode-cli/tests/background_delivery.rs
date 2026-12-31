@@ -310,7 +310,7 @@ impl Provider for BatchDeliveryProvider {
                 events
             }
             1 => {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 vec![
                     ProviderEvent::Text(Arc::from("parent busy done")),
                     ProviderEvent::Done {

@@ -342,9 +342,25 @@ fn repair_torn_tail(path: &Path, file: &mut File, torn: TornTail) -> std::io::Re
     source.read_to_end(&mut tail)?;
     let backup = torn_backup_path(path);
     crate::storage::write_private_file(&backup, &tail)?;
-    file.set_len(torn.offset)?;
+    truncate_torn_tail(path, file, torn.offset)?;
     file.flush()?;
     Ok(backup)
+}
+
+/// The append handle carries FILE_APPEND_DATA but not GENERIC_WRITE, so
+/// SetEndOfFile is denied on Windows; truncate through a write handle there.
+#[cfg(unix)]
+fn truncate_torn_tail(_path: &Path, file: &mut File, offset: u64) -> std::io::Result<()> {
+    file.set_len(offset)
+}
+
+/// See the Unix variant.
+#[cfg(windows)]
+fn truncate_torn_tail(path: &Path, _file: &mut File, offset: u64) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(offset)
 }
 
 fn corrupt_backup_path(path: &Path) -> PathBuf {

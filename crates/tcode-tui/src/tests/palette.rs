@@ -236,8 +236,10 @@ fn session_palette_lists_other_sessions_in_the_same_folder() {
     std::fs::create_dir_all(&dir).unwrap();
     let current = dir.join("current.jsonl");
     std::fs::write(&current, "").unwrap();
-    let (mut other, _) = tcode_core::Session::open(dir.join("other.jsonl")).unwrap();
-    other.append(&Message::user("other topic")).unwrap();
+    {
+        let (mut other, _) = tcode_core::Session::open(dir.join("other.jsonl")).unwrap();
+        other.append(&Message::user("other topic")).unwrap();
+    }
     let (empty, _) = tcode_core::Session::open(dir.join("session-empty.jsonl")).unwrap();
     drop(empty);
     std::fs::write(dir.join("ignore.txt"), "").unwrap();
