@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::message::{StopReason, ToolResult, COMPACTED_SUMMARY_PREFIX};
+use std::fs::OpenOptions;
 
 #[test]
 fn usage_records_survive_compaction_and_reopen() {

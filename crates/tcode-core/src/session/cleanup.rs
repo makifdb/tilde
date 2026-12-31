@@ -7,7 +7,15 @@ use super::*;
 /// Missing files are ignored; the first removal error, if any, is returned.
 pub fn remove_session_files(path: &Path) -> std::io::Result<()> {
     let mut first_error = None;
-    for file in [path.to_path_buf(), sidecar_path(path)] {
+    #[cfg(not(windows))]
+    let targets = [path.to_path_buf(), sidecar_path(path)];
+    #[cfg(windows)]
+    let targets = [
+        path.to_path_buf(),
+        sidecar_path(path),
+        path.with_extension("lock"),
+    ];
+    for file in targets {
         match std::fs::remove_file(&file) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -30,17 +38,8 @@ pub fn remove_session(path: impl AsRef<Path>) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let file = OpenOptions::new().append(true).read(true).open(path)?;
-    if let Err(error) = try_lock_session(&file) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            format!(
-                "session is already open in another process: {} ({error})",
-                path.display()
-            ),
-        ));
-    }
-    drop(file);
+    let lock = acquire_session_lock(path)?;
+    drop(lock);
     remove_session_files(path)?;
     append_catalog_removal(path);
     let _ = std::fs::remove_dir_all(path.with_extension("blobs"));
@@ -231,7 +230,10 @@ pub fn cleanup_sessions_at(
                     .and_then(|name| name.to_str())
                     .unwrap_or("")
                     .to_string();
-                let orphan = if file_name.ends_with(".idx") || file_name.ends_with(".blobs") {
+                let orphan = if file_name.ends_with(".idx")
+                    || file_name.ends_with(".blobs")
+                    || file_name.ends_with(".lock")
+                {
                     let log = path.with_extension("jsonl");
                     !log.exists()
                 } else if let Some(position) = file_name.find(".undo-") {
@@ -326,8 +328,14 @@ fn log_has_message_record(path: &Path) -> std::io::Result<bool> {
 }
 
 fn session_lock_available(path: &Path) -> std::io::Result<bool> {
-    let file = OpenOptions::new().append(true).read(true).open(path)?;
-    Ok(try_lock_session(&file).is_ok())
+    match acquire_session_lock(path) {
+        Ok(lock) => {
+            drop(lock);
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn sweep_kept_session_blobs(path: &Path, report: &mut SessionCleanupReport) -> std::io::Result<()> {

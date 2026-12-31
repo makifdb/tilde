@@ -5,7 +5,7 @@ use crate::tool::TodoItem;
 use crate::util::{now_ms, truncate_bytes_with};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,6 +101,10 @@ pub fn history_page_from_messages(
 pub struct Session {
     path: PathBuf,
     file: File,
+    /// Keeps the session locked for as long as it is open. On Windows the lock
+    /// lives in a sidecar file because byte-range locks are mandatory and
+    /// would block reads of the log itself.
+    _lock: SessionLock,
     next_id: u64,
     leaf: Option<u64>,
     /// True once a `Leaf` record set or cleared the active leaf.
@@ -153,6 +157,34 @@ fn try_lock_session(file: &File) -> Result<(), std::fs::TryLockError> {
     }
 }
 
+/// Held for the lifetime of an open session to keep other processes out.
+pub(super) struct SessionLock {
+    _file: File,
+}
+
+/// Takes the exclusive session lock, failing with `WouldBlock` when another
+/// process holds it.
+///
+/// Unix takes an advisory `flock` on the log itself. Windows byte-range locks
+/// are mandatory, so locking the log would block every other read of it; the
+/// lock lives beside the log as `<name>.lock` instead.
+pub(super) fn acquire_session_lock(path: &Path) -> std::io::Result<SessionLock> {
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(&path.with_extension("lock"))?;
+    #[cfg(not(windows))]
+    let file = File::open(path)?;
+    if let Err(error) = try_lock_session(&file) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "session is already open in another process: {} ({error})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(SessionLock { _file: file })
+}
+
 impl Session {
     /// Opens an existing append-only session or creates it with a meta line.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<(Self, Vec<Message>)> {
@@ -170,15 +202,7 @@ impl Session {
         }
 
         let mut file = crate::storage::open_private_append(&path)?;
-        if let Err(error) = try_lock_session(&file) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!(
-                    "session is already open in another process: {} ({error})",
-                    path.display()
-                ),
-            ));
-        }
+        let lock = acquire_session_lock(&path)?;
         let file_len = std::fs::metadata(&path)?.len();
         let (scan, recovery_notice) = if file_len == 0 {
             (SessionScan::default(), None)
@@ -210,6 +234,7 @@ impl Session {
         let mut session = Self {
             path,
             file,
+            _lock: lock,
             next_id: scan.max_id + 1,
             leaf: scan.leaf,
             leaf_set: scan.leaf_set,
@@ -931,15 +956,7 @@ impl Session {
             ));
         }
         let mut file = crate::storage::open_private_append(&path)?;
-        if let Err(error) = try_lock_session(&file) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!(
-                    "session is already open in another process: {} ({error})",
-                    path.display()
-                ),
-            ));
-        }
+        let lock = acquire_session_lock(&path)?;
         let (scan, recovery_notice) = load_or_repair_scan(&path, &mut file)?;
         let (ids, compaction_boundary) = resolve_branch(leaf, &scan.index, &scan.checkpoints)
             .ok_or_else(|| {
@@ -963,6 +980,7 @@ impl Session {
         let mut session = Self {
             path,
             file,
+            _lock: lock,
             next_id: scan.max_id + 1,
             leaf: Some(leaf),
             leaf_set: true,

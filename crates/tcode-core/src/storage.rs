@@ -160,6 +160,19 @@ pub fn open_private_append(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Opens (creating if missing) the sidecar file that carries a session lock.
+///
+/// Windows byte-range locks are mandatory, so the lock cannot live on the log
+/// itself without blocking every other read of the log.
+#[cfg(windows)]
+pub fn open_private_lock(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    let file = options.open(path)?;
+    tighten_file(path)?;
+    Ok(file)
+}
+
 /// Creates or truncates `path` (0600 on Unix) and writes `bytes`.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
