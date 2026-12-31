@@ -160,8 +160,11 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         }
     }
 
-    let offline =
-        args.offline || std::env::var_os(OFFLINE_ENV).is_some() || loaded_config.catalog_offline();
+    let deterministic = settings.kind == "mock" || args.replay.is_some() || args.record.is_some();
+    let offline = args.offline
+        || std::env::var_os(OFFLINE_ENV).is_some()
+        || loaded_config.catalog_offline()
+        || deterministic;
     let update_checks = update::update_check_enabled() && !offline;
     if update_checks {
         tokio::spawn(update::refresh_cache_if_stale());
