@@ -3,6 +3,21 @@
 All notable changes to `tcode` are documented here. The project follows
 semantic versioning for tagged releases.
 
+## Unreleased
+
+### Added
+
+- Windows one-line installer (`scripts/install.ps1`), linked from the README.
+- GitHub issue templates and a pull request template.
+
+### Changed
+
+- Bare `tcode` in an interactive terminal opens the TUI; piped invocations
+  still print the explicit "nothing to do" error.
+- README restructured around a hero screenshot, quick start, "Why tcode" and a
+  docs table; `docs/getting-started.md` and `docs/tui.md` match the new install
+  and TUI startup behavior.
+
 ## 0.1.0
 
 ### Added

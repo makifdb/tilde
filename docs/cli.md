@@ -11,7 +11,8 @@ tcode -p "hello"
 # Recorded SSE replay
 tcode --replay fixtures/mock-stream.jsonl -p "hello"
 
-# Fullscreen TUI; auto mode by default, no permission cards;
+# Fullscreen TUI (bare `tcode` in an interactive terminal does the same);
+# auto mode by default, no permission cards;
 # wheel/PageUp scroll, drag to select+copy
 tcode --tui
 tcode --tui --provider deepseek --variant max

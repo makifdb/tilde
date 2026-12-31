@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/makifdb/tcode/security/advisories/new
+    about: Report vulnerabilities privately; see SECURITY.md.
+  - name: Contributing guide
+    url: https://github.com/makifdb/tcode/blob/main/CONTRIBUTING.md
+    about: Setup, checks and pull request expectations.

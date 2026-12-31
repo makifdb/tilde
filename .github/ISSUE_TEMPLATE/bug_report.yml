@@ -1,0 +1,41 @@
+name: Bug report
+description: Something behaves differently from what the docs or --help say.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Do not paste API keys, tokens or private source code.**
+        For security issues, use the private process in
+        [SECURITY.md](https://github.com/makifdb/tcode/blob/main/SECURITY.md) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you run, what did you expect, and what happened instead?
+      placeholder: |
+        Command:
+        Expected:
+        Actual:
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps or a session excerpt; mock-provider commands are easiest (`--provider mock`).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Version and /doctor output
+      description: Paste `tcode --version` and the TUI's `/doctor` output (redact keys and private paths first).
+      render: text
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 x86_64 / Windows 11 x86_64
+    validations:
+      required: true

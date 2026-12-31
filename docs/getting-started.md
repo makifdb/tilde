@@ -3,30 +3,43 @@
 `tcode` is a local coding agent with a fullscreen TUI, print mode, streaming
 providers, subagents, approvals and a model catalog.
 
-## Build from source
+## Install
+
+Release binary with checksum verification:
+
+```sh
+# macOS and Linux
+curl -fsSL https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.ps1 | iex
+```
+
+The installers support Linux x86_64, macOS arm64/x86_64 and Windows x86_64, and
+place the binary in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Set
+`TCODE_VERSION`, `TCODE_REPO` or `TCODE_BIN_DIR` to override defaults. Release
+archives and `.sha256` sidecars are also on the
+[releases page](https://github.com/makifdb/tcode/releases/latest).
+
+From a checkout (Rust 1.90 or newer):
 
 ```sh
 cargo build --release -p tcode
 ./target/release/tcode --help
+./scripts/install_tcode.sh   # local dev install with a launcher
 ```
-
-Or install a release binary with checksum verification:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.sh | sh
-```
-
-The installer supports Linux x86_64, macOS arm64/x86_64 and Windows x86_64.
-Set `TCODE_VERSION`, `TCODE_REPO` or `TCODE_BIN_DIR` to override defaults.
 
 ## First run
 
 ```sh
 # Store an API key (OS keyring when available, auth.json fallback)
 tcode auth login deepseek
-# or use an environment variable: DEEPSEEK_API_KEY=... tcode --tui
+# or use an environment variable: DEEPSEEK_API_KEY=... tcode
 
-tcode --tui
+tcode                          # opens the TUI in the current directory
+tcode --tui --provider mock    # offline demo against the mock provider
 ```
 
 In the TUI, `/` opens the command palette. Useful first commands:

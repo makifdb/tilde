@@ -4,10 +4,11 @@ Screen behaviour, keys, model picker and slash commands of the fullscreen TUI.
 
 ## Startup and sessions
 
-`tcode` launched through the install launcher defaults to the `deepseek`
-provider (with `deepseek-flash` from config or its provider default); running
-the binary directly defaults to the `mock` provider until a provider is
-configured. It restores the saved TUI mode (auto by default, with the
+Bare `tcode` in an interactive terminal (or `tcode --tui`) opens the TUI. The
+provider comes from config when set and falls back to `mock` until one is
+configured; the launcher written by `scripts/install_tcode.sh` passes
+`--provider deepseek` unless config names a provider. It restores the saved TUI
+mode (auto by default, with the
 auto reviewer). It reads provider credentials from the configured auth store (OS
 keyring or `auth.json`) and needs no shell environment variable.
 `TCODE_PROVIDER`, `TCODE_MODEL`, `TCODE_VARIANT` and `TCODE_THINKING` override
