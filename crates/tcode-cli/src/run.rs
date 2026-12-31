@@ -2,7 +2,29 @@
 
 use super::*;
 
+use std::io::IsTerminal;
+
+/// Whether a bare `tcode` invocation should open the TUI instead of erroring.
+pub(crate) fn defaults_to_tui(args: &Args, interactive: bool) -> bool {
+    interactive
+        && args.print.is_none()
+        && !args.tui
+        && !args.gc
+        && !args.tree
+        && !args.list_models
+        && args.goal.is_none()
+        && args.command.is_none()
+}
+
 pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
+    // A bare `tcode` in an interactive terminal opens the TUI, matching the
+    // release-install quick start; piped invocations keep the explicit error.
+    if defaults_to_tui(
+        &args,
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+    ) {
+        args.tui = true;
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let loaded_config = LoadedConfig::load_with(&cwd, args.trust_project_hooks)?;
     if args.goal.is_some()

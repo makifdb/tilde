@@ -24,6 +24,19 @@ fn help_groups_options_by_heading() {
 }
 
 #[test]
+fn bare_tcode_defaults_to_tui_only_in_a_terminal() {
+    let args = Args::parse_from(["tcode", "--provider", "mock"]);
+    assert!(defaults_to_tui(&args, true));
+    assert!(!defaults_to_tui(&args, false));
+    let args = Args::parse_from(["tcode", "-p", "hello"]);
+    assert!(!defaults_to_tui(&args, true));
+    let args = Args::parse_from(["tcode", "--list-models"]);
+    assert!(!defaults_to_tui(&args, true));
+    let args = Args::parse_from(["tcode", "auth", "login"]);
+    assert!(!defaults_to_tui(&args, true));
+}
+
+#[test]
 fn prompt_files_resolve_with_cli_override_and_append() {
     let files = tcode_core::PromptFiles {
         system: Some("file base".to_string()),

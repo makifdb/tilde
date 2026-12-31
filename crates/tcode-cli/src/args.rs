@@ -68,7 +68,7 @@ pub(crate) struct Args {
     #[arg(long, help_heading = "Prompt & session")]
     pub(crate) json: bool,
 
-    /// Start the fullscreen TUI.
+    /// Start the fullscreen TUI (the default in an interactive terminal).
     #[arg(long, help_heading = "Prompt & session")]
     pub(crate) tui: bool,
 
