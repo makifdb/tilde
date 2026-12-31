@@ -370,7 +370,7 @@ async fn tasks_send_resumes_finished_task_through_launcher() {
 #[tokio::test]
 async fn background_result_session_message_renders_as_notice() {
     let mut app = auth_test_app(None);
-    let synthetic = "[background-job-result]\nBackground job #1 finished with status killed after 31s.\nThis is an automated event, not a user message.\ncommand: grep -o 'pattern' /Users/makifdb/.local/share/tcode/sessions/freeride/session-1797501452060.jsonl | head -3\nrecent output:\npartial line\nUse job action output id=1 to read the captured stdout/stderr.\nContinue the user's work using this report; do not ask the user to re-run the command.\n[/background-job-result]";
+    let synthetic = "[background-job-result]\nBackground job #1 finished with status killed after 31s.\nThis is an automated event, not a user message.\ncommand: grep -o 'pattern' /home/dev/.local/share/tcode/sessions/demo/session-1797501452060.jsonl | head -3\nrecent output:\npartial line\nUse job action output id=1 to read the captured stdout/stderr.\nContinue the user's work using this report; do not ask the user to re-run the command.\n[/background-job-result]";
     app.on_event(AgentEvent::SessionChanged {
         reason: "session".to_string(),
         path: None,

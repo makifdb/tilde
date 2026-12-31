@@ -1301,7 +1301,7 @@ mod tests {
     fn notice_summarizes_long_and_multiline_commands() {
         let notice = JobNotice {
             id: 3,
-            command: "grep -o 'pattern' /Users/makifdb/.local/share/tcode/sessions/freeride/session-1797501452060.jsonl | head -3"
+            command: "grep -o 'pattern' /home/dev/.local/share/tcode/sessions/demo/session-1797501452060.jsonl | head -3"
                 .to_string(),
             status: "killed".to_string(),
             elapsed_secs: 31,
