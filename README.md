@@ -35,10 +35,16 @@ A small, safe coding agent for your terminal, written in Rust.
   subagent profiles, hooks, LSP diagnostics and a tree-sitter code index.
 
 > [!NOTE]
-> `tilde` is at **0.1.0** and under active development; flags and configuration
+> `tilde` is at **0.2.0** and under active development; flags and configuration
 > may change between minor releases. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
+
+**Homebrew (macOS and Linux):**
+
+```sh
+brew install makifdb/tap/tilde
+```
 
 **macOS and Linux:**
 
@@ -52,10 +58,22 @@ curl -fsSL https://raw.githubusercontent.com/makifdb/tilde/main/scripts/install.
 irm https://raw.githubusercontent.com/makifdb/tilde/main/scripts/install.ps1 | iex
 ```
 
-Both installers verify the release archive against its published SHA-256
+The installers verify the release archive against its published SHA-256
 checksum and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows).
 Set `TILDE_VERSION`, `TILDE_REPO` or `TILDE_BIN_DIR` to override the release,
 repository or install directory.
+
+**Updating:**
+
+```sh
+tilde update           # download, verify and install the latest release
+tilde update --check   # only report whether a newer release exists
+```
+
+Re-running the install script also updates in place, and Homebrew installs
+update with `brew upgrade tilde`. On startup `tilde` checks GitHub for a newer
+release at most once a day and prints a one-line notice when one exists; set
+`TILDE_NO_UPDATE_CHECK=1` to disable that check.
 
 Prefer a manual download? Every [release](https://github.com/makifdb/tilde/releases/latest)
 ships archives with `.sha256` sidecars:

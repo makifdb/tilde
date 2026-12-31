@@ -733,7 +733,8 @@ fn version_is_available_without_runtime_setup() {
         .output()
         .expect("spawn tilde");
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("tilde 0.1.0"));
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains(&format!("tilde {}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]

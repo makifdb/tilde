@@ -3,6 +3,20 @@
 All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
 
+## 0.2.0
+
+### Added
+
+- `tilde update` downloads the latest GitHub release, verifies its SHA-256
+  checksum and replaces the running binary; `tilde update --check` only reports
+  whether a newer release exists.
+- A cached once-a-day update check prints an "update available" notice at
+  startup (CLI stderr and the TUI transcript); disable it with
+  `TILDE_NO_UPDATE_CHECK=1`.
+- Homebrew installation with `brew install makifdb/tap/tilde`; release
+  workflows now render and publish the tap formula when a `TAP_TOKEN` secret is
+  configured.
+
 ## 0.1.0
 
 ### Added

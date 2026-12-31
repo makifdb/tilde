@@ -5,6 +5,10 @@ Command-line recipes and the runtime behaviour behind them.
 ## Recipes
 
 ```sh
+# Update the binary from the latest GitHub release (checksum verified)
+tilde update
+tilde update --check
+
 # Deterministic mock provider (default)
 tilde -p "hello"
 

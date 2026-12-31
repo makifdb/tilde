@@ -41,6 +41,8 @@ mod run;
 mod setup;
 mod subcommands;
 mod tui_mode;
+mod update;
+mod update_cmd;
 use approvers::*;
 use args::*;
 use print_mode::*;

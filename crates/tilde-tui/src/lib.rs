@@ -193,6 +193,8 @@ pub struct TuiConfig {
     pub mcp: Option<std::sync::Arc<tilde_tools::mcp::McpRuntime>>,
     /// Saved TUI theme: auto | dark | light | contrast.
     pub theme: String,
+    /// One-line notice shown at startup (cached update check).
+    pub update_notice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -803,8 +805,13 @@ pub async fn run_tui(
 
     let notifier = notify::Notifier::from_env();
     let initial_catalog = config.catalog.clone();
+    let update_notice = config.update_notice.clone();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut app = App::new(handle, config);
+    if let Some(notice) = update_notice {
+        app.push_notice(&notice);
+        app.commit_pending();
+    }
     app.hyperlinks = terminal::hyperlinks_supported();
     app.load_input_history(tilde_core::history::history_path(), &cwd);
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<AuthOutcome>();

@@ -54,6 +54,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
             }
             Command::Mcp(mcp) => return mcp_command(mcp),
             Command::Sessions(sessions) => return sessions_command(sessions),
+            Command::Update(update) => return update_cmd::run(update).await,
         }
     }
     validate_args(&args, &loaded_config)?;
@@ -159,6 +160,18 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         }
     }
 
+    let offline =
+        args.offline || std::env::var_os(OFFLINE_ENV).is_some() || loaded_config.catalog_offline();
+    let update_checks = update::update_check_enabled() && !offline;
+    if update_checks {
+        tokio::spawn(update::refresh_cache_if_stale());
+    }
+    let update_notice = if update_checks {
+        update::notice_from_cache()
+    } else {
+        None
+    };
+
     if args.tui {
         let auth = TuiAuthConfig {
             slot: provider_slot,
@@ -174,6 +187,7 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         let config = TuiConfig {
             mcp: Some(setup.mcp.clone()),
             theme: loaded_config.theme().to_string(),
+            update_notice: update_notice.clone(),
             model: setup.config.model.clone(),
             variant: setup.config.reasoning_effort.clone(),
             thinking_variant: setup.last_thinking_variant.clone(),
@@ -217,6 +231,11 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
 
     let prompt = args.print.expect("validated above");
     let goal = args.goal.map(|objective| (objective, args.goal_budget));
+    if let Some(notice) = &update_notice {
+        if !args.json {
+            eprintln!("{notice}");
+        }
+    }
     print_mode(setup, prompt, args.json, attachments, goal).await
 }
 

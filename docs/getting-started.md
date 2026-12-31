@@ -5,6 +5,12 @@ providers, subagents, approvals and a model catalog.
 
 ## Install
 
+**Homebrew (macOS and Linux):**
+
+```sh
+brew install makifdb/tap/tilde
+```
+
 Release binary with checksum verification:
 
 ```sh
@@ -30,6 +36,18 @@ cargo build --release -p tilde
 ./target/release/tilde --help
 ./scripts/install_tilde.sh   # local dev install with a launcher
 ```
+
+## Updating
+
+```sh
+tilde update           # download, verify and install the latest release
+tilde update --check   # only report whether a newer release exists
+```
+
+Re-running the install script updates in place, and Homebrew installs update
+with `brew upgrade tilde`. On startup `tilde` checks GitHub for a newer release
+at most once a day and prints a one-line notice when one exists; set
+`TILDE_NO_UPDATE_CHECK=1` to disable the check.
 
 ## First run
 

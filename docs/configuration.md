@@ -107,6 +107,7 @@ Environment overrides:
 - `TILDE_HOOKS_DISABLED=1` — disable all hooks.
 - `TILDE_NOTIFY=off|0|false` — disable completion notifications (`on|1|true` enables; the environment wins over config).
 - `TILDE_MCP_TRUST_FILE` — override MCP trust pin file.
+- `TILDE_NO_UPDATE_CHECK=1` — disable the startup check for newer releases.
 - `TILDE_LOG_LEVEL`, `TILDE_LOG_FILE`, `TILDE_LOG_STDERR=1`.
 
 ## Terminal notifications

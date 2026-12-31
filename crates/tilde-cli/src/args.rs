@@ -342,6 +342,15 @@ pub(crate) enum Command {
     Mcp(McpArgs),
     /// Inspect or prune saved session logs and blobs
     Sessions(SessionsArgs),
+    /// Update the tilde binary from the latest GitHub release
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct UpdateArgs {
+    /// Only report whether a newer release is available
+    #[arg(long)]
+    pub(crate) check: bool,
 }
 
 #[derive(Debug, clap::Args)]

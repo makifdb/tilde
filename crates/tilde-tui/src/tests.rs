@@ -172,6 +172,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         recent_models: Vec::new(),
         mcp: None,
         theme: "dark".to_string(),
+        update_notice: None,
     }
 }
 
@@ -486,6 +487,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             recent_models: Vec::new(),
             mcp: None,
             theme: "dark".to_string(),
+            update_notice: None,
         },
     )
 }
