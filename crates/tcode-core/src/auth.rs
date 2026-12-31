@@ -285,9 +285,11 @@ fn parse_auth_file(bytes: &[u8]) -> Result<AuthFile, String> {
     Ok(file)
 }
 
-const KEYRING_SERVICE: &str = "tcode";
 const KEYRING_ACCOUNT_PREFIX: &str = "auth:";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const KEYRING_SERVICE: &str = "tcode";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
 
 trait KeyringBackend: Send {

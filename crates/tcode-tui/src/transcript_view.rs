@@ -636,11 +636,9 @@ impl<'a> TranscriptSequence<'a> {
                 return Some(key);
             }
         }
-        for part in 0..self.tail.len() {
-            if !self.tail[part].lines.is_empty() {
-                return Some(BlockKey::Tail {
-                    kind: self.tail[part].kind,
-                });
+        for part in &self.tail {
+            if !part.lines.is_empty() {
+                return Some(BlockKey::Tail { kind: part.kind });
             }
         }
         None
@@ -775,21 +773,19 @@ impl<'a> TranscriptSequence<'a> {
                         return Some(key);
                     }
                 }
-                for part in 0..self.tail.len() {
-                    if !self.tail[part].lines.is_empty() {
-                        return Some(BlockKey::Tail {
-                            kind: self.tail[part].kind,
-                        });
+                for part in &self.tail {
+                    if !part.lines.is_empty() {
+                        return Some(BlockKey::Tail { kind: part.kind });
                     }
                 }
                 None
             }
             BlockKey::Tail { kind } => {
                 let index = self.tail_index(kind)?;
-                for next_part in index.saturating_add(1)..self.tail.len() {
-                    if !self.tail[next_part].lines.is_empty() {
+                for next_part in self.tail.iter().skip(index.saturating_add(1)) {
+                    if !next_part.lines.is_empty() {
                         return Some(BlockKey::Tail {
-                            kind: self.tail[next_part].kind,
+                            kind: next_part.kind,
                         });
                     }
                 }

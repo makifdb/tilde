@@ -600,13 +600,10 @@ impl App {
             }
             _ => {}
         }
-        if matches!(
+        matches!(
             self.palette.as_ref().map(|palette| palette.kind),
             Some(PaletteKind::Settings | PaletteKind::EditDiffStyles)
-        ) {
-            return true;
-        }
-        false
+        )
     }
 
     fn handle_composer_key(&mut self, key: &KeyEvent) {

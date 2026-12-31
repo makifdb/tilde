@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,6 +52,8 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn tighten_dir(path: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -73,6 +75,7 @@ pub fn new_private_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     private_dir(parent)?;
     for _ in 0..32 {
         let candidate = parent.join(format!("{prefix}-{}", random_token()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
@@ -196,6 +199,7 @@ pub fn copy_private_new_file(source: &Path, target: &Path) -> io::Result<()> {
 pub fn random_token() -> String {
     #[cfg(unix)]
     if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
         let mut bytes = [0u8; 16];
         if file.read_exact(&mut bytes).is_ok() {
             let mut token = String::with_capacity(32);
