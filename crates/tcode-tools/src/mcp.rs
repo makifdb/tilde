@@ -473,7 +473,7 @@ fn parse_sse(text: &str, id: u64) -> Result<Value, String> {
 }
 
 enum McpClient {
-    Stdio(StdioClient),
+    Stdio(Box<StdioClient>),
     Http(HttpClient),
 }
 
@@ -490,7 +490,9 @@ impl McpClient {
         let mut client = if config.url.is_some() {
             Self::Http(HttpClient::new(name, config).await?)
         } else if config.command.is_some() {
-            Self::Stdio(StdioClient::connect(name, config, cwd, sandbox).await?)
+            Self::Stdio(Box::new(
+                StdioClient::connect(name, config, cwd, sandbox).await?,
+            ))
         } else {
             return Err(format!("mcp server {name}: missing command or url"));
         };
@@ -1820,7 +1822,7 @@ for line in sys.stdin:
         let client = StdioClient::connect("paged", &config, &std::env::temp_dir(), None)
             .await
             .unwrap();
-        let mut client = McpClient::Stdio(client);
+        let mut client = McpClient::Stdio(Box::new(client));
         let error = client
             .list_tools()
             .await

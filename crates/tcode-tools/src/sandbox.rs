@@ -148,16 +148,12 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn is_under_temp(path: &Path, temp_dir: Option<&Path>) -> bool {
-    if temp_dir.is_some_and(|temp| path.starts_with(temp)) {
-        return true;
-    }
     #[cfg(unix)]
-    {
-        if let Ok(slash_tmp) = Path::new("/tmp").canonicalize() {
-            return path.starts_with(slash_tmp);
-        }
-    }
-    false
+    let slash_tmp = Path::new("/tmp").canonicalize().ok();
+    #[cfg(not(unix))]
+    let slash_tmp: Option<&Path> = None;
+    temp_dir.is_some_and(|temp| path.starts_with(temp))
+        || slash_tmp.is_some_and(|slash_tmp| path.starts_with(slash_tmp))
 }
 
 impl Sandbox {
@@ -598,20 +594,20 @@ fn quote_windows_arg(arg: &str) -> String {
         match ch {
             '\\' => backslashes += 1,
             '"' => {
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
                 out.push('"');
                 backslashes = 0;
             }
             other => {
                 if backslashes > 0 {
-                    out.extend(std::iter::repeat('\\').take(backslashes));
+                    out.extend(std::iter::repeat_n('\\', backslashes));
                     backslashes = 0;
                 }
                 out.push(other);
             }
         }
     }
-    out.extend(std::iter::repeat('\\').take(backslashes * 2));
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
     out.push('"');
     out
 }
