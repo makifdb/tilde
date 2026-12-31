@@ -1,12 +1,13 @@
 # Changelog
 
 All notable changes to `tcode` are documented here. The project follows
-semantic versioning once releases begin.
+semantic versioning for tagged releases.
 
-## Unreleased
+## 0.1.0
 
 ### Added
 
+- **Initial workspace**: core agent loop, streaming providers, tools, session log, TUI, host, subagents, approval rules/reviewer, task/multi-agent benchmarks.
 - **MCP discovery and management**: MCP servers load automatically from the user config `$XDG_CONFIG_HOME/tcode/mcp.json`, the project `.mcp.json` (trust-gated) and `--mcp-config`; `/mcp` lists servers, trust/OAuth status and tools, `/mcp <name>` shows one server, `/mcp reconnect [name]` reconnects connected servers and `/mcp trust <path>` pins a config file. MCP `image` content blocks (and embedded image resources) are normalized into attachments for vision models.
 - **Mid-run model and variant switching**: `/models`, `/variant`, `/thinking on|off` and `Alt+T` work while a run is active; same-provider changes apply on the next provider request of the active run, while cross-provider switching still waits for idle.
 - **Live tool output**: running `bash` cards stream the last lines of output to the TUI tail while the command runs; the model still receives only the final budgeted result. Long-running commands are guided toward `background: true` and job `wait`/`tail` instead of `nohup`/`sleep` polling.
@@ -74,7 +75,3 @@ semantic versioning once releases begin.
 - Provider slots resolve the active provider name after runtime swaps, so the prompt model section, cost lookup, and subagent context-window selection follow the switched provider.
 - **Catalog refresh notices**: automatic catalog refreshes (startup, key save) no longer print a success line, so an empty transcript stays clean; `/models refresh` output and refresh failures still show, and a clean refresh now warns when the selected model is no longer in the catalog and drops the reasoning variant set for it. The model picker, `/models`, `/doctor`, and `/usage` all describe the snapshot the TUI itself refreshed instead of the bundled one.
 - **TUI rendering**: edit/write cards render parsed diffs with right-aligned line numbers, `+`/`-` gutter signs, subtle add/remove backgrounds, wrapped long lines, `⋮` hunk gaps and a single header line with `+A -R` counts; collapsed previews keep changed rows and nearby context (`… +N more lines · Ctrl+O`) instead of the first raw diff lines, and `(diff omitted)` collapses to one note. Thinking blocks render as muted italic Markdown (lists, quotes, inline code and fenced code blocks), and fenced code blocks in both answers and thinking show a language label plus Syntect syntax highlighting (200+ TextMate grammars).
-
-## 0.1.0
-
-- Initial workspace: core agent loop, streaming providers, tools, session log, TUI, host, subagents, approval rules/reviewer, task/multi-agent benchmarks.

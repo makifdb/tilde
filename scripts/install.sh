@@ -30,6 +30,10 @@ case "$arch" in
   arm64|aarch64) target="aarch64-$platform" ;;
   *) echo "install.sh: unsupported architecture: $arch" >&2; exit 1 ;;
 esac
+if [[ "$platform" == "pc-windows-msvc" && "$target" != "x86_64-pc-windows-msvc" ]]; then
+  echo "install.sh: Windows releases are only published for x86_64" >&2
+  exit 1
+fi
 
 if [[ "$VERSION" == "latest" ]]; then
   API="https://api.github.com/repos/$REPO/releases/latest"

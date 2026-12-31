@@ -3,7 +3,8 @@
 ## Task eval v2
 
 `scripts/eval_tasks.sh` runs the 50 tasks under `eval/tasks/` and produces a
-JSON v2 report containing per-task metrics:
+JSON v2 report containing per-task metrics (the task check scripts need
+Python 3.11 or newer for `tomllib`):
 
 - `passed`, `agent_status`, `check_status`, `wall_ms`
 - `turns`, `run_finished`, `events`, `assistant_chars`
