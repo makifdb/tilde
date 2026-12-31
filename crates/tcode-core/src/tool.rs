@@ -1635,10 +1635,16 @@ impl ToolContext {
     }
 
     pub fn display_path(&self, path: &Path) -> String {
-        path.strip_prefix(&self.cwd)
+        let display = path
+            .strip_prefix(&self.cwd)
             .unwrap_or(path)
             .display()
-            .to_string()
+            .to_string();
+        if cfg!(windows) {
+            display.replace('\\', "/")
+        } else {
+            display
+        }
     }
 
     fn root_display(&self) -> String {

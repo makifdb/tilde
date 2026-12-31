@@ -147,7 +147,9 @@ pub fn tighten_file(path: &Path) -> io::Result<()> {
 /// file.
 pub fn open_private_append(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    // LockFileEx (File::try_lock on Windows) requires a handle opened with
+    // GENERIC_READ or GENERIC_WRITE; an append-only handle has neither.
+    options.create(true).append(true).read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

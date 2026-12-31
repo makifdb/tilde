@@ -2,11 +2,13 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tcode_core::{Tool, ToolContext, ToolError, ToolOutput, ToolTier, ToolUi};
+use tcode_core::{
+    shell::shell_invocation, Tool, ToolContext, ToolError, ToolOutput, ToolTier, ToolUi,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -270,11 +272,11 @@ impl JobManager {
         }
         let id = guard.next_id;
         guard.next_id = guard.next_id.saturating_add(1);
-        let shell_args = vec!["-lc".to_string(), command.to_string()];
+        let (shell, shell_args) = shell_invocation(command);
         let (program, args) = if let Some(sandbox) = &guard.sandbox {
-            sandbox.wrap(Path::new("/bin/bash"), &shell_args)
+            sandbox.wrap(&shell, &shell_args)
         } else {
-            (PathBuf::from("/bin/bash"), shell_args)
+            (shell, shell_args)
         };
         let mut process = Command::new(program);
         crate::helpers::scrub_child_credentials(&mut process);

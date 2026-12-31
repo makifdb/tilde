@@ -30,7 +30,7 @@ pub fn remove_session(path: impl AsRef<Path>) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let file = OpenOptions::new().append(true).open(path)?;
+    let file = OpenOptions::new().append(true).read(true).open(path)?;
     if let Err(error) = try_lock_session(&file) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -326,7 +326,7 @@ fn log_has_message_record(path: &Path) -> std::io::Result<bool> {
 }
 
 fn session_lock_available(path: &Path) -> std::io::Result<bool> {
-    let file = OpenOptions::new().append(true).open(path)?;
+    let file = OpenOptions::new().append(true).read(true).open(path)?;
     Ok(try_lock_session(&file).is_ok())
 }
 

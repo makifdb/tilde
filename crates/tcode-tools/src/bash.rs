@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tcode_core::{
-    Tool, ToolContext, ToolError, ToolOutput, ToolProgress, ToolReview, ToolTier, ToolUi,
+    shell::shell_invocation, Tool, ToolContext, ToolError, ToolOutput, ToolProgress, ToolReview,
+    ToolTier, ToolUi,
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -1731,35 +1732,6 @@ pub(crate) fn kill_group(pid: Option<u32>) {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_group(_pid: Option<u32>) {}
 
-#[cfg(not(windows))]
-fn shell_invocation(command: &str) -> (std::path::PathBuf, Vec<String>) {
-    (
-        std::path::PathBuf::from("/bin/bash"),
-        vec!["-lc".to_string(), command.to_string()],
-    )
-}
-
-#[cfg(windows)]
-fn shell_invocation(command: &str) -> (std::path::PathBuf, Vec<String>) {
-    let candidates = [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ];
-    for candidate in candidates {
-        if std::path::Path::new(candidate).is_file() {
-            return (
-                std::path::PathBuf::from(candidate),
-                vec!["-lc".to_string(), command.to_string()],
-            );
-        }
-    }
-    (
-        std::path::PathBuf::from("cmd.exe"),
-        vec!["/C".to_string(), command.to_string()],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1978,7 +1950,7 @@ mod tests {
             .execute(
                 &ctx,
                 json!({
-                    "command": "sh -c 'while true; do echo tick; sleep 0.02; done' &",
+                    "command": "sh -c 'while true; do printf tick; done' &",
                     "timeout_ms": 400
                 }),
                 CancellationToken::new(),
@@ -1992,6 +1964,7 @@ mod tests {
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn signal_terminated_shell_reports_128_plus_signal() {
         let tool = BashTool::new(None);

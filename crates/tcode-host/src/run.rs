@@ -85,10 +85,10 @@ pub(crate) async fn loop_next(spec: &mut LoopSpec) -> LoopStep {
 }
 
 pub(crate) async fn check_loop_condition(command: &str) -> Result<i32, String> {
-    let mut process = tokio::process::Command::new("/bin/bash");
+    let (program, args) = tcode_core::shell::shell_invocation(command);
+    let mut process = tokio::process::Command::new(program);
     process
-        .arg("-lc")
-        .arg(command)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

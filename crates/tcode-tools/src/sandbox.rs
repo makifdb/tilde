@@ -791,6 +791,7 @@ fn sbpl_string(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_denies_by_default_and_scopes_writes() {
         let sandbox = Sandbox::new(

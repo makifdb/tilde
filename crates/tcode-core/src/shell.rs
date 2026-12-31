@@ -215,6 +215,40 @@ pub fn sed_script_writes(script: &str) -> bool {
     false
 }
 
+/// The shell binary and arguments used to run `command`.
+///
+/// Unix runs `/bin/bash -lc`. Windows prefers Git Bash when it is installed so
+/// POSIX commands keep working, and falls back to `cmd.exe /C`.
+#[cfg(not(windows))]
+pub fn shell_invocation(command: &str) -> (std::path::PathBuf, Vec<String>) {
+    (
+        std::path::PathBuf::from("/bin/bash"),
+        vec!["-lc".to_string(), command.to_string()],
+    )
+}
+
+/// See the Unix variant for the contract.
+#[cfg(windows)]
+pub fn shell_invocation(command: &str) -> (std::path::PathBuf, Vec<String>) {
+    let candidates = [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ];
+    for candidate in candidates {
+        if std::path::Path::new(candidate).is_file() {
+            return (
+                std::path::PathBuf::from(candidate),
+                vec!["-lc".to_string(), command.to_string()],
+            );
+        }
+    }
+    (
+        std::path::PathBuf::from("cmd.exe"),
+        vec!["/C".to_string(), command.to_string()],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

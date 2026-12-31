@@ -70,15 +70,42 @@ fn mock_server(
     let address = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
         let mut buffer = [0u8; 16384];
-        let read = socket.read(&mut buffer).unwrap_or(0);
-        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        loop {
+            let read = socket.read(&mut buffer).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&request).to_string();
         let response = format!(
             "{response}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = socket.write_all(response.as_bytes());
         let _ = socket.flush();
+        // Closing with unread inbound bytes resets the connection on Windows
+        // and can drop the response; the request body is drained above.
+        let _ = socket.shutdown(std::net::Shutdown::Write);
         request
     });
     (format!("http://{address}/v1"), handle)
