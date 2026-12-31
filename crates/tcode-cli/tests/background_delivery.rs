@@ -236,6 +236,7 @@ async fn background_result_queues_while_parent_is_busy() {
 struct BatchDeliveryProvider {
     parent_calls: AtomicUsize,
     child_calls: AtomicUsize,
+    delivered: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -310,7 +311,15 @@ impl Provider for BatchDeliveryProvider {
                 events
             }
             1 => {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // Hold this turn until all three reports were delivered so
+                // batching does not depend on runner speed.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while self.delivered.load(Ordering::SeqCst) < 3
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 vec![
                     ProviderEvent::Text(Arc::from("parent busy done")),
                     ProviderEvent::Done {
@@ -356,9 +365,11 @@ async fn multiple_background_results_batch_into_one_wake_turn() {
     let dir = std::env::temp_dir().join(format!("tcode-batch-delivery-{stamp}"));
     std::fs::create_dir_all(&dir).unwrap();
     let ctx = ToolContext::new(&dir, &[]).unwrap();
+    let delivered = Arc::new(AtomicUsize::new(0));
     let provider_impl = Arc::new(BatchDeliveryProvider {
         parent_calls: AtomicUsize::new(0),
         child_calls: AtomicUsize::new(0),
+        delivered: Arc::clone(&delivered),
     });
     let provider: Arc<dyn Provider> = provider_impl.clone();
     let manager = Arc::new(SubagentManager::new());
@@ -378,6 +389,7 @@ async fn multiple_background_results_batch_into_one_wake_turn() {
     );
     let delivery_handle = handle.clone();
     manager.set_delivery_listener(Arc::new(move |delivery| {
+        delivered.fetch_add(1, Ordering::SeqCst);
         let (prompt, notice) = delivery.prompt_parts();
         delivery_handle.synthetic(UserPrompt::text(prompt), notice, Some(delivery.usage));
     }));
