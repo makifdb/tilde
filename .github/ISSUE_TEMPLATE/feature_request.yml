@@ -13,7 +13,7 @@ body:
     id: proposal
     attributes:
       label: Proposal
-      description: What should tcode do instead? Alternatives you considered are welcome.
+      description: What should tilde do instead? Alternatives you considered are welcome.
     validations:
       required: true
   - type: textarea

@@ -5,10 +5,10 @@
 Skills are Markdown instruction files discovered from project and user
 directories:
 
-- `.tcode/skills/<name>/SKILL.md`
+- `.tilde/skills/<name>/SKILL.md`
 - `.claude/skills/<name>/SKILL.md`
 - `.agents/skills/<name>/SKILL.md`
-- `$XDG_CONFIG_HOME/tcode/skills/<name>/SKILL.md`
+- `$XDG_CONFIG_HOME/tilde/skills/<name>/SKILL.md`
 - `~/.claude/skills/<name>/SKILL.md`, `~/.agents/skills/<name>/SKILL.md`
 
 Frontmatter is a `key: value` block between `---` lines; supported keys are
@@ -30,7 +30,7 @@ arguments as a prompt.
 
 ## Custom slash commands
 
-Markdown files in `.tcode/commands/`, `$XDG_CONFIG_HOME/tcode/commands/` or
+Markdown files in `.tilde/commands/`, `$XDG_CONFIG_HOME/tilde/commands/` or
 `~/.claude/commands/` become `/name` commands. Frontmatter supports `name` and
 `description`. Placeholders: `$ARGUMENTS`, `$@`, `$1`..`$9`.
 
@@ -47,7 +47,7 @@ custom `review` replaces the built-in `/review`; unknown
 
 ## Custom subagent profiles
 
-Markdown files in `.tcode/agents/`, `$XDG_CONFIG_HOME/tcode/agents/` or
+Markdown files in `.tilde/agents/`, `$XDG_CONFIG_HOME/tilde/agents/` or
 `~/.claude/agents/` define `agent_<name>` tools:
 
 ```markdown
@@ -89,7 +89,7 @@ unless `--no-subagent` is passed.
 `plan` is the read-only approval mode: read tools and the `plan` tool are
 allowed; all other writes and exec are denied. `/plan <task>` switches to
 `plan` mode, sends the planning instruction and lets the model write
-`.tcode/plans/plan.md` through the `plan` tool.
+`.tilde/plans/plan.md` through the `plan` tool.
 
 - `/plan` — status and usage.
 - `/plan approve` — reads the saved plan, restores the previous mode and starts
@@ -134,7 +134,7 @@ DeepSeek Search API (`POST {base}/tools/search`, default base
 `https://api.deepseek.com/v1`). Keyless providers call their hosted MCP or
 public search endpoints without a credential; set `EXA_API_KEY`,
 `PARALLEL_API_KEY` or `FIRECRAWL_API_KEY` to use configured credentials. Set
-`TCODE_SEARCH_KEYLESS=0` to skip keyless providers.
+`TILDE_SEARCH_KEYLESS=0` to skip keyless providers.
 
 Provider selection is controlled by `[web.search]` in the user config:
 
@@ -154,12 +154,12 @@ timeout_secs = 45
 A named provider does not fail over; `auto` advances to the next available
 provider on errors. Rate-limited providers cool down for `Retry-After` (or 60s),
 quota/auth failures for 15 minutes, and other failures for 60s. Env overrides:
-`TCODE_SEARCH_PROVIDER`, `TCODE_SEARCH_PROVIDERS`, `TCODE_SEARCH_KEYLESS`,
-`TCODE_SEARCH_TIMEOUT_SECS`, `TCODE_WEB_FETCH_BACKEND`,
-`TCODE_WEB_FETCH_TIMEOUT_SECS`. The DeepSeek adapter uses the `deepseek`
-credential: `DEEPSEEK_API_KEY`, `tcode auth login deepseek`, or
-`TCODE_SEARCH_API_KEY`; override the key env var with
-`TCODE_SEARCH_API_KEY_ENV` and the base URL with `TCODE_SEARCH_BASE_URL`.
+`TILDE_SEARCH_PROVIDER`, `TILDE_SEARCH_PROVIDERS`, `TILDE_SEARCH_KEYLESS`,
+`TILDE_SEARCH_TIMEOUT_SECS`, `TILDE_WEB_FETCH_BACKEND`,
+`TILDE_WEB_FETCH_TIMEOUT_SECS`. The DeepSeek adapter uses the `deepseek`
+credential: `DEEPSEEK_API_KEY`, `tilde auth login deepseek`, or
+`TILDE_SEARCH_API_KEY`; override the key env var with
+`TILDE_SEARCH_API_KEY_ENV` and the base URL with `TILDE_SEARCH_BASE_URL`.
 
 `web_search` supports `query` (<=128 chars, `site:`/`lang:`/`after:`/`before:`
 operators), `count` (1-50, default 8) and `need_content` (default false).
@@ -176,7 +176,7 @@ tools.
 ## MCP servers
 
 MCP servers load from three places: the user config
-`$XDG_CONFIG_HOME/tcode/mcp.json` (trusted as your own config), `.mcp.json` in
+`$XDG_CONFIG_HOME/tilde/mcp.json` (trusted as your own config), `.mcp.json` in
 the working directory (trust-gated like any project file; untrusted configs are
 listed by `/mcp` but not connected), and an explicit `--mcp-config <file>`. All
 three use the same JSON shape. Their tools are registered lazily as
@@ -189,7 +189,7 @@ with `image` content blocks (or embedded image resources) are normalized into
 model attachments, so screenshot/browser MCP servers work with vision models.
 Inside the TUI, `/mcp` lists servers, trust/OAuth status and tools, `/mcp
 <name>` shows one server, `/mcp reconnect [name]` reconnects connected servers,
-and `/mcp trust <path>` pins a config file (`tcode mcp trust|list` does the same
+and `/mcp trust <path>` pins a config file (`tilde mcp trust|list` does the same
 from the CLI).
 ```json
 {
@@ -204,7 +204,7 @@ from the CLI).
 ```
 MCP OAuth supports discovery, dynamic client registration (DCR), authorization
 code + PKCE, device code, refresh tokens, and a 0600 token store at
-`~/.config/tcode/oauth.json`. Explicit endpoints are optional:
+`~/.config/tilde/oauth.json`. Explicit endpoints are optional:
 ```json
 "oauth": {
   "client_id": "my-client",
@@ -223,7 +223,7 @@ The browser/code URL is always printed; `no_browser` skips launching it. For
 authorization-code DCR, provide a loopback `redirect_uri` so the registered client
 has a callback URI. Anonymous DCR and `client_secret_post` are supported; mTLS and
 private_key_jwt are not. `redirect_uri` must be loopback. MCP configs require a
-pinned SHA-256 trust record (`tcode mcp trust`, `mcp list`, `--trust-mcp`, or
+pinned SHA-256 trust record (`tilde mcp trust`, `mcp list`, `--trust-mcp`, or
 `/mcp trust`); changed project configs are rejected until re-trusted, while the
 user-level `mcp.json` is trusted by ownership. Stdio servers run under the bash
 sandbox when `--sandbox` is active; without a sandbox they run as trusted

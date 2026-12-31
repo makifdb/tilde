@@ -1,0 +1,12 @@
+[package]
+name = "tilde-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tilde-core.workspace = true
+arboard.workspace = true
+base64.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }

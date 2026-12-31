@@ -3,19 +3,19 @@
 ## Reporting a vulnerability
 
 Report security issues privately through
-[GitHub security advisories](https://github.com/makifdb/tcode/security/advisories/new)
-or by email to mail@makifdb.com. Include the version (`tcode --version`), a
+[GitHub security advisories](https://github.com/makifdb/tilde/security/advisories/new)
+or by email to mail@makifdb.com. Include the version (`tilde --version`), a
 minimal reproduction and the impact. Do not open a public issue for an
 unfixed vulnerability.
 
 ## Supported versions
 
-`tcode` is pre-1.0. Security fixes land on `main` and in the latest tagged
+`tilde` is pre-1.0. Security fixes land on `main` and in the latest tagged
 release only; older releases are not maintained.
 
 ## What counts as a vulnerability
 
-`tcode` is a coding agent: the model picks shell commands and edits, and the
+`tilde` is a coding agent: the model picks shell commands and edits, and the
 approval layer decides whether they run. The following are in scope:
 
 - a tool call that bypasses deny/ask rules, read-only `plan` mode or the

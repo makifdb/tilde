@@ -8,15 +8,15 @@ case "$MODE" in
   openai) MODEL=${2:-gpt-4o-mini} ;;
   deepseek) MODEL=${2:-deepseek-flash} ;;
   openrouter) MODEL=${2:-openai/gpt-4o-mini} ;;
-  opencode) MODEL=${2:-go/deepseek-v4.1-flash} ;; # uses the key from `tcode auth login`
+  opencode) MODEL=${2:-go/deepseek-v4.1-flash} ;; # uses the key from `tilde auth login`
   *)
     echo "unknown mode: $MODE (use deterministic, openai, deepseek, openrouter or opencode)" >&2
     exit 2
     ;;
 esac
-BIN=${BIN:-target/release/tcode}
+BIN=${BIN:-target/release/tilde}
 if [[ ! -x "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 ROOT="$(pwd)"

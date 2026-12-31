@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/release/tcode}
+BIN=${1:-target/release/tilde}
 if [[ ! -f "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BYTES=$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN")
 BUDGET=${BINARY_SIZE_BUDGET_BYTES:-26214400}

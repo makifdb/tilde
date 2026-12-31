@@ -2,17 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/debug/tcode}
+BIN=${1:-target/debug/tilde}
 WRITE_FIXTURE="$(pwd)/fixtures/mock-write-stream.jsonl"
 CATA_FIXTURE="$(pwd)/fixtures/mock-catastrophic-stream.jsonl"
 if [[ ! -x "$BIN" ]]; then
-  cargo build -p tcode
+  cargo build -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 TMP=$(mktemp -d)
 mkdir -p "$TMP/config" "$TMP/data"
-SESSION="tcode-guard-smoke-$$"
+SESSION="tilde-guard-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   rm -rf "$TMP"

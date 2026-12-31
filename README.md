@@ -1,17 +1,17 @@
-# tcode
+# tilde
 
 A small, safe coding agent for your terminal, written in Rust.
 
-[![CI](https://github.com/makifdb/tcode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/makifdb/tcode/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/makifdb/tcode?display_name=tag&sort=semver)](https://github.com/makifdb/tcode/releases/latest)
+[![CI](https://github.com/makifdb/tilde/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/makifdb/tilde/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/makifdb/tilde?display_name=tag&sort=semver)](https://github.com/makifdb/tilde/releases/latest)
 [![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 
 <p align="center">
-  <img src="docs/assets/tui.png" alt="tcode TUI" width="840">
+  <img src="docs/assets/tui.png" alt="tilde TUI" width="840">
 </p>
 
-## Why tcode
+## Why tilde
 
 - **One Rust binary.** No Node or Python runtime to install or keep updated;
   Linux, macOS and Windows builds ship from GitHub Releases.
@@ -35,7 +35,7 @@ A small, safe coding agent for your terminal, written in Rust.
   subagent profiles, hooks, LSP diagnostics and a tree-sitter code index.
 
 > [!NOTE]
-> `tcode` is at **0.1.0** and under active development; flags and configuration
+> `tilde` is at **0.1.0** and under active development; flags and configuration
 > may change between minor releases. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
@@ -43,59 +43,59 @@ A small, safe coding agent for your terminal, written in Rust.
 **macOS and Linux:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/makifdb/tilde/main/scripts/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/makifdb/tilde/main/scripts/install.ps1 | iex
 ```
 
 Both installers verify the release archive against its published SHA-256
 checksum and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows).
-Set `TCODE_VERSION`, `TCODE_REPO` or `TCODE_BIN_DIR` to override the release,
+Set `TILDE_VERSION`, `TILDE_REPO` or `TILDE_BIN_DIR` to override the release,
 repository or install directory.
 
-Prefer a manual download? Every [release](https://github.com/makifdb/tcode/releases/latest)
+Prefer a manual download? Every [release](https://github.com/makifdb/tilde/releases/latest)
 ships archives with `.sha256` sidecars:
 
 | Platform | Archive |
 | --- | --- |
-| macOS (Apple Silicon) | `tcode-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS (Intel) | `tcode-<version>-x86_64-apple-darwin.tar.gz` |
-| Linux (x86_64) | `tcode-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Windows (x86_64) | `tcode-<version>-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `tilde-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `tilde-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux (x86_64) | `tilde-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows (x86_64) | `tilde-<version>-x86_64-pc-windows-msvc.zip` |
 
 From a checkout (Rust 1.90 or newer):
 
 ```sh
-cargo build --release -p tcode     # target/release/tcode
-./scripts/install_tcode.sh         # local dev install with a launcher
+cargo build --release -p tilde     # target/release/tilde
+./scripts/install_tilde.sh         # local dev install with a launcher
 ```
 
 ## Quick start
 
 ```sh
-tcode auth login deepseek          # stores the key in the OS keyring when available
+tilde auth login deepseek          # stores the key in the OS keyring when available
 # or: export DEEPSEEK_API_KEY=...
-tcode                              # opens the TUI in the current directory
+tilde                              # opens the TUI in the current directory
 ```
 
 Print mode and other entry points:
 
 ```sh
-tcode -p "Fix the failing test" --auto
-tcode --plan -p "plan the refactor"            # read-only
-tcode --provider openai --model gpt-4o-mini -p "Explain src/main.rs"
-tcode --list-models
+tilde -p "Fix the failing test" --auto
+tilde --plan -p "plan the refactor"            # read-only
+tilde --provider openai --model gpt-4o-mini -p "Explain src/main.rs"
+tilde --list-models
 ```
 
 No API key handy? The mock provider drives the TUI, tests and demos offline:
 
 ```sh
-tcode --provider mock -p "hello"
-tcode --provider mock              # interactive TUI against the mock model
+tilde --provider mock -p "hello"
+tilde --provider mock              # interactive TUI against the mock model
 ```
 
 In the TUI, `/` opens the command palette, `@` inserts a workspace file,
@@ -133,12 +133,12 @@ In the TUI, `/` opens the command palette, `@` inserts a workspace file,
 ## Security and privacy
 
 - Credentials live in the OS keyring when available, otherwise in
-  `$XDG_CONFIG_HOME/tcode/auth.json` (fallback `~/.config/tcode/auth.json`,
+  `$XDG_CONFIG_HOME/tilde/auth.json` (fallback `~/.config/tilde/auth.json`,
   mode `0600`). See [docs/security.md](docs/security.md).
-- Sessions and blobs are stored under `$XDG_DATA_HOME/tcode/sessions/`
-  (fallback `~/.local/share/tcode/sessions/`; override with
-  `TCODE_SESSION_DIR`).
-- There is no telemetry. `tcode` only talks to the provider endpoints you
+- Sessions and blobs are stored under `$XDG_DATA_HOME/tilde/sessions/`
+  (fallback `~/.local/share/tilde/sessions/`; override with
+  `TILDE_SESSION_DIR`).
+- There is no telemetry. `tilde` only talks to the provider endpoints you
   configure and the model catalog at `models.dev` (disable with `--offline`).
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
@@ -151,7 +151,7 @@ Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) and
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p tcode
+cargo build --release -p tilde
 ./scripts/eval_tasks.sh deterministic
 ```
 

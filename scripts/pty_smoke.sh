@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/release/tcode}
+BIN=${1:-target/release/tilde}
 if [[ ! -x "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
@@ -13,7 +13,7 @@ if ! command -v tmux >/dev/null 2>&1; then
   exit 0
 fi
 
-SESSION="tcode-smoke-$$"
+SESSION="tilde-smoke-$$"
 OUT=$(mktemp)
 # An empty profile keeps the run on the mock provider.
 PROFILE=$(mktemp -d)
@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 
 tmux new-session -d -s "$SESSION" -x 120 -y 40 \
-  "env XDG_CONFIG_HOME='$PROFILE' TCODE_SESSION_DIR='$PROFILE/sessions' '$BIN' --tui --provider mock"
+  "env XDG_CONFIG_HOME='$PROFILE' TILDE_SESSION_DIR='$PROFILE/sessions' '$BIN' --tui --provider mock"
 sleep 0.8
 tmux send-keys -t "$SESSION" -l 'hello'
 tmux send-keys -t "$SESSION" Enter

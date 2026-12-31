@@ -2,13 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/release/tcode}
+BIN=${1:-target/release/tilde}
 if [[ ! -x "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
-SESSION="tcode-redraw-$$"
+SESSION="tilde-redraw-$$"
 TMP=$(mktemp -d)
 mkdir -p "$TMP/config" "$TMP/data"
 cleanup() {

@@ -9,12 +9,12 @@ case "$MODE" in
   openrouter) MODEL=${2:-openai/gpt-4o-mini} ;;
   *) MODEL=${2:-deepseek-flash} ;;
 esac
-BIN=${BIN:-target/release/tcode}
+BIN=${BIN:-target/release/tilde}
 OUT=${OUT:-}
 MAX_TURNS=${MAX_TURNS:-24}
 WALL_SECONDS=${WALL_SECONDS:-180}
 if [[ ! -x "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 ROOT="$(pwd)"

@@ -18,7 +18,7 @@ Modes:
 ./scripts/eval_tasks.sh deepseek deepseek-flash       # real DeepSeek model
 ./scripts/eval_tasks.sh openai gpt-4o-mini
 ./scripts/eval_tasks.sh openrouter openai/gpt-4o-mini
-./scripts/eval_tasks.sh opencode                      # key from `tcode auth login`
+./scripts/eval_tasks.sh opencode                      # key from `tilde auth login`
 ```
 
 Environment controls: `EVAL_JSON=path` (report destination), `BIN=path`,
@@ -91,7 +91,7 @@ Reports are uploaded as workflow artifacts under `bench/nightly/`.
 size can be checked locally with:
 
 ```sh
-./scripts/check_binary_size.sh target/release/tcode
+./scripts/check_binary_size.sh target/release/tilde
 ```
 
 ## Running real-model evals

@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked -p tcode
+        run: cargo build --release --locked -p tilde
       # A missing secret used to make the job green with zero eval, hiding
       # breakage. Codex's v8 canary treats "missing must mean run" and goose's
       # eval script errors on a missing key; fail loudly instead.
@@ -77,7 +77,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked -p tcode
+        run: cargo build --release --locked -p tilde
       - name: Require OPENROUTER_API_KEY
         run: |
           if [ -z "$OPENROUTER_API_KEY" ]; then

@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/debug/tcode}
+BIN=${1:-target/debug/tilde}
 SAFE_FIXTURE="$(pwd)/fixtures/mock-tool-stream.jsonl"
 if [[ ! -x "$BIN" ]]; then
-  cargo build -p tcode
+  cargo build -p tilde
 fi
 if ! command -v tmux >/dev/null 2>&1; then
   echo "PTY auto smoke SKIP: tmux not installed" >&2
@@ -14,7 +14,7 @@ fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 TMP=$(mktemp -d)
 mkdir -p "$TMP/config" "$TMP/data"
-SESSION="tcode-auto-smoke-$$"
+SESSION="tilde-auto-smoke-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   rm -rf "$TMP"

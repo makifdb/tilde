@@ -52,10 +52,10 @@ jobs:
           fi
 
       - name: Build release binary
-        run: cargo build --release --locked -p tcode
+        run: cargo build --release --locked -p tilde
 
       - name: Binary size gate
-        run: ./scripts/check_binary_size.sh target/release/tcode
+        run: ./scripts/check_binary_size.sh target/release/tilde
 
       - name: Deterministic task eval (v2 metrics gate)
         env:
@@ -68,11 +68,11 @@ jobs:
         run: |
           for script in scripts/pty_*smoke.sh; do
             echo "== $script =="
-            "./$script" target/release/tcode
+            "./$script" target/release/tilde
           done
 
       - name: PTY latency
-        run: /usr/bin/python3 scripts/pty_latency.py target/release/tcode
+        run: /usr/bin/python3 scripts/pty_latency.py target/release/tilde
 
       - name: Upload eval report
         if: always()
@@ -158,10 +158,10 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release --locked -p tcode
+        run: cargo build --release --locked -p tilde
 
       - name: Binary size gate
-        run: ./scripts/check_binary_size.sh target/release/tcode
+        run: ./scripts/check_binary_size.sh target/release/tilde
 
       - name: Install tmux
         run: |
@@ -173,7 +173,7 @@ jobs:
         run: |
           for script in scripts/pty_*smoke.sh; do
             echo "== $script =="
-            "./$script" target/release/tcode
+            "./$script" target/release/tilde
           done
 
   windows:
@@ -215,14 +215,14 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
-        run: cargo build --release --locked -p tcode
+        run: cargo build --release --locked -p tilde
 
       - name: Windows sandbox smoke
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path smoke-ws | Out-Null
           Push-Location smoke-ws
-          $env:TCODE_AUTH_STORE = "file"
-          & ..\target\release\tcode.exe --sandbox --provider mock --print "hello" | Out-Host
+          $env:TILDE_AUTH_STORE = "file"
+          & ..\target\release\tilde.exe --sandbox --provider mock --print "hello" | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location

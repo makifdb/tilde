@@ -1,0 +1,18 @@
+[package]
+name = "tilde-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tilde-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+tilde-providers.workspace = true
+tilde-tools.workspace = true

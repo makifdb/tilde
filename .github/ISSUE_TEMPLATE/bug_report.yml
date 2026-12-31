@@ -7,7 +7,7 @@ body:
       value: |
         Thanks for reporting. **Do not paste API keys, tokens or private source code.**
         For security issues, use the private process in
-        [SECURITY.md](https://github.com/makifdb/tcode/blob/main/SECURITY.md) instead.
+        [SECURITY.md](https://github.com/makifdb/tilde/blob/main/SECURITY.md) instead.
   - type: textarea
     id: what
     attributes:
@@ -30,7 +30,7 @@ body:
     id: doctor
     attributes:
       label: Version and /doctor output
-      description: Paste `tcode --version` and the TUI's `/doctor` output (redact keys and private paths first).
+      description: Paste `tilde --version` and the TUI's `/doctor` output (redact keys and private paths first).
       render: text
   - type: input
     id: platform

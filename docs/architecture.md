@@ -1,35 +1,35 @@
 # Architecture
 
-`tcode` is a Cargo workspace with seven crates. Dependencies flow in one
+`tilde` is a Cargo workspace with seven crates. Dependencies flow in one
 direction; there are no cycles.
 
 ```
-                 tcode-cli (binary)
-                 |  tcode-tui  |
-                 |   |  tcode-host
+                 tilde-cli (binary)
+                 |  tilde-tui  |
+                 |   |  tilde-host
                  |   |   |
-        tcode-tools  |   |
+        tilde-tools  |   |
           |    \     |   |
-          |     tcode-providers
+          |     tilde-providers
           |         |   |
-    tcode-media  tcode-core
+    tilde-media  tilde-core
 ```
 
 ## Crates
 
 | Crate | Role |
 |---|---|
-| `tcode-core` | Domain types, agent loop, session/message model, tool trait and approval interface, prompt assembly, config, rules, hooks, goal state, model catalog cache and snapshot types, provider trait. |
-| `tcode-media` | Attachment sniffing, validation and normalization (images, PDF) and clipboard access. Depends on `tcode-core` for attachment/message types. |
-| `tcode-providers` | Provider implementations (Anthropic, OpenAI, Gemini, OpenRouter, mock/recorded), SSE streaming, retries, transport and the online model catalog refresh. |
-| `tcode-tools` | Tool implementations (bash and bash review, read/write/edit, grep/glob, web, MCP, jobs, task/subagent, todo, plan, skills, goal, tool search) plus sandboxing. |
-| `tcode-host` | Orchestration between the UI and the agent: the run loop, prompt queue and steering, loop/goal continuation, session lifecycle (`new`, `undo`, `leaf`, `fork`, `retry`, `resume`), btw side-questions and background subagent delivery. Depends only on `tcode-core`; `tcode-providers` and `tcode-tools` are dev-dependencies used by tests. |
-| `tcode-tui` | Ratatui terminal UI: rendering primitives (`markdown`, `wrap`, `diff`, `highlight`, `transcript_view`), app state and input handling, modals (approval, auth, shell, btw, plan/tasks/usage, palette) and the `run_tui` entry point. |
-| `tcode-cli` | The `tcode` binary: argument parsing, print/headless mode, `auth` subcommand and wiring of host + TUI. |
+| `tilde-core` | Domain types, agent loop, session/message model, tool trait and approval interface, prompt assembly, config, rules, hooks, goal state, model catalog cache and snapshot types, provider trait. |
+| `tilde-media` | Attachment sniffing, validation and normalization (images, PDF) and clipboard access. Depends on `tilde-core` for attachment/message types. |
+| `tilde-providers` | Provider implementations (Anthropic, OpenAI, Gemini, OpenRouter, mock/recorded), SSE streaming, retries, transport and the online model catalog refresh. |
+| `tilde-tools` | Tool implementations (bash and bash review, read/write/edit, grep/glob, web, MCP, jobs, task/subagent, todo, plan, skills, goal, tool search) plus sandboxing. |
+| `tilde-host` | Orchestration between the UI and the agent: the run loop, prompt queue and steering, loop/goal continuation, session lifecycle (`new`, `undo`, `leaf`, `fork`, `retry`, `resume`), btw side-questions and background subagent delivery. Depends only on `tilde-core`; `tilde-providers` and `tilde-tools` are dev-dependencies used by tests. |
+| `tilde-tui` | Ratatui terminal UI: rendering primitives (`markdown`, `wrap`, `diff`, `highlight`, `transcript_view`), app state and input handling, modals (approval, auth, shell, btw, plan/tasks/usage, palette) and the `run_tui` entry point. |
+| `tilde-cli` | The `tilde` binary: argument parsing, print/headless mode, `auth` subcommand and wiring of host + TUI. |
 
 ## Module layout
 
-### `tcode-core`
+### `tilde-core`
 
 `agent.rs` holds the agent loop. Its submodules are `agent/goal.rs` (goal
 lifecycle), `agent/compaction.rs` (token estimates and summarization),
@@ -46,7 +46,7 @@ Unit tests of both live in their `tests.rs`. Supporting modules:
 `output`, `prompt`, `provider`, `review`, `rules`, `session`, `shell`,
 `storage`, `tool`, `util`, `workspace`.
 
-### `tcode-host`
+### `tilde-host`
 
 `lib.rs` keeps the public surface (`SessionSwitchHook`, `LoopCondition`,
 `LoopSpec`, `AgentHandle`, `LocalHost`) and re-exports the modules:
@@ -57,14 +57,14 @@ Unit tests of both live in their `tests.rs`. Supporting modules:
 - `session.rs` – session lifecycle handlers (`new`, `undo`, `leaf`, `fork`,
   `retry`, `resume`, `rename`, `export`).
 
-### `tcode-providers`
+### `tilde-providers`
 
 One module per wire or service. `gateway.rs` holds what the multi-protocol
 gateways (`opengateway`, `flyrouter`, `opencode`) share. `fireworks.rs` holds
 the Fireworks/Nexus Chat Completions provider and its authenticated serverless
 catalog parser.
 
-### `tcode-tools`
+### `tilde-tools`
 
 `subagent.rs` is the model-facing `task` tool (launches a subagent);
 `subagents.rs` is the shared `SubagentManager` registry (progress, steering,
@@ -74,7 +74,7 @@ results, background delivery) used by the TUI `/tasks` panel and `task_result`.
 - `subagents/`: `persist` (on-disk task records), `activity` (timeline),
   `result_tool` (`task_result`).
 
-### `tcode-tui`
+### `tilde-tui`
 
 `lib.rs` contains the shared state types, public config (`TuiConfig`,
 `TuiAuthConfig`), `SessionGrants`/`BlockedActions` re-exports, `run_tui` and
@@ -95,7 +95,7 @@ module declarations. Behaviour is split by concern:
 `pub(crate)`. Tests live in `tests.rs` (shared helpers) with per-domain modules
 under `tests/`.
 
-### `tcode-cli`
+### `tilde-cli`
 
 `main.rs` keeps `main()` and module wiring. The implementation lives in
 `args.rs` (clap definitions), `approvers.rs` (restricted and auto-review
@@ -105,11 +105,11 @@ approvers), `provider_setup.rs`, `subcommands.rs` (`mcp` and `sessions`),
 
 ## Boundaries
 
-- `tcode-core` is the only crate every other crate may depend on.
-- `tcode-providers`, `tcode-tools` and `tcode-host` never depend on each other
-  in normal builds; `tcode-host` uses providers/tools only in its tests.
-- `tcode-cli` is the only binary and the only crate that wires all layers
-  together; `tcode-tui` is the only consumer of `tcode-host`.
+- `tilde-core` is the only crate every other crate may depend on.
+- `tilde-providers`, `tilde-tools` and `tilde-host` never depend on each other
+  in normal builds; `tilde-host` uses providers/tools only in its tests.
+- `tilde-cli` is the only binary and the only crate that wires all layers
+  together; `tilde-tui` is the only consumer of `tilde-host`.
 - Tool `prompt_guidelines` are inline `&'static [&'static str]` arrays on each
   tool implementation; markdown prompts live under
-  `crates/tcode-core/prompts/`.
+  `crates/tilde-core/prompts/`.

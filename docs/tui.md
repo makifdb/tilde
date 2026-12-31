@@ -4,21 +4,21 @@ Screen behaviour, keys, model picker and slash commands of the fullscreen TUI.
 
 ## Startup and sessions
 
-Bare `tcode` in an interactive terminal (or `tcode --tui`) opens the TUI. The
+Bare `tilde` in an interactive terminal (or `tilde --tui`) opens the TUI. The
 provider comes from config when set and falls back to `mock` until one is
-configured; the launcher written by `scripts/install_tcode.sh` passes
+configured; the launcher written by `scripts/install_tilde.sh` passes
 `--provider deepseek` unless config names a provider. It restores the saved TUI
 mode (auto by default, with the
 auto reviewer). It reads provider credentials from the configured auth store (OS
 keyring or `auth.json`) and needs no shell environment variable.
-`TCODE_PROVIDER`, `TCODE_MODEL`, `TCODE_VARIANT` and `TCODE_THINKING` override
-`~/.config/tcode/config.toml` when set. Set `TCODE_MODE=manual` to start in
-manual approval mode, or `TCODE_AUTO_REVIEW=0` for deterministic auto without
+`TILDE_PROVIDER`, `TILDE_MODEL`, `TILDE_VARIANT` and `TILDE_THINKING` override
+`~/.config/tilde/config.toml` when set. Set `TILDE_MODE=manual` to start in
+manual approval mode, or `TILDE_AUTO_REVIEW=0` for deterministic auto without
 reviewer calls. TUI sessions
-auto-save under `$TCODE_SESSION_DIR/<project>-<hash>/session-<timestamp>.jsonl`
-(default: `$XDG_DATA_HOME/tcode/sessions`, then
-`~/.local/share/tcode/sessions`); the project bucket is derived from the
-canonical working directory. `.tcode/` in a repository is only for project
+auto-save under `$TILDE_SESSION_DIR/<project>-<hash>/session-<timestamp>.jsonl`
+(default: `$XDG_DATA_HOME/tilde/sessions`, then
+`~/.local/share/tilde/sessions`); the project bucket is derived from the
+canonical working directory. `.tilde/` in a repository is only for project
 permission rules. After the first completed turn a small
 provider request generates a short session title. `/resume` lists previous
 sessions by title and relative age, not by file path. Pass `--no-session` to keep
@@ -40,13 +40,13 @@ the user config while keeping the last variant level, and
 `/thinking show|hide` sets visibility directly. Visibility is saved as
 `show_reasoning` and restored on the next TUI start. The variant and thinking
 toggle are recorded in the session and restored on `/resume`; `--variant` / `--thinking`
-(or `TCODE_VARIANT` / `TCODE_THINKING` for `tcode`) set the startup choice. The current model is marked `●`; use ↑/↓ +
-Enter to select, Esc to close. You can also set `TCODE_MODEL` when
+(or `TILDE_VARIANT` / `TILDE_THINKING` for `tilde`) set the startup choice. The current model is marked `●`; use ↑/↓ +
+Enter to select, Esc to close. You can also set `TILDE_MODEL` when
 launching if you want a different default.
 
 ## Screen, composer and attachments
 
-`tcode` opens a Claude-style **fullscreen** TUI (alternate screen, PageUp/PageDown
+`tilde` opens a Claude-style **fullscreen** TUI (alternate screen, PageUp/PageDown
 or mouse-wheel scroll; drag selects text and copies it on release). Scrolling up
 stays put while the model streams: the viewport and the rows under the cursor keep
 their position (even when the streaming message completes and moves into the
@@ -142,7 +142,7 @@ duplicate re-reads are not resent, and a tool card warns when the current model
 cannot consume an attachment. Text and code files stay on `@path` and the `read`
 tool; the model can also open workspace images and PDFs itself with `read` — the
 result comes back as a tool-result attachment, lowered to a follow-up user
-message on Chat Completions wires. Set `TCODE_ASSISTANT_AFTER_TOOL_RESULT=1`
+message on Chat Completions wires. Set `TILDE_ASSISTANT_AFTER_TOOL_RESULT=1`
 to insert an assistant bridge between tool results and the following user message
 for strict Mistral-style hosts. `Ctrl+R` searches sent prompts backwards; Enter
 accepts the match and Esc restores the draft.
@@ -295,19 +295,19 @@ Session commands in the TUI:
   `/goal <objective>` again replaces the goal with a fresh one; session-level
   usage is preserved while goal-local tokens/time/budget reset. `/goal` shows
   the current summary; `/goal pause`, `/goal resume`, `/goal drop` and
-  `/goal budget <N|off>` control the lifecycle. While active, tcode keeps
+  `/goal budget <N|off>` control the lifecycle. While active, tilde keeps
   starting goal turns until the model marks the goal complete or blocked via
   the `goal` tool, the token budget is exhausted, the goal is paused/aborted,
   or the no-progress guard stops the loop. `--goal <objective>` (plus optional
   `--goal-budget <tokens>`) starts a goal from the CLI; goals are paused on
   cold resume and incompatible with plan mode.
 - `/plan <task>` enters plan mode, the read-only mode (the `plan` tool writes
-  `.tcode/plans/plan.md`); `/plan review` opens the plan review modal (Enter
+  `.tilde/plans/plan.md`); `/plan review` opens the plan review modal (Enter
   approve and seed todos, `a` annotate, `r` refine, `d` discard); `/plan
   approve` restores the previous mode and implements the saved plan, `/plan
   discard` removes it, `/plan off` exits.
 - `/skills` lists discovered `SKILL.md` files and `/skill <name> [args]` loads
-  one; `/commands` lists custom `.tcode/commands/*.md` commands and `/name
+  one; `/commands` lists custom `.tilde/commands/*.md` commands and `/name
   args` expands them. Hooks, skills, commands and custom `agent_<name>` profiles
   are documented in [docs/extensions.md](extensions.md).
 - `/copy` copies the last assistant response to the clipboard; confirmation is a
@@ -326,7 +326,7 @@ Session commands in the TUI:
   when present, otherwise `AGENTS.md`). It needs write access (`manual`, `auto`
   or `yolo`; not `--plan`).
 - `/export [path]` writes a Markdown transcript; the default is
-  `tcode-export-<timestamp>.md`.
+  `tilde-export-<timestamp>.md`.
 - `/bg <command>` starts a background shell command (max 8 running jobs; the
   opt-in sandbox wraps it when `--sandbox` is active). `/jobs` lists the running
   jobs, `/jobs all` adds finished ones, `/jobs <id>` shows capped stdout/stderr,
@@ -371,7 +371,7 @@ Session commands in the TUI:
   paths, catalog source/age/cache/errors, logging level/path, context window,
   tool output budget and session.
 - `--verbose` (or `--log-level info|debug --log-file FILE`) writes JSONL
-  diagnostics; `TCODE_LOG_LEVEL`/`TCODE_LOG_FILE` configure it.
+  diagnostics; `TILDE_LOG_LEVEL`/`TILDE_LOG_FILE` configure it.
 - `/context` shows context window usage, compaction threshold and message count;
   `/context files` lists loaded instruction files, imports and warnings.
 Session-changing commands require an idle agent; press `Esc` to cancel an active run first. `/models`, `/variant` and `/thinking on|off` are allowed during a run and apply to the next provider request (same-provider models only).

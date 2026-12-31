@@ -1,6 +1,6 @@
 # Contributing
 
-`tcode` is a Rust workspace; [docs/architecture.md](docs/architecture.md)
+`tilde` is a Rust workspace; [docs/architecture.md](docs/architecture.md)
 describes the crates and where code belongs.
 
 ## Before you start
@@ -18,10 +18,10 @@ Run the same gates as CI before opening a pull request:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --release --locked -p tcode
-./scripts/check_binary_size.sh target/release/tcode
+cargo build --release --locked -p tilde
+./scripts/check_binary_size.sh target/release/tilde
 ./scripts/eval_tasks.sh deterministic
-for script in scripts/pty_*smoke.sh; do "./$script" target/release/tcode; done
+for script in scripts/pty_*smoke.sh; do "./$script" target/release/tilde; done
 ```
 
 `cargo deny check` enforces the advisory, license and source policy from
@@ -44,7 +44,7 @@ of un-gated test paths.
 
 ## Reporting issues
 
-Include `tcode --version`, your OS, the provider and model involved, and the
+Include `tilde --version`, your OS, the provider and model involved, and the
 smallest command that reproduces the problem. `/doctor` output (keys are
 masked) helps for provider, catalog and sandbox issues. Security problems go
 through [SECURITY.md](SECURITY.md) instead of a public issue.

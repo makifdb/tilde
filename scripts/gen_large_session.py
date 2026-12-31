@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a deterministic ~1M-token JSONL session for RSS measurement.
 
-The log matches `SessionRecord::Message` in `tcode-core`: every message record
+The log matches `SessionRecord::Message` in `tilde-core`: every message record
 carries an `id` and a `parent` link, and the active leaf is recorded after each
 message. A generator that wrote bare `{"type":"message","message":...}` lines
 was treated as a torn tail by the loader and truncated on open.

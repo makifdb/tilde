@@ -28,7 +28,7 @@
 Modes: `manual` (prompt), `auto` (deterministic safe allowlist + reviewer),
 `yolo` (allow everything without prompting; deny rules and catastrophic
 commands still block), and `plan` (the read-only mode: reads plus the `plan`
-tool under `.tcode/plans/`). `--yes` starts in yolo mode. Deny and ask rules
+tool under `.tilde/plans/`). `--yes` starts in yolo mode. Deny and ask rules
 apply in every mode, including `yolo`/`--yes`; a headless run has no prompt, so
 an ask rule denies (Claude Code blocks deny rules in every mode, including
 `bypassPermissions`, and codex applies `Decision::Forbidden` regardless of the
@@ -38,13 +38,13 @@ approval policy).
 
 - macOS: Seatbelt (`sandbox-exec`) workspace-write profile, **network denied by default**.
 - Linux: bubblewrap (if available; `--unshare-all`) or Landlock (write-only restriction).
-- Windows: Job Object process containment via hidden `__tcode_winjob__` helper. This bounds the process tree and kills it on helper exit; **it does not confine filesystem writes or network** on Windows — `write`/`edit` still use the workspace path jail. The sandbox label and `--sandbox` probe detail state this limitation.
+- Windows: Job Object process containment via hidden `__tilde_winjob__` helper. This bounds the process tree and kills it on helper exit; **it does not confine filesystem writes or network** on Windows — `write`/`edit` still use the workspace path jail. The sandbox label and `--sandbox` probe detail state this limitation.
 - `--sandbox-network` opts into network access on Seatbelt/bubblewrap.
 
 File tools (`write`/`edit`) canonicalize paths, enforce workspace roots
 (`--add-dir`) and per-subagent write scopes, snapshot pre-images for `/undo`,
 and protect repository state and agent configuration from auto approval:
-`.git`, `.cargo`, `.tcode`, `.claude`, `.vscode`, `.idea`, `.husky`,
+`.git`, `.cargo`, `.tilde`, `.claude`, `.vscode`, `.idea`, `.husky`,
 `.devcontainer`, `.yarn`, `.mvn`, `.config/git` and the shell/agent config files
 (`.bashrc`, `.zshrc`, `.profile`, `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`,
 `.claude.json`). That list follows Claude Code's protected paths: project files
@@ -81,22 +81,22 @@ are hard-blocked and cannot be unlocked by a justification.
 
 ## MCP trust
 
-The user-level `$XDG_CONFIG_HOME/tcode/mcp.json` is trusted as your own config.
+The user-level `$XDG_CONFIG_HOME/tilde/mcp.json` is trusted as your own config.
 Project `.mcp.json` and explicit `--mcp-config` files must be pinned by SHA-256
 before servers connect; untrusted project configs are listed by `/mcp` but not
 connected. First use or a changed config fails with an actionable error unless
 explicitly trusted:
 
 ```sh
-tcode mcp trust path/to/mcp.json
-tcode mcp list
-tcode --mcp-config path/to/mcp.json --trust-mcp ...
+tilde mcp trust path/to/mcp.json
+tilde mcp list
+tilde --mcp-config path/to/mcp.json --trust-mcp ...
 # or from the TUI:
 /mcp trust path/to/mcp.json
 ```
 
-Pins live in `$XDG_CONFIG_HOME/tcode/mcp-trust.json` (or
-`TCODE_MCP_TRUST_FILE`). The config is read once: the hash is verified against
+Pins live in `$XDG_CONFIG_HOME/tilde/mcp-trust.json` (or
+`TILDE_MCP_TRUST_FILE`). The config is read once: the hash is verified against
 the exact bytes that are then parsed and executed, so a swap between verification
 and use cannot run an unverified config. Remote HTTP MCP endpoints must use
 HTTPS (loopback HTTP is allowed), URLs must not embed credentials, redirects are
@@ -107,7 +107,7 @@ tools are lazy, `Exec` tier and require approval outside yolo mode (`--yes`).
 ## Hooks and project files
 
 Hooks execute shell commands and therefore follow the same trust rule as MCP:
-user config hooks are trusted; project `.tcode/config.toml` hooks are ignored
+user config hooks are trusted; project `.tilde/config.toml` hooks are ignored
 with a warning unless `trust_project_hooks = true` in user config or
 `--trust-project-hooks` is passed. Hook output is bounded, timeouts kill the
 process, and hook failures are reported as notices.
@@ -115,8 +115,8 @@ process, and hook failures are reported as notices.
 LSP server definitions are user-config only; project config cannot start
 language servers. Skills, custom commands and agent profiles are Markdown data
 (no code execution by themselves); custom agents still run through the same
-tool registry and approval boundary. Project `.tcode/SYSTEM.md`,
-`.tcode/APPEND_SYSTEM.md`, `AGENTS.md` and `CLAUDE.md` are prompt/instruction
+tool registry and approval boundary. Project `.tilde/SYSTEM.md`,
+`.tilde/APPEND_SYSTEM.md`, `AGENTS.md` and `CLAUDE.md` are prompt/instruction
 data loaded from the workspace; review them before running in an untrusted
 checkout.
 
@@ -138,7 +138,7 @@ Session grants are in memory only; `/permissions` lists rules, session grants an
 recent auto-review blocks; `/permissions clear` revokes session grants and blocks
 but keeps persistent rules.
 Four modes: `manual`, `auto`, `yolo`, `plan`. `plan` is the read-only mode:
-reads are allowed and the `plan` tool can write `.tcode/plans/plan.md`, while
+reads are allowed and the `plan` tool can write `.tilde/plans/plan.md`, while
 other writes and exec are denied. `--plan` starts in plan mode; `--yes` starts
 in `yolo` mode, which allows every tool call without prompting while deny rules
 and the catastrophic guard still block. `--tui` starts in `auto` like Claude
@@ -183,8 +183,8 @@ Session grants apply to exact bash commands and to MCP tools
 Permission rules use a small Claude-style syntax: `Bash(prefix:*)`,
 `Bash(git push *)`, `Read(src/*)`, `Write(src/*)`, or a tool name such as
 `mcp__echo__say`. Precedence is deny > ask > allow. User rules live in
-`$XDG_CONFIG_HOME/tcode/permissions.json` (or `~/.config/tcode/permissions.json`);
-project rules live in `.tcode/permissions.json`. Project files may only add
+`$XDG_CONFIG_HOME/tilde/permissions.json` (or `~/.config/tilde/permissions.json`);
+project rules live in `.tilde/permissions.json`. Project files may only add
 `ask`/`deny`; project `allow` entries are ignored with a warning so a checked-in
 repository cannot grant itself permission.
 

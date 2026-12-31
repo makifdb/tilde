@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Installs a released tcode binary from GitHub Releases.
+# Installs a released tilde binary from GitHub Releases.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/makifdb/tcode/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/makifdb/tilde/main/scripts/install.sh | sh
 #
 # Environment:
-#   TCODE_VERSION  release tag without leading v (default: latest)
-#   TCODE_REPO     GitHub owner/repo (default: makifdb/tcode)
-#   TCODE_BIN_DIR  install directory (default: ~/.local/bin)
+#   TILDE_VERSION  release tag without leading v (default: latest)
+#   TILDE_REPO     GitHub owner/repo (default: makifdb/tilde)
+#   TILDE_BIN_DIR  install directory (default: ~/.local/bin)
 set -euo pipefail
 
-REPO="${TCODE_REPO:-makifdb/tcode}"
-VERSION="${TCODE_VERSION:-latest}"
-BIN_DIR="${TCODE_BIN_DIR:-$HOME/.local/bin}"
+REPO="${TILDE_REPO:-makifdb/tilde}"
+VERSION="${TILDE_VERSION:-latest}"
+BIN_DIR="${TILDE_BIN_DIR:-$HOME/.local/bin}"
 TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -41,7 +41,7 @@ if [[ "$VERSION" == "latest" ]]; then
   [[ -n "$TAG" ]] || { echo "install.sh: could not resolve the latest release for $REPO" >&2; exit 1; }
   VERSION="${TAG#v}"
 fi
-NAME="tcode-${VERSION}-${target}"
+NAME="tilde-${VERSION}-${target}"
 BASE="https://github.com/$REPO/releases/download/v${VERSION}"
 
 if [[ "$platform" == "pc-windows-msvc" ]]; then
@@ -54,7 +54,7 @@ if [[ "$platform" == "pc-windows-msvc" ]]; then
   else
     echo "install.sh: unzip is required" >&2; exit 1
   fi
-  BIN="$TMP/$NAME/tcode.exe"
+  BIN="$TMP/$NAME/tilde.exe"
 else
   ARCHIVE="${NAME}.tar.gz"
   curl -fsSL "$BASE/$ARCHIVE" -o "$TMP/$ARCHIVE"
@@ -67,11 +67,11 @@ else
     [[ "$EXPECTED" == "$ACTUAL" ]] || { echo "install.sh: checksum mismatch" >&2; exit 1; }
   fi
   tar -C "$TMP" -xzf "$TMP/$ARCHIVE"
-  BIN="$TMP/$NAME/tcode"
+  BIN="$TMP/$NAME/tilde"
 fi
 
 mkdir -p "$BIN_DIR"
-install -m 0755 "$BIN" "$BIN_DIR/tcode"
-echo "installed $BIN_DIR/tcode (v$VERSION, $target)"
-echo "next: $BIN_DIR/tcode auth login deepseek"
-echo "or create a launcher: $BIN_DIR/tcode"
+install -m 0755 "$BIN" "$BIN_DIR/tilde"
+echo "installed $BIN_DIR/tilde (v$VERSION, $target)"
+echo "next: $BIN_DIR/tilde auth login deepseek"
+echo "or create a launcher: $BIN_DIR/tilde"

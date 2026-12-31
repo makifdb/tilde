@@ -52,7 +52,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p tcode --target ${{ matrix.target }}
+        run: cargo build --release --locked -p tilde --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
@@ -62,15 +62,15 @@ jobs:
           VERSION="${TAG#v}"
           BIN_DIR="target/${{ matrix.target }}/release"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            BIN="$BIN_DIR/tcode.exe"
-            NAME="tcode-${VERSION}-${{ matrix.target }}"
+            BIN="$BIN_DIR/tilde.exe"
+            NAME="tilde-${VERSION}-${{ matrix.target }}"
             mkdir -p "dist/$NAME"
             cp "$BIN" README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$NAME/"
             (cd dist && 7z a "${NAME}.zip" "$NAME")
             sha256sum "dist/${NAME}.zip" > "dist/${NAME}.zip.sha256"
           else
-            BIN="$BIN_DIR/tcode"
-            NAME="tcode-${VERSION}-${{ matrix.target }}"
+            BIN="$BIN_DIR/tilde"
+            NAME="tilde-${VERSION}-${{ matrix.target }}"
             mkdir -p "dist/$NAME"
             cp "$BIN" README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$NAME/"
             tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"

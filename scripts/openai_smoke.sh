@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/debug/tcode}
+BIN=${1:-target/debug/tilde}
 if [[ ! -x "$BIN" ]]; then
-  cargo build -p tcode
+  cargo build -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
@@ -89,10 +89,10 @@ if [[ ! -s "$TMP/port" ]]; then
 fi
 PORT="$(cat "$TMP/port")"
 
-if ! OUT=$(cd "$TMP" && TCODE_SMOKE_KEY=smoke-key "$BIN" \
+if ! OUT=$(cd "$TMP" && TILDE_SMOKE_KEY=smoke-key "$BIN" \
   --provider openai \
   --base-url "http://127.0.0.1:$PORT/v1" \
-  --api-key-env TCODE_SMOKE_KEY \
+  --api-key-env TILDE_SMOKE_KEY \
   --model smoke-model \
   -p "say ok" 2>"$TMP/agent.err"); then
   echo "OpenAI provider smoke FAILED: agent exited nonzero" >&2

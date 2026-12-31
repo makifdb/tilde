@@ -2,24 +2,24 @@
 
 ## Files and precedence
 
-- User config: `$XDG_CONFIG_HOME/tcode/config.toml` (fallback `~/.config/tcode/config.toml`).
-- Project config: `<cwd>/.tcode/config.toml` (narrowing only).
-- User prompt files: `$XDG_CONFIG_HOME/tcode/SYSTEM.md` and `APPEND_SYSTEM.md`.
-- Project prompt files: `<cwd>/.tcode/SYSTEM.md` and `APPEND_SYSTEM.md`.
-- Credential store: OS keyring (`auto`), or `$XDG_CONFIG_HOME/tcode/auth.json` (0600, version 2 with labeled accounts; v1 files migrate on read).
-- Model catalog cache: `$XDG_CACHE_HOME/tcode/models.json`.
-- User MCP config: `$XDG_CONFIG_HOME/tcode/mcp.json` (project MCP servers live in `.mcp.json`).
-- MCP trust pins: `$XDG_CONFIG_HOME/tcode/mcp-trust.json`.
-- MCP OAuth tokens: `$XDG_CONFIG_HOME/tcode/oauth.json` (0600).
-- Logs: `$XDG_STATE_HOME/tcode/tcode.log` or `~/.local/state/tcode/tcode.log` (only when `--verbose`/`--log-level` is set).
+- User config: `$XDG_CONFIG_HOME/tilde/config.toml` (fallback `~/.config/tilde/config.toml`).
+- Project config: `<cwd>/.tilde/config.toml` (narrowing only).
+- User prompt files: `$XDG_CONFIG_HOME/tilde/SYSTEM.md` and `APPEND_SYSTEM.md`.
+- Project prompt files: `<cwd>/.tilde/SYSTEM.md` and `APPEND_SYSTEM.md`.
+- Credential store: OS keyring (`auto`), or `$XDG_CONFIG_HOME/tilde/auth.json` (0600, version 2 with labeled accounts; v1 files migrate on read).
+- Model catalog cache: `$XDG_CACHE_HOME/tilde/models.json`.
+- User MCP config: `$XDG_CONFIG_HOME/tilde/mcp.json` (project MCP servers live in `.mcp.json`).
+- MCP trust pins: `$XDG_CONFIG_HOME/tilde/mcp-trust.json`.
+- MCP OAuth tokens: `$XDG_CONFIG_HOME/tilde/oauth.json` (0600).
+- Logs: `$XDG_STATE_HOME/tilde/tilde.log` or `~/.local/state/tilde/tilde.log` (only when `--verbose`/`--log-level` is set).
 
 Precedence: explicit CLI flags > environment variables > project config >
 user config > defaults. `api_key_helper` sits between the provider's
 environment variable and stored credentials; a failing helper is reported and
 never logs its output.
 
-Prompt base precedence: `--system` > `<cwd>/.tcode/SYSTEM.md` >
-`$XDG_CONFIG_HOME/tcode/SYSTEM.md` > built-in base prompt.
+Prompt base precedence: `--system` > `<cwd>/.tilde/SYSTEM.md` >
+`$XDG_CONFIG_HOME/tilde/SYSTEM.md` > built-in base prompt.
 `APPEND_SYSTEM.md` is selected independently from the same project/user
 locations and rendered after tool guidelines; matching project and user files
 are not combined, and blank or missing files fall through. Tool guidelines,
@@ -65,13 +65,13 @@ threshold = 0.8           # automatic compaction threshold fraction (0.01..=1.0)
 "large-model-id" = 0.6
 
 [hooks]
-session_start = ["echo session started >> .tcode/hooks.log"]
-user_prompt_submit = [".tcode/hooks/check-prompt.sh"]
-pre_tool_use = [".tcode/hooks/guard-tools.sh"]
-post_tool_use = ["echo $TCODE_HOOK_EVENT >> .tcode/hooks.log"]
-pre_compact = [".tcode/hooks/before-compact.sh"]
-post_compact = [".tcode/hooks/after-compact.sh"]
-run_end = [".tcode/hooks/notify.sh"]
+session_start = ["echo session started >> .tilde/hooks.log"]
+user_prompt_submit = [".tilde/hooks/check-prompt.sh"]
+pre_tool_use = [".tilde/hooks/guard-tools.sh"]
+post_tool_use = ["echo $TILDE_HOOK_EVENT >> .tilde/hooks.log"]
+pre_compact = [".tilde/hooks/before-compact.sh"]
+post_compact = [".tilde/hooks/after-compact.sh"]
+run_end = [".tilde/hooks/notify.sh"]
 
 [lsp.rust]
 command = "rust-analyzer"
@@ -98,20 +98,20 @@ pattern (`deepseek-*`); the most specific matching override wins.
 
 Environment overrides:
 
-- `TCODE_AUTH_STORE` — credential backend.
-- `TCODE_API_KEY_HELPER` — shell command printing an API key.
-- `TCODE_MODEL_CATALOG_URL`, `TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`, `TCODE_OFFLINE`.
-- `TCODE_SESSION_DIR` — override the sessions root (`$XDG_DATA_HOME/tcode/sessions`).
-- `TCODE_SEARCH_PROVIDER`, `TCODE_SEARCH_PROVIDERS`, `TCODE_SEARCH_KEYLESS`, `TCODE_SEARCH_TIMEOUT_SECS`, `TCODE_SEARCH_BASE_URL`, `TCODE_SEARCH_API_KEY_ENV`, `TCODE_SEARCH_API_KEY`, `TCODE_WEB_FETCH_BACKEND`, `TCODE_WEB_FETCH_TIMEOUT_SECS` — web tool configuration.
-- `TCODE_HOME` — install prefix used by `scripts/install_tcode.sh`.
-- `TCODE_HOOKS_DISABLED=1` — disable all hooks.
-- `TCODE_NOTIFY=off|0|false` — disable completion notifications (`on|1|true` enables; the environment wins over config).
-- `TCODE_MCP_TRUST_FILE` — override MCP trust pin file.
-- `TCODE_LOG_LEVEL`, `TCODE_LOG_FILE`, `TCODE_LOG_STDERR=1`.
+- `TILDE_AUTH_STORE` — credential backend.
+- `TILDE_API_KEY_HELPER` — shell command printing an API key.
+- `TILDE_MODEL_CATALOG_URL`, `TILDE_MODEL_CATALOG_TTL_SECS`, `TILDE_MODEL_CATALOG_CACHE`, `TILDE_OFFLINE`.
+- `TILDE_SESSION_DIR` — override the sessions root (`$XDG_DATA_HOME/tilde/sessions`).
+- `TILDE_SEARCH_PROVIDER`, `TILDE_SEARCH_PROVIDERS`, `TILDE_SEARCH_KEYLESS`, `TILDE_SEARCH_TIMEOUT_SECS`, `TILDE_SEARCH_BASE_URL`, `TILDE_SEARCH_API_KEY_ENV`, `TILDE_SEARCH_API_KEY`, `TILDE_WEB_FETCH_BACKEND`, `TILDE_WEB_FETCH_TIMEOUT_SECS` — web tool configuration.
+- `TILDE_HOME` — install prefix used by `scripts/install_tilde.sh`.
+- `TILDE_HOOKS_DISABLED=1` — disable all hooks.
+- `TILDE_NOTIFY=off|0|false` — disable completion notifications (`on|1|true` enables; the environment wins over config).
+- `TILDE_MCP_TRUST_FILE` — override MCP trust pin file.
+- `TILDE_LOG_LEVEL`, `TILDE_LOG_FILE`, `TILDE_LOG_STDERR=1`.
 
 ## Terminal notifications
 
-When a TUI run completes (`notify = true`, the default), tcode writes a
+When a TUI run completes (`notify = true`, the default), tilde writes a
 terminal notification: OSC 9 for Ghostty, iTerm2, WezTerm and Warp, OSC 99 for
 Kitty, and BEL otherwise. Inside tmux the sequence is wrapped in a tmux
 passthrough envelope and followed by BEL so the window bell flag is set
@@ -121,7 +121,7 @@ or, when that is `tmux`, by querying the attached client's `client_termtype`
 and `client_termname` with `tmux display-message -p`. Zellij
 receives the sequence plus BEL. Aborted, budget, max-turn and error runs do not
 notify. Toggle at runtime with `/notify on|off`; `notify = false` or
-`TCODE_NOTIFY=off` disables it. Non-TTY output is never written.
+`TILDE_NOTIFY=off` disables it. Non-TTY output is never written.
 
 ## Hooks protocol
 
@@ -156,7 +156,7 @@ Language servers are opt-in under `[lsp.<name>]` in user config. `write` and
 configured; `diagnostics` (registered when at least one server is configured)
 can request diagnostics for any file. Each request is one-shot: spawn,
 `initialize`, `textDocument/didOpen`, wait up to 2.5s for
-`textDocument/publishDiagnostics`, then shutdown. `TCODE_LSP_TIMEOUT_MS`
+`textDocument/publishDiagnostics`, then shutdown. `TILDE_LSP_TIMEOUT_MS`
 overrides the diagnostic wait.
 
 ## Logging

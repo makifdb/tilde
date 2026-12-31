@@ -108,7 +108,7 @@ wake-up turns complete.
 ## Worktree isolation
 
 `worker` also supports `isolation: "worktree"`: it runs in a detached temporary
-git worktree branched from `HEAD` (under `tcode-worktrees`), leaving the main
+git worktree branched from `HEAD` (under `tilde-worktrees`), leaving the main
 checkout untouched. Dirty worktrees stay on disk and the result trailer reports
 `worktree:`, `base:` and the changed files for manual integration via git/bash;
 clean worktrees are removed automatically. Uncommitted main-checkout changes

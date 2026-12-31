@@ -6,113 +6,113 @@ Command-line recipes and the runtime behaviour behind them.
 
 ```sh
 # Deterministic mock provider (default)
-tcode -p "hello"
+tilde -p "hello"
 
 # Recorded SSE replay
-tcode --replay fixtures/mock-stream.jsonl -p "hello"
+tilde --replay fixtures/mock-stream.jsonl -p "hello"
 
-# Fullscreen TUI (bare `tcode` in an interactive terminal does the same);
+# Fullscreen TUI (bare `tilde` in an interactive terminal does the same);
 # auto mode by default, no permission cards;
 # wheel/PageUp scroll, drag to select+copy
-tcode --tui
-tcode --tui --provider deepseek --variant max
+tilde --tui
+tilde --tui --provider deepseek --variant max
 
 # Plan flag: inspect and plan; writes/exec are denied
-tcode --plan -p "plan the refactor"
+tilde --plan -p "plan the refactor"
 
 # Built-in base system prompt is always sent; --system replaces the base
 # (tool guidelines, environment, context, skills, model and mode still append).
-# Project context is on by default: $XDG_CONFIG_HOME/tcode/AGENTS.md
-# (or ~/.config/tcode/AGENTS.md), falling back to ~/.claude/CLAUDE.md,
+# Project context is on by default: $XDG_CONFIG_HOME/tilde/AGENTS.md
+# (or ~/.config/tilde/AGENTS.md), falling back to ~/.claude/CLAUDE.md,
 # then AGENTS.override.md > AGENTS.md > CLAUDE.md from the project boundary
 # (nearest .git or home) down to cwd.
 # @path imports expand up to 5 hops; nested files load on first access and
 # edited files reload at turn boundaries.
-tcode --tui
+tilde --tui
 
 # Disable all context files for headless/wrapper runs:
-tcode --no-project-context -p "hello"
+tilde --no-project-context -p "hello"
 
 # TUI with tools via recorded multi-turn stream
-tcode --tui --replay fixtures/mock-write-stream.jsonl
+tilde --tui --replay fixtures/mock-write-stream.jsonl
 
 # Auto mode: deterministic fast path + reviewer; denials continue without a prompt
-tcode --tui --auto
+tilde --tui --auto
 
 # Fast deterministic auto, no reviewer calls; unresolved actions are denied
-tcode --tui --auto --no-auto-review
+tilde --tui --auto --no-auto-review
 
 # Auto-write but prompt for every exec (former accept-edits behavior)
-tcode --tui --auto --ask 'Bash(*)'
+tilde --tui --auto --ask 'Bash(*)'
 
 # Rules are evaluated before the mode: deny > ask > allow
-tcode --tui --auto \
+tilde --tui --auto \
   --allow 'Bash(cargo test:*)' --ask 'Bash(git push:*)' --deny 'Bash(rm -rf /*)'
 
 # OS sandbox for bash is opt-in (default off)
-tcode --tui --sandbox   # require a backend; fail closed
+tilde --tui --sandbox   # require a backend; fail closed
 
 # Default-off BM25 workspace search tool (no vector index)
-tcode --retrieval -p "find the cache stats formatter"
+tilde --retrieval -p "find the cache stats formatter"
 
 # Parallel subagents are on by default: `task` explorer + `worker` + `task_result`
-tcode -p "review the error handling in this crate"
+tilde -p "review the error handling in this crate"
 # Disable subagent tools for a session:
-tcode --no-subagent -p "review the error handling in this crate"
+tilde --no-subagent -p "review the error handling in this crate"
 # stdio MCP server; discovered tools are named mcp__<server>__<tool>
-tcode --mcp-config fixtures/mcp-echo.json -p "use the echo tool"
+tilde --mcp-config fixtures/mcp-echo.json -p "use the echo tool"
 
 # Headless tools: default print mode denies tools. Opt in explicitly.
-tcode --replay fixtures/mock-tool-stream.jsonl --yes -p "run"
-tcode --provider openai --model gpt-4o-mini --auto --ask 'Bash(*)' -p "edit this repo"
-tcode --provider openai --model gpt-4o-mini --plan -p "inspect this repo"
+tilde --replay fixtures/mock-tool-stream.jsonl --yes -p "run"
+tilde --provider openai --model gpt-4o-mini --auto --ask 'Bash(*)' -p "edit this repo"
+tilde --provider openai --model gpt-4o-mini --plan -p "inspect this repo"
 
 # Attach an image or PDF to a print-mode prompt (repeatable)
-tcode --attach shot.png -p "describe the UI in this screenshot"
-tcode --attach spec.pdf -p "summarize this document"
+tilde --attach shot.png -p "describe the UI in this screenshot"
+tilde --attach spec.pdf -p "summarize this document"
 
 # Real OpenAI-compatible provider
-OPENAI_API_KEY=... tcode --provider openai --model gpt-4o-mini -p "hello"
+OPENAI_API_KEY=... tilde --provider openai --model gpt-4o-mini -p "hello"
 
 # DeepSeek preset (DEEPSEEK_API_KEY is read from the environment)
-DEEPSEEK_API_KEY=... tcode --provider deepseek --model deepseek-flash -p "hello"
+DEEPSEEK_API_KEY=... tilde --provider deepseek --model deepseek-flash -p "hello"
 
 # OpenRouter preset (any of its models; the catalog is fetched, not embedded)
-OPENROUTER_API_KEY=... tcode --provider openrouter \
+OPENROUTER_API_KEY=... tilde --provider openrouter \
   --model anthropic/claude-sonnet-4.5 -p "hello"
 
 # Fireworks Nexus preset (defaults to auto; try glm-latest or kimi-latest)
-FIREWORKS_API_KEY=fw_... tcode --provider fireworks -p "hello"
-FIREWORKS_API_KEY=fw_... tcode --provider fireworks --list-models
+FIREWORKS_API_KEY=fw_... tilde --provider fireworks -p "hello"
+FIREWORKS_API_KEY=fw_... tilde --provider fireworks --list-models
 
 # OpenRouter catalog: context, tool/vision support and per-1M prices
-OPENROUTER_API_KEY=... tcode --provider openrouter --list-models
+OPENROUTER_API_KEY=... tilde --provider openrouter --list-models
 
 # Long-session context compaction
 # (default: model catalog window, 200k when unknown; 20k-token tail, at least 2
 # whole messages kept, summary budget scaled from discarded history to 4k-8k
 # output tokens)
-tcode --context-window 128000 \
+tilde --context-window 128000 \
   --keep-recent-tokens 12000 --keep-recent 2 -p "..."
 # Fixed summary budget instead of the scaled default
-tcode --compact-summary-tokens 6000 -p "..."
+tilde --compact-summary-tokens 6000 -p "..."
 
 # Model-visible tool-result budget (approx. tokens; 4 bytes ≈ 1 token)
-tcode --tool-output-tokens 8000 -p "..."
+tilde --tool-output-tokens 8000 -p "..."
 
 # Budgets: estimated session cost and per-run wall clock
-tcode --max-cost-usd 0.50 --max-wall-seconds 300 -p "..."
+tilde --max-cost-usd 0.50 --max-wall-seconds 300 -p "..."
 
 # Model catalog: context, tool/vision support and official pricing (no key)
-tcode --provider deepseek --list-models
+tilde --provider deepseek --list-models
 ```
 
 ## System prompt
 
 Every session sends a built-in base system prompt covering the harness contract,
 editing rules, planning and verification discipline, and reporting style.
-`--system TEXT` replaces that base. Without the flag, `.tcode/SYSTEM.md` in
-the working directory is used, then `$XDG_CONFIG_HOME/tcode/SYSTEM.md`, then
+`--system TEXT` replaces that base. Without the flag, `.tilde/SYSTEM.md` in
+the working directory is used, then `$XDG_CONFIG_HOME/tilde/SYSTEM.md`, then
 the built-in default. `APPEND_SYSTEM.md` in the same locations adds further
 instructions; project files take precedence over user files and matching files
 are not combined. The prompt is assembled in stable order: base instructions,
@@ -212,12 +212,12 @@ rewriting it on every todo/usage update.
 `--continue` opens the newest session of the current directory.
 
 ```sh
-tcode --session ~/tcode/session.jsonl -p "hello"
-tcode --resume ~/tcode/session.jsonl -p "continue"
-tcode --fork ~/tcode/session.jsonl --at 2 \
-  --session ~/tcode/branch.jsonl -p "try another path"
-tcode --fork ~/tcode/session.jsonl --entry 2 \
-  --session ~/tcode/entry-branch.jsonl -p "fork the exact path"
+tilde --session ~/tilde/session.jsonl -p "hello"
+tilde --resume ~/tilde/session.jsonl -p "continue"
+tilde --fork ~/tilde/session.jsonl --at 2 \
+  --session ~/tilde/branch.jsonl -p "try another path"
+tilde --fork ~/tilde/session.jsonl --entry 2 \
+  --session ~/tilde/entry-branch.jsonl -p "fork the exact path"
 ```
 
 `--at` copies the first N visible messages (message-index fork).
@@ -227,7 +227,7 @@ session file lazily on the first prompt or `/rename`, and `/new` defers the next
 session file until the following prompt, so opening and quitting or clearing the
 screen without sending a message leaves no session log behind. Empty meta-only
 logs are hidden from `/resume` and skipped by `--continue`. Session listing uses
-the per-directory append-only `.tcode-session-catalog` plus per-session `.idx`
+the per-directory append-only `.tilde-session-catalog` plus per-session `.idx`
 sidecars to cache title, first user message, message count and update time, so
 `/resume` and `--continue` do not rescan session logs just to list them.
 Sessions store `id`, `parent` and `leaf` records, plus `prompt_baseline` /
@@ -250,8 +250,8 @@ attachment. Older logs with inline base64 attachments still load unchanged.
 Inspect and switch branches:
 
 ```sh
-tcode --tree --session ~/tcode/s.jsonl
-tcode --leaf 1 --session ~/tcode/s.jsonl -p "new branch"
+tilde --tree --session ~/tilde/s.jsonl
+tilde --leaf 1 --session ~/tilde/s.jsonl -p "new branch"
 ```
 
 `--leaf` writes a new active-leaf record and appends from that entry, creating a
@@ -263,16 +263,16 @@ active leaf.
 Blob maintenance:
 
 ```sh
-tcode --gc --session ~/tcode/session.jsonl
+tilde --gc --session ~/tilde/session.jsonl
 ```
 
 Session and blob cleanup across project buckets:
 
 ```sh
 # Dry run: report old/empty logs, orphan sidecars/blobs/undo snapshots and blobs
-tcode sessions gc
+tilde sessions gc
 # Delete candidates and sweep unreferenced blobs from kept sessions
-tcode sessions gc --apply \
+tilde sessions gc --apply \
   --max-age-days 30 --empty-age-hours 24 --tmp-age-hours 24
 ```
 `tmp-*` project buckets (smoke/test runs) use the shorter `--tmp-age-hours`

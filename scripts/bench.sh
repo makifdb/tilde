@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release -p tcode
-BIN=target/release/tcode
+cargo build --release -p tilde
+BIN=target/release/tilde
 
 echo "== process floor: --version =="
 if command -v hyperfine >/dev/null 2>&1; then

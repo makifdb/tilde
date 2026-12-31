@@ -2,14 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/release/tcode}
+BIN=${1:-target/release/tilde}
 FIXTURE="$(pwd)/fixtures/mock-sleep-stream.jsonl"
 if [[ ! -x "$BIN" ]]; then
-  cargo build --release -p tcode
+  cargo build --release -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
-SESSION="tcode-spinner-$$"
+SESSION="tilde-spinner-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
 }

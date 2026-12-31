@@ -14,9 +14,9 @@ import subprocess
 import sys
 import time
 
-BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/tcode")
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/tilde")
 RUNS = int(os.environ.get("RUNS", "5"))
-SESSION = f"tcode-latency-{os.getpid()}"
+SESSION = f"tilde-latency-{os.getpid()}"
 
 
 def tmux(*args: str) -> str:

@@ -1,29 +1,16 @@
 # Changelog
 
-All notable changes to `tcode` are documented here. The project follows
+All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
-
-## Unreleased
-
-### Added
-
-- Windows one-line installer (`scripts/install.ps1`), linked from the README.
-- GitHub issue templates and a pull request template.
-
-### Changed
-
-- Bare `tcode` in an interactive terminal opens the TUI; piped invocations
-  still print the explicit "nothing to do" error.
-- README restructured around a hero screenshot, quick start, "Why tcode" and a
-  docs table; `docs/getting-started.md` and `docs/tui.md` match the new install
-  and TUI startup behavior.
 
 ## 0.1.0
 
 ### Added
 
+- Windows one-line installer (`scripts/install.ps1`), linked from the README.
+- GitHub issue templates and a pull request template.
 - **Initial workspace**: core agent loop, streaming providers, tools, session log, TUI, host, subagents, approval rules/reviewer, task/multi-agent benchmarks.
-- **MCP discovery and management**: MCP servers load automatically from the user config `$XDG_CONFIG_HOME/tcode/mcp.json`, the project `.mcp.json` (trust-gated) and `--mcp-config`; `/mcp` lists servers, trust/OAuth status and tools, `/mcp <name>` shows one server, `/mcp reconnect [name]` reconnects connected servers and `/mcp trust <path>` pins a config file. MCP `image` content blocks (and embedded image resources) are normalized into attachments for vision models.
+- **MCP discovery and management**: MCP servers load automatically from the user config `$XDG_CONFIG_HOME/tilde/mcp.json`, the project `.mcp.json` (trust-gated) and `--mcp-config`; `/mcp` lists servers, trust/OAuth status and tools, `/mcp <name>` shows one server, `/mcp reconnect [name]` reconnects connected servers and `/mcp trust <path>` pins a config file. MCP `image` content blocks (and embedded image resources) are normalized into attachments for vision models.
 - **Mid-run model and variant switching**: `/models`, `/variant`, `/thinking on|off` and `Alt+T` work while a run is active; same-provider changes apply on the next provider request of the active run, while cross-provider switching still waits for idle.
 - **Live tool output**: running `bash` cards stream the last lines of output to the TUI tail while the command runs; the model still receives only the final budgeted result. Long-running commands are guided toward `background: true` and job `wait`/`tail` instead of `nohup`/`sleep` polling.
 - **Themes**: `/theme` (and `theme` config) selects `auto`, `dark`, `light` or `contrast` palettes for chrome, markdown, diffs and syntax highlighting; `auto` follows `COLORFGBG` with a dark fallback.
@@ -45,7 +32,7 @@ semantic versioning for tagged releases.
 - **Turn-based workspace checkpoints**: every user turn captures a content-addressed workspace checkpoint (gitignore-respecting, excluding `.git`/`.hg`/`.svn`) alongside `write`/`edit` pre-images. `/undo` and `/retry` now revert bash side effects too: modified files are restored, deleted files and symlinks recreated, new files and empty directories removed, and ignored files still fall back to write/edit pre-images. Snapshots and content objects are owner-only, survive restart and fork copies, and fall back to write/edit-only when the workspace exceeds the checkpoint limits (8,000 entries, 128 MiB total, 16 MiB per file).
 - **Hooks**: `[hooks]` lifecycle commands for `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, and `run_end` with JSON stdin, exit-code-2 / JSON deny decisions, timeouts, and project-hook trust gating.
 - **Skills and customization**: `SKILL.md` discovery and `skill` tool, custom slash commands (`commands/*.md` with `$ARGUMENTS`), and custom subagent profiles (`agents/*.md`) with per-profile tool allowlists and model defaults.
-- **Runtime plan mode**: `ApprovalMode::Plan`, `plan` tool writing `.tcode/plans/plan.md`, approval via `/plan approve`, discard/off controls, and headless `--plan` support.
+- **Runtime plan mode**: `ApprovalMode::Plan`, `plan` tool writing `.tilde/plans/plan.md`, approval via `/plan approve`, discard/off controls, and headless `--plan` support.
 - **Yolo mode**: `yolo` is a cycle mode that allows every tool call without prompting while deny rules and catastrophic commands still block; `--yes` starts in it.
 - **Sandbox and trust**: bash sandbox network denied by default (`--sandbox-network` to opt in), MCP config hash pinning (`mcp trust` / `--trust-mcp`), MCP stdio servers launched under the sandbox when enabled, and a Windows Job Object sandbox helper.
 - **LSP diagnostics**: opt-in `[lsp.<name>]` servers, lightweight one-shot LSP client, post-edit diagnostics on `write`/`edit`, and a `diagnostics` tool.
@@ -55,11 +42,16 @@ semantic versioning for tagged releases.
 
 ### Changed
 
+- Bare `tilde` in an interactive terminal opens the TUI; piped invocations
+  still print the explicit "nothing to do" error.
+- README restructured around a hero screenshot, quick start, "Why tilde" and a
+  docs table; `docs/getting-started.md` and `docs/tui.md` match the new install
+  and TUI startup behavior.
 - **Rule enforcement in every mode**: deny and ask rules now apply to headless `--yes`/`--auto` runs through a shared rule guard; a headless ask rule denies because there is no prompt. Previously `--yes` used `ApprovalPolicy::AllowAll`, which bypassed the rule store entirely, so `--deny 'Write(*)'` still wrote the file.
 - **Session recovery**: a complete but unparseable session line (corrupt JSON, a non-UTF-8 line, or an unknown record type from a newer release) is skipped instead of truncating the log at that offset; the raw bytes are saved to `<session>.corrupt.jsonl`. Only an unterminated final line is a torn tail and gets the `.jsonl.bak` treatment.
 - **Sidecar writes**: metadata updates mark the sidecar stale and flush on the next `sync()` or structural switch instead of rewriting the whole index on every todo/usage/title update.
 - **Bash catastrophic guard**: launchers (`sudo`, `env`, `nohup`, `timeout`, `nice`, ...) are unwrapped before matching power/format commands, paths are lexically normalized (`//etc`, `/./etc`, `/etc/../etc`), `/home/<user>`, `/opt`, `/root`, `/srv` and `/boot` are protected, and `chmod`/`chown -R` checks every operand. `awk` joins the opaque programs that allow rules cannot match.
-- **Destructive-command reflection narrowed to what other agents gate**: a concrete path outside the workspace is no longer a reflection trigger (jcode's `classify_target` returns `Low`), project manifests (`AGENTS.md`, `package.json`, `Cargo.toml`, `build.rs`, `Makefile`, `bunfig.toml`, `.github/workflows/`) are ordinary working files instead of protected paths, a variable assigned a scratch path in the same command (`TMP=$(mktemp -d); ... > "$TMP/a.txt"`) is treated as scratch, and `git reset --hard`, `git checkout --` and `git restore` are routine operations rather than justification-gated (`git clean` stays gated). Protected paths now follow Claude Code's list: `.git`, `.cargo`, `.tcode`, `.claude`, `.vscode`, `.idea`, `.husky`, `.devcontainer`, `.yarn`, `.mvn`, `.config/git` and shell/agent config files (`.bashrc`, `.zshrc`, `.profile`, `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`, `.claude.json`). Catastrophic targets are unchanged and remain hard-blocked.
+- **Destructive-command reflection narrowed to what other agents gate**: a concrete path outside the workspace is no longer a reflection trigger (jcode's `classify_target` returns `Low`), project manifests (`AGENTS.md`, `package.json`, `Cargo.toml`, `build.rs`, `Makefile`, `bunfig.toml`, `.github/workflows/`) are ordinary working files instead of protected paths, a variable assigned a scratch path in the same command (`TMP=$(mktemp -d); ... > "$TMP/a.txt"`) is treated as scratch, and `git reset --hard`, `git checkout --` and `git restore` are routine operations rather than justification-gated (`git clean` stays gated). Protected paths now follow Claude Code's list: `.git`, `.cargo`, `.tilde`, `.claude`, `.vscode`, `.idea`, `.husky`, `.devcontainer`, `.yarn`, `.mvn`, `.config/git` and shell/agent config files (`.bashrc`, `.zshrc`, `.profile`, `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`, `.claude.json`). Catastrophic targets are unchanged and remain hard-blocked.
 - **Path rules**: `Write(src/*)` and friends now match absolute paths inside the workspace by resolving them against the session cwd.
 - **MCP**: the trust check reads the config once and parses the same verified bytes; remote HTTP endpoints require HTTPS (loopback HTTP allowed), reject embedded credentials, do not follow redirects, and cap response bodies at 8 MiB.
 - **Sandbox**: bubblewrap's path is resolved once at construction and reused; unresolvable writable roots are lexically normalized instead of added verbatim.
@@ -69,14 +61,14 @@ semantic versioning for tagged releases.
 - **Manual `/compact`** is cancellable: `Abort` stops it instead of blocking the host loop.
 - **CI**: concurrency group, `--locked` everywhere, an MSRV job, a cargo-deny job with `deny.toml`, Windows test compilation plus main-branch tests, and nightly evals fail when their secret is missing instead of silently passing.
 - **Claude thinking**: Claude 4.6 and later now receive adaptive thinking with `output_config.effort` and no `temperature`; they rejected the previous `budget_tokens` form with a 400. Older models keep the token budget.
-- **Rename**: binary, crates, environment variables (`TCODE_*`), XDG config/data/cache/state paths and the project state directory (`.tcode/`) now consistently use the `tcode` name; legacy `t-agent` paths are no longer read.
+- **Rename**: binary, crates, environment variables (`TILDE_*`), XDG config/data/cache/state paths and the project state directory (`.tilde/`) now consistently use the `tilde` name; legacy `t-agent` paths are no longer read.
 - **Session recovery**: a torn, unterminated or non-UTF-8 session tail is saved to a `.jsonl.bak` backup and truncated at the last intact record instead of silently hiding later records; opening the session surfaces a recovery notice.
 - **Auto-mode fast path**: `sed`, `xargs`, git pager options (`-O`, `--open-files-in-pager`) and `cd` outside the workspace are no longer auto-approved; sensitive paths are matched after normalizing `.`/`..`, `~` and duplicate slashes, and legacy `cat ...` grants are not auto-allowed.
 - **Tool ordering**: consecutive parallel-safe tool calls in one assistant turn still run concurrently but no longer run ahead of earlier writes or exec calls.
 - **Provider streaming**: `"error": null` no longer aborts OpenAI, Gemini or Responses streams; Responses tool deltas for unseen `item_id`s receive distinct indexes instead of merging into index 0.
 - **Credential and session privacy**: model-invoked `bash` commands, background jobs and stdio MCP servers no longer inherit built-in provider/search API key environment variables (explicit MCP `env` entries still apply); session directories, logs, sidecars, catalogs and forked blobs are created and tightened owner-only (0700/0600).
 - **Resume picker**: `/resume` no longer renders a preview pane under the session list; rows keep title, message count and age metadata and use the freed rows for more sessions.
-- **Bash destructive-target reflection**: deleting or overwriting ordinary files inside the workspace no longer requires a `justification` retry (for example `git rm levels.js` or `rm -f src/main.rs`); outside-workspace targets, the workspace root itself, and protected metadata paths (`.git`, `.tcode`, `AGENTS.md`, build manifests) still require justification, and catastrophic/credential targets remain hard-blocked.
+- **Bash destructive-target reflection**: deleting or overwriting ordinary files inside the workspace no longer requires a `justification` retry (for example `git rm levels.js` or `rm -f src/main.rs`); outside-workspace targets, the workspace root itself, and protected metadata paths (`.git`, `.tilde`, `AGENTS.md`, build manifests) still require justification, and catastrophic/credential targets remain hard-blocked.
 - **In-place undo/retry**: `/undo` and `/retry` rewind the active session leaf in the existing log instead of copying the remaining history into a sibling `*-undo-*`/`*-retry-*` session file; an explicit leaf-reset record supports undoing back to an empty history, and previous branches remain reachable in the tree.
 - **Session filenames**: `/new` opens a fresh timestamped `session-<ms>.jsonl` beside the current session, and `/fork`/`/btw`/rotation fallbacks derive their names from the base stem, so repeated switches no longer chain `-new-` suffixes past the filename limit.
 - **Markdown rendering**: streaming answers cache the rendered stable prefix and re-render only the last top-level block; code highlighting is cached per language and source, and blocks past the size/line cap keep a highlighted prefix instead of dropping all color. Highlighting uses Syntect's bundled TextMate grammars (228 syntaxes, including Rust, Python, JavaScript/JSX, TypeScript/TSX, Go, Bash, JSON, TOML, YAML, HTML, CSS, SQL, C/C++, Java, Ruby, PHP and C#) through one shared scope-to-palette mapping that colors keywords, strings, functions, types, properties, numbers, constants, attributes, operators, punctuation, labels and comments. Fenced code renders with a muted language label above a backgrounded block; the label is skipped and wrapped rows joined when copying; links carry OSC 8 hyperlink metadata across prose and table cells (clickable only on terminals that advertise support, keeping the visible `(url)` fallback); task lists use checkbox markers instead of bullets; narrow multi-column tables fall back to key/value records; footnotes, GFM alerts and smart punctuation are enabled, markdown fences holding a table are unwrapped, HTML comments are hidden, image alt text and H1/H2 underlines are rendered, and partial closing fences are trimmed while streaming.

@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tcode-core",
-    "crates/tcode-media",
-    "crates/tcode-providers",
-    "crates/tcode-tools",
-    "crates/tcode-host",
-    "crates/tcode-tui",
-    "crates/tcode-cli",
+    "crates/tilde-core",
+    "crates/tilde-media",
+    "crates/tilde-providers",
+    "crates/tilde-tools",
+    "crates/tilde-host",
+    "crates/tilde-tui",
+    "crates/tilde-cli",
 ]
 
 [workspace.package]
@@ -17,12 +17,12 @@ rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-tcode-core = { path = "crates/tcode-core" }
-tcode-media = { path = "crates/tcode-media" }
-tcode-providers = { path = "crates/tcode-providers" }
-tcode-tools = { path = "crates/tcode-tools" }
-tcode-host = { path = "crates/tcode-host" }
-tcode-tui = { path = "crates/tcode-tui" }
+tilde-core = { path = "crates/tilde-core" }
+tilde-media = { path = "crates/tilde-media" }
+tilde-providers = { path = "crates/tilde-providers" }
+tilde-tools = { path = "crates/tilde-tools" }
+tilde-host = { path = "crates/tilde-host" }
+tilde-tui = { path = "crates/tilde-tui" }
 
 async-stream = "0.3"
 async-trait = "0.1"

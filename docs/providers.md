@@ -24,7 +24,7 @@ existing multimodal lowering. `openai-responses` uses the OpenAI catalog
 ### OpenGateway
 
 Create a key at <https://opengateway.ai/api-keys>, then
-`tcode auth login opengateway` (verified against `/credits`, since `/models` is
+`tilde auth login opengateway` (verified against `/credits`, since `/models` is
 public). Model ids are `creator/model`. Each model serves only the endpoints its
 catalog entry lists, so the wire is chosen per request: `anthropic/*` prefers
 Messages, `openai/*` prefers Responses, everything else prefers Chat
@@ -44,7 +44,7 @@ Completions. Without a cached catalog the creator's preferred wire is used.
 ### FlyRouter
 
 Create a key at <https://flyrouter.ai/console/keys>, then
-`tcode auth login flyrouter` (verified against `/models`, which rejects an
+`tilde auth login flyrouter` (verified against `/models`, which rejects an
 invalid key). Model ids are the vendors' own, without a prefix. `claude-*` uses
 Messages, `gpt-*` uses Responses, everything else uses Chat Completions.
 
@@ -63,7 +63,7 @@ Messages, `gpt-*` uses Responses, everything else uses Chat Completions.
 ### Fireworks
 
 Create a Nexus key at <https://nexus.fireworks.ai/settings/api-keys>, then
-`tcode auth login fireworks` (verified against `/verifyApiKey` at the gateway
+`tilde auth login fireworks` (verified against `/verifyApiKey` at the gateway
 origin). The default model is `auto`; pass a specific id such as
 `glm-latest`, `kimi-latest`, or a pinned model id with `--model`. Full paths
 such as `accounts/fireworks/routers/auto` work too.
@@ -87,7 +87,7 @@ such as `accounts/fireworks/routers/auto` work too.
 ### OpenCode
 
 In the [Console](https://opencode.ai/console), open **API keys** in the account
-menu and create a key ("Models only" is enough), then `tcode auth login opencode`
+menu and create a key ("Models only" is enough), then `tilde auth login opencode`
 (verified against `/v1/models`, which rejects an invalid key). OpenCode's own
 browser sign-in is not used.
 
@@ -150,7 +150,7 @@ verifies with a cheap GET: bearer auth for OpenAI-compatible providers,
 
 The catalog is loaded at process start from, in priority order:
 
-1. Disk cache (`$XDG_CACHE_HOME/tcode/models.json`).
+1. Disk cache (`$XDG_CACHE_HOME/tilde/models.json`).
 2. Bundled DeepSeek snapshot.
 3. Online refresh: models.dev v2 `index.json` + provider shards
    (`deepseek`, `openai`, `anthropic`, `google` → local `gemini`) and
@@ -161,8 +161,8 @@ Shards are verified against the index size and SHA-256 prefix. Conditional
 requests use `ETag`/`If-None-Match`; transient failures retry. The merged
 catalog is cached atomically and can be overridden by local JSON files:
 
-- `$XDG_CONFIG_HOME/tcode/models.json`
-- `.tcode/models.json`
+- `$XDG_CONFIG_HOME/tilde/models.json`
+- `.tilde/models.json`
 - `--model-catalog-file FILE`
 
 An override entry can add or patch a model, or disable one with
@@ -173,8 +173,8 @@ CLI controls: `--list-models` refreshes unless offline, `--offline`,
 `/models refresh`, `/doctor`, `/usage`. Catalog source, age, staleness, cache
 path, override files and warnings are surfaced in `/doctor`.
 
-Environment: `TCODE_OFFLINE=1`, `TCODE_MODEL_CATALOG_URL`,
-`TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`.
+Environment: `TILDE_OFFLINE=1`, `TILDE_MODEL_CATALOG_URL`,
+`TILDE_MODEL_CATALOG_TTL_SECS`, `TILDE_MODEL_CATALOG_CACHE`.
 
 ## Capability checks
 
@@ -222,18 +222,18 @@ check, and `--max-cost-usd`.
 Provider credentials can be stored once instead of exported in every shell:
 
 ```bash
-tcode auth login deepseek          # opens the key page, hidden paste, verifies, saves
-tcode auth login openai --with-api-key < key.txt   # stdin, no prompt
-tcode auth login openrouter --no-browser --no-verify
-tcode auth status                  # or --json; never prints the full key
-tcode auth logout deepseek         # or --all
+tilde auth login deepseek          # opens the key page, hidden paste, verifies, saves
+tilde auth login openai --with-api-key < key.txt   # stdin, no prompt
+tilde auth login openrouter --no-browser --no-verify
+tilde auth status                  # or --json; never prints the full key
+tilde auth logout deepseek         # or --all
 ```
 
 A non-empty environment variable still wins over the stored key. The credential
-backend is selected by `--auth-store`, `TCODE_AUTH_STORE`, or `auth_store` in
+backend is selected by `--auth-store`, `TILDE_AUTH_STORE`, or `auth_store` in
 config: `auto` (default) uses the OS keyring when available and falls back to
-`$XDG_CONFIG_HOME/tcode/auth.json` (falling back to
-`~/.config/tcode/auth.json`, mode 0600); `file` uses `auth.json` only;
+`$XDG_CONFIG_HOME/tilde/auth.json` (falling back to
+`~/.config/tilde/auth.json`, mode 0600); `file` uses `auth.json` only;
 `keyring` requires the OS store (macOS Keychain, Linux `secret-tool`) and fails
 closed if unavailable; `ephemeral` keeps keys in memory for the process only.
 Legacy v1 `auth.json` files migrate on read. Multiple accounts per provider can
@@ -250,17 +250,17 @@ takes effect on the next turn.
 The online model catalog is fetched with conditional requests (`ETag`/304),
 retries transient failures, verifies each models.dev shard's size and SHA-256
 prefix, and caches the merged result under
-`$XDG_CACHE_HOME/tcode/models.json` (fallback `~/.cache/tcode/models.json`).
+`$XDG_CACHE_HOME/tilde/models.json` (fallback `~/.cache/tilde/models.json`).
 Several providers are merged into one cache; a failed or missing provider keeps
 the previous/bundled models. Refresh runs in the background on TUI startup when
 the cache is stale, on `/models refresh`, and on `--list-models` unless
-`--offline`/`TCODE_OFFLINE=1`/`catalog.offline` is set. Public lists
+`--offline`/`TILDE_OFFLINE=1`/`catalog.offline` is set. Public lists
 (OpenRouter, OpenGateway, FlyRouter, OpenCode) are fetched without API keys;
 Fireworks' account-scoped serverless list is the exception and sends its key
 only to `api.fireworks.ai` when the provider is active or a Fireworks
 credential is configured. Override files add, patch or disable models
 (`disabled: true`) and can live at
-`$XDG_CONFIG_HOME/tcode/models.json`, `.tcode/models.json` in the project, or
+`$XDG_CONFIG_HOME/tilde/models.json`, `.tilde/models.json` in the project, or
 be passed with `--model-catalog-file`:
 
 ```json
@@ -283,9 +283,9 @@ be passed with `--model-catalog-file`:
 }
 ```
 
-Environment overrides: `TCODE_MODEL_CATALOG_URL`,
-`TCODE_MODEL_CATALOG_TTL_SECS`, `TCODE_MODEL_CATALOG_CACHE`,
-`TCODE_OFFLINE`. CLI flags: `--model-catalog-url`, `--model-catalog-file`,
+Environment overrides: `TILDE_MODEL_CATALOG_URL`,
+`TILDE_MODEL_CATALOG_TTL_SECS`, `TILDE_MODEL_CATALOG_CACHE`,
+`TILDE_OFFLINE`. CLI flags: `--model-catalog-url`, `--model-catalog-file`,
 `--offline`, `--auth-store`. When `--max-tokens` is omitted, each request uses
 the catalog's output limit clamped to the remaining context window (models
 outside the catalog keep the provider default). `/doctor` reports the catalog

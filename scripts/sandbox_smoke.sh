@@ -2,15 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=${1:-target/debug/tcode}
+BIN=${1:-target/debug/tilde}
 if [[ ! -x "$BIN" ]]; then
-  cargo build -p tcode
+  cargo build -p tilde
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
-OUTSIDE="${HOME:-/tmp}/.tcode-sandbox-smoke-$$"
+OUTSIDE="${HOME:-/tmp}/.tilde-sandbox-smoke-$$"
 TMP=$(mktemp -d)
 FIX=$(mktemp)
-SESSION="tcode-sandbox-$$"
+SESSION="tilde-sandbox-$$"
 cleanup() {
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   rm -rf "$TMP" "$FIX"

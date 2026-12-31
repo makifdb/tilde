@@ -2787,147 +2787,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tcode"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "clap",
- "crossterm",
- "futures-util",
- "serde_json",
- "sha2",
- "tcode-core",
- "tcode-host",
- "tcode-media",
- "tcode-providers",
- "tcode-tools",
- "tcode-tui",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "tcode-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "blake3",
- "futures-util",
- "globset",
- "ignore",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml",
- "toml_edit",
-]
-
-[[package]]
-name = "tcode-host"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "serde_json",
- "tcode-core",
- "tcode-providers",
- "tcode-tools",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "tcode-media"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "image",
- "tcode-core",
-]
-
-[[package]]
-name = "tcode-providers"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tcode-core",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
-name = "tcode-tools"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "blake3",
- "futures-util",
- "globset",
- "ignore",
- "landlock",
- "libc",
- "portable-pty",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tcode-core",
- "tcode-media",
- "tcode-providers",
- "tempfile",
- "tokio",
- "tokio-util",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "url",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "tcode-tui"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "crossterm",
- "futures-util",
- "ignore",
- "pulldown-cmark",
- "ratatui",
- "serde_json",
- "syntect",
- "tcode-core",
- "tcode-host",
- "tcode-media",
- "tcode-providers",
- "tcode-tools",
- "tokio",
- "tokio-util",
- "two-face",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3078,6 +2937,147 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tilde"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "crossterm",
+ "futures-util",
+ "serde_json",
+ "sha2",
+ "tilde-core",
+ "tilde-host",
+ "tilde-media",
+ "tilde-providers",
+ "tilde-tools",
+ "tilde-tui",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "tilde-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "futures-util",
+ "globset",
+ "ignore",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
+name = "tilde-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "serde_json",
+ "tilde-core",
+ "tilde-providers",
+ "tilde-tools",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "tilde-media"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "image",
+ "tilde-core",
+]
+
+[[package]]
+name = "tilde-providers"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tilde-core",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "tilde-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "futures-util",
+ "globset",
+ "ignore",
+ "landlock",
+ "libc",
+ "portable-pty",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
+ "tilde-core",
+ "tilde-media",
+ "tilde-providers",
+ "tokio",
+ "tokio-util",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "tilde-tui"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "crossterm",
+ "futures-util",
+ "ignore",
+ "pulldown-cmark",
+ "ratatui",
+ "serde_json",
+ "syntect",
+ "tilde-core",
+ "tilde-host",
+ "tilde-media",
+ "tilde-providers",
+ "tilde-tools",
+ "tokio",
+ "tokio-util",
+ "two-face",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
