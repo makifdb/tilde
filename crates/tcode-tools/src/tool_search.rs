@@ -68,7 +68,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the full tool catalog, including lazy MCP tools. Call this before using a tool that is not currently listed; matching tools are exposed on the next turn."
+        "Search the full tool catalog, including lazy MCP tools. Call this before using a tool that is not currently listed; matching tools are exposed immediately for the rest of this turn and later turns."
     }
 
     fn schema(&self) -> Value {
@@ -120,7 +120,7 @@ impl Tool for ToolSearchTool {
         for (_, spec) in matches.iter().take(MAX_MATCHES) {
             content.push_str(&format!("- {}: {}\n", spec.name, spec.description));
         }
-        content.push_str("\nThese tools are now available; call one on your next turn.");
+        content.push_str("\nThese tools are now available; call one in this turn or a later turn.");
         Ok(ToolOutput::new(content, format!("tools: {}", activate.len())).with_activate(activate))
     }
 }

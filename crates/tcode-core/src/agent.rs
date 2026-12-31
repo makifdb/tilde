@@ -124,6 +124,8 @@ pub struct Agent {
     /// Live `interrupt_on_steer` switch shared with the host so toggling the
     /// setting affects an already-running turn.
     interrupt_on_steer: Arc<AtomicBool>,
+    /// Live model/variant changes requested during an active run.
+    pending_model_change: Arc<Mutex<PendingModelChange>>,
     budget_warned: bool,
     last_undo_restored: usize,
     last_undo_errors: Vec<String>,
@@ -227,6 +229,33 @@ struct StreamedTurn {
     steer_interrupt: bool,
 }
 
+/// Model/variant changes requested while a run is active. The host writes to
+/// the shared cell; the agent applies it at the next turn boundary, before
+/// the next provider request.
+#[derive(Debug, Default)]
+pub struct PendingModelChange {
+    model: Option<String>,
+    reasoning_effort: Option<Option<String>>,
+}
+
+impl PendingModelChange {
+    pub fn set_model(&mut self, model: String) {
+        self.model = Some(model);
+    }
+
+    pub fn set_effort(&mut self, effort: Option<String>) {
+        self.reasoning_effort = Some(effort);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.reasoning_effort.is_none()
+    }
+
+    pub fn take(&mut self) -> (Option<String>, Option<Option<String>>) {
+        (self.model.take(), self.reasoning_effort.take())
+    }
+}
+
 impl Agent {
     pub fn new(
         provider: Arc<dyn Provider>,
@@ -248,6 +277,7 @@ impl Agent {
             .filter(|spec| active_tools.contains(&spec.name))
             .collect();
         let interrupt_on_steer = Arc::new(AtomicBool::new(config.interrupt_on_steer));
+        let pending_model_change = Arc::new(Mutex::new(PendingModelChange::default()));
         Self {
             provider,
             config,
@@ -262,6 +292,7 @@ impl Agent {
             session: None,
             steering: Arc::new(Mutex::new(VecDeque::new())),
             interrupt_on_steer,
+            pending_model_change,
             budget_warned: false,
             last_undo_restored: 0,
             last_undo_errors: Vec::new(),
@@ -999,6 +1030,29 @@ impl Agent {
         Arc::clone(&self.interrupt_on_steer)
     }
 
+    /// Shared cell for model/variant changes while a run holds `&mut Agent`.
+    pub fn pending_model_change_handle(&self) -> Arc<Mutex<PendingModelChange>> {
+        Arc::clone(&self.pending_model_change)
+    }
+
+    /// Applies a model/variant change requested during the active run. Called
+    /// at the top of every turn, so the next provider request uses it.
+    fn apply_pending_model_change(&mut self) {
+        let (model, effort) = {
+            let mut pending = self
+                .pending_model_change
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.take()
+        };
+        if let Some(model) = model {
+            self.set_model(model);
+        }
+        if let Some(effort) = effort {
+            self.set_reasoning_effort(effort);
+        }
+    }
+
     /// How many times this agent has rewritten its in-memory transcript with a
     /// compaction checkpoint. Side forks use this to decide whether their
     /// session log still contains the raw appended turns.
@@ -1260,6 +1314,13 @@ impl Agent {
         } else {
             configured_turns
         };
+        let soft_budget = self.config.soft_turn_budget;
+        let soft_stop = if soft_budget == 0 {
+            0
+        } else {
+            soft_budget.saturating_add(soft_budget / 2).max(soft_budget)
+        };
+        let mut soft_budget_notified = false;
         for turn in 1..=max_turns {
             if cancel.is_cancelled() {
                 self.finish(RunEnd::Aborted);
@@ -1268,6 +1329,7 @@ impl Agent {
             if self.check_budget(budget_started) {
                 return Ok(RunEnd::Budget);
             }
+            self.apply_pending_model_change();
             self.refresh_project_context();
             if !self.compact_if_due(&cancel).await {
                 // A cancelled run is aborted; a failed compaction (summary
@@ -1285,10 +1347,30 @@ impl Agent {
             self.inject_goal_context_if_pending();
             self.emit(AgentEvent::TurnStarted { turn });
             self.drain_steering();
-            let last_turn = configured_turns > 0 && turn == max_turns;
-            if last_turn {
+            let soft_last_turn = soft_stop > 0 && turn >= soft_stop;
+            let last_turn = (configured_turns > 0 && turn == max_turns) || soft_last_turn;
+            if soft_budget > 0 && turn > soft_budget && !soft_budget_notified && !soft_last_turn {
+                soft_budget_notified = true;
                 self.emit(AgentEvent::Notice {
-                    message: "turn limit reached: final text-only summary turn".to_string(),
+                    message: format!(
+                        "soft turn budget reached: {turn} of {soft_budget} turns; asking the model to wrap up"
+                    ),
+                });
+                self.append(Message::synthetic_user(
+                    MessageKind::TurnLimit,
+                    Arc::from(format!(
+                        "Soft turn budget reached ({turn} of {soft_budget} turns). Finish the task with the work already done, summarize the outcome and clearly state anything left unfinished; avoid starting new investigations."
+                    )),
+                ));
+            }
+            if last_turn {
+                let message = if soft_last_turn && !(configured_turns > 0 && turn == max_turns) {
+                    "turn budget reached: final text-only summary turn"
+                } else {
+                    "turn limit reached: final text-only summary turn"
+                };
+                self.emit(AgentEvent::Notice {
+                    message: message.to_string(),
                 });
                 self.append(Message::synthetic_user(
                     MessageKind::TurnLimit,

@@ -250,7 +250,7 @@ pub(crate) fn btw_tail_parts(
         None => {
             let reasoning = if show_reasoning && !modal.live_reasoning.is_empty() {
                 let prose_style = Style::default()
-                    .fg(theme::MUTED)
+                    .fg(theme::muted_color())
                     .add_modifier(Modifier::ITALIC);
                 let prefix_width = UnicodeWidthStr::width("∴ ");
                 let inner = width.saturating_sub(prefix_width).max(1);
@@ -373,9 +373,12 @@ pub(crate) fn render_btw_modal(
         modal_height,
     );
     frame.render_widget(Clear, rect);
-    frame
-        .buffer_mut()
-        .set_style(rect, Style::default().fg(BTW_SURFACE_FG).bg(BTW_SURFACE_BG));
+    frame.buffer_mut().set_style(
+        rect,
+        Style::default()
+            .fg(theme::overlay_fg())
+            .bg(theme::overlay_bg()),
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -425,6 +428,7 @@ pub(crate) fn render_btw_modal(
         show_reasoning,
         edit_diff_style,
         hyperlinks,
+        theme_generation: theme::generation(),
     };
     let tail = btw_tail_parts(
         modal,
@@ -498,9 +502,9 @@ pub(crate) fn render_btw_modal(
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(if modal.phase == BtwPhase::Compose {
-                theme::ACCENT
+                theme::accent_color()
             } else {
-                theme::SUBTLE
+                theme::subtle_color()
             }))
             .title(if modal.started {
                 " follow-up question "
@@ -983,6 +987,12 @@ impl App {
                 modal
                     .tools
                     .push(tool_entry_from_started(call_id, name, preview));
+            }
+            AgentEvent::ToolProgress { call_id, chunk } => {
+                let call_id = call_id.to_string();
+                if let Some(tool) = modal.tools.iter_mut().find(|tool| tool.id == call_id) {
+                    tool.output.get_or_insert_with(String::new).push_str(&chunk);
+                }
             }
             AgentEvent::ToolOutput { call_id, content } => {
                 let call_id = call_id.to_string();

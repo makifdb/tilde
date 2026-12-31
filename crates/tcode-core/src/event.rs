@@ -59,6 +59,12 @@ pub enum AgentEvent {
         call_id: Arc<str>,
         content: String,
     },
+    /// Best-effort live output from a running tool, for the UI only. The model
+    /// receives the final `ToolOutput` content when the call completes.
+    ToolProgress {
+        call_id: Arc<str>,
+        chunk: String,
+    },
     ToolFinished {
         call_id: Arc<str>,
         ok: bool,

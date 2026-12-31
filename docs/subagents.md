@@ -43,9 +43,15 @@ cap.
 
 ## Turn limits, resume and persistence
 
-There is no default turn cap. `max_turns` is optional; when set, the final
+There is no default hard turn cap. `max_turns` is optional; when set, the final
 allowed turn disables tools and asks the child for a text-only summary (like
 OpenCode's final step), then marks the result `partial` instead of failing.
+Children also have a soft turn budget (`turn_budget`, default 200 requests): at
+the budget the child gets a wrap-up instruction, and at 1.5× the budget it is
+forced into a final text-only summary turn and returns a partial result. Set
+`turn_budget: 0` to disable the soft budget, or override it per call/profile.
+Profiles (`agents/*.md`) accept optional `max_turns` and `turn_budget`
+frontmatter fields; per-call `max_turns` and `turn_budget` win.
 Partial and completed runs keep their full child transcript and can be resumed
 by calling `task`/`worker` again with `resume: <task_id>` plus the follow-up
 `prompt`; the resumed run continues under the same task id with all previous

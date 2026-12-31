@@ -123,14 +123,8 @@ use terminal::*;
 pub use terminal::{restore_terminal, set_panic_hook};
 use tool_view::*;
 use transcript::*;
-const USER_BG: Color = theme::USER_BG;
 /// Section index of the live cell stream inside the transcript sequence.
 const LIVE_STREAM: usize = 2;
-/// Opaque elevated surface of the `/btw` modal itself.
-const BTW_SURFACE_BG: Color = theme::OVERLAY_BG;
-/// Explicit modal foreground so body text stays readable on the fixed dark
-/// surface regardless of the terminal's light/dark default foreground.
-const BTW_SURFACE_FG: Color = theme::OVERLAY_FG;
 const COMPOSER_MAX_LINES: usize = 6;
 /// Display columns taken by the composer prompt marker (`› `).
 const COMPOSER_PREFIX_WIDTH: usize = 2;
@@ -195,6 +189,10 @@ pub struct TuiConfig {
     pub catalog: Option<CatalogOptions>,
     /// Recently selected `provider/model` entries, newest first.
     pub recent_models: Vec<String>,
+    /// Live MCP server state for `/mcp`; `None` in unit tests.
+    pub mcp: Option<std::sync::Arc<tcode_tools::mcp::McpRuntime>>,
+    /// Saved TUI theme: auto | dark | light | contrast.
+    pub theme: String,
 }
 
 #[derive(Clone)]
@@ -299,7 +297,7 @@ impl StoredLine {
 
     fn dim(mut self) -> Self {
         for span in &mut self.spans {
-            span.style = span.style.fg(theme::MUTED);
+            span.style = span.style.fg(theme::muted_color());
         }
         self
     }
@@ -590,6 +588,9 @@ struct App {
     expanded_tools: bool,
     tool_verbosity: ToolVerbosity,
     tool_entries: Vec<ToolEntry>,
+    mcp: Option<std::sync::Arc<tcode_tools::mcp::McpRuntime>>,
+    mcp_reconnect_request: Option<Option<String>>,
+    theme_choice: &'static str,
     tool_usage: BTreeMap<String, ToolUsageStat>,
     last_committed_blank: Option<bool>,
     last_assistant_text: String,
@@ -814,6 +815,7 @@ pub async fn run_tui(
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffOutcome>();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
     let (sessions_tx, mut sessions_rx) = mpsc::unbounded_channel::<Vec<PaletteItem>>();
+    let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Result<String, String>>();
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
         initial_catalog.filter(|options| catalog_refresh_needed(options, &app.catalog_snapshot))
@@ -947,6 +949,13 @@ pub async fn run_tui(
                 app.on_session_palette_items(items);
                 app.commit_pending();
             }
+            Some(result) = mcp_rx.recv() => {
+                match result {
+                    Ok(message) => app.push_local(&message),
+                    Err(error) => app.push_local(&format!("mcp reconnect failed: {error}")),
+                }
+                app.commit_pending();
+            }
             _ = ticker.tick() => {
                 app.expire_toast();
                 app.expire_typing_guard();
@@ -963,6 +972,18 @@ pub async fn run_tui(
                     tokio::task::spawn_blocking(move || {
                         let _ = files_tx.send(workspace_files());
                     });
+                }
+                if let Some(target) = app.mcp_reconnect_request.take() {
+                    match app.mcp.clone() {
+                        Some(runtime) => {
+                            let mcp_tx = mcp_tx.clone();
+                            tokio::spawn(async move {
+                                let result = runtime.reconnect(target.as_deref()).await;
+                                let _ = mcp_tx.send(result);
+                            });
+                        }
+                        None => app.push_local("MCP is unavailable in this session"),
+                    }
                 }
                 if app.dirty {
                     app.draw(&mut terminal).map_err(|error| error.to_string())?;
@@ -982,6 +1003,8 @@ pub async fn run_tui(
 
 impl App {
     fn new(handle: AgentHandle, config: TuiConfig) -> Self {
+        let theme_choice = theme::parse_theme_name(&config.theme).unwrap_or("auto");
+        theme::set_theme(theme_choice);
         let provider_endpoints = config
             .auth
             .as_ref()
@@ -1089,6 +1112,9 @@ impl App {
             expanded_tools: false,
             tool_verbosity: ToolVerbosity::Quiet,
             tool_entries: Vec::new(),
+            mcp: config.mcp,
+            mcp_reconnect_request: None,
+            theme_choice,
             tool_usage: BTreeMap::new(),
             last_committed_blank: None,
             last_assistant_text: String::new(),

@@ -150,6 +150,8 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
             helper: api_key_helper,
         };
         let config = TuiConfig {
+            mcp: Some(setup.mcp.clone()),
+            theme: loaded_config.theme().to_string(),
             model: setup.config.model.clone(),
             variant: setup.config.reasoning_effort.clone(),
             thinking_variant: setup.last_thinking_variant.clone(),

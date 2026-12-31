@@ -342,6 +342,24 @@ impl App {
             } => {
                 self.tool_entries
                     .push(tool_entry_from_started(call_id, name, preview));
+                self.live_revision = self.live_revision.wrapping_add(1);
+                self.dirty = true;
+            }
+            AgentEvent::ToolProgress { call_id, chunk } => {
+                let id = call_id.to_string();
+                if let Some(tool) = self.tool_entries.iter_mut().find(|tool| tool.id == id) {
+                    let output = tool.output.get_or_insert_with(String::new);
+                    output.push_str(&chunk);
+                    const LIVE_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+                    if output.len() > LIVE_OUTPUT_MAX_BYTES {
+                        let mut cut = output.len() - LIVE_OUTPUT_MAX_BYTES;
+                        while cut < output.len() && !output.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        output.drain(..cut);
+                    }
+                }
+                self.live_revision = self.live_revision.wrapping_add(1);
                 self.dirty = true;
             }
             AgentEvent::ToolOutput { call_id, content } => {
@@ -1504,6 +1522,7 @@ impl App {
             attachment_modalities.iter().copied().find(|modality| {
                 tcode_core::supports_modality(&self.provider, &self.model, *modality) == Some(false)
             });
+        self.live_revision = self.live_revision.wrapping_add(1);
         if self.tool_entries.iter().all(|tool| tool.result.is_some()) {
             self.flush_tool_entries(false);
         }

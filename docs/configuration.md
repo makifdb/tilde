@@ -8,6 +8,7 @@
 - Project prompt files: `<cwd>/.tcode/SYSTEM.md` and `APPEND_SYSTEM.md`.
 - Credential store: OS keyring (`auto`), or `$XDG_CONFIG_HOME/tcode/auth.json` (0600, version 2 with labeled accounts; v1 files migrate on read).
 - Model catalog cache: `$XDG_CACHE_HOME/tcode/models.json`.
+- User MCP config: `$XDG_CONFIG_HOME/tcode/mcp.json` (project MCP servers live in `.mcp.json`).
 - MCP trust pins: `$XDG_CONFIG_HOME/tcode/mcp-trust.json`.
 - MCP OAuth tokens: `$XDG_CONFIG_HOME/tcode/oauth.json` (0600).
 - Logs: `$XDG_STATE_HOME/tcode/tcode.log` or `~/.local/state/tcode/tcode.log` (only when `--verbose`/`--log-level` is set).
@@ -45,6 +46,7 @@ interrupt_on_steer = false   # cut an in-flight model stream when a steer arrive
 notify = true                # terminal notification when a response finishes
 max_goal_token_budget = 200000  # optional cap for /goal budget
 edit_diff_style = "default"  # default | gutter | dual | inline | side_by_side | gutter_inline
+theme = "auto"               # auto | dark | light | contrast (TUI palette)
 auth_store = "auto"          # auto | file | keyring | ephemeral
 api_key_helper = "op read op://dev/deepseek-key"
 trust_project_hooks = false

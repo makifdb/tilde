@@ -7,7 +7,9 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tcode_core::{Tool, ToolContext, ToolError, ToolOutput, ToolReview, ToolTier, ToolUi};
+use tcode_core::{
+    Tool, ToolContext, ToolError, ToolOutput, ToolProgress, ToolReview, ToolTier, ToolUi,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -86,6 +88,7 @@ impl Tool for BashTool {
                 "Prefer edit/write for source changes so diffs are reviewable and tracked.",
                 "A destructive command may be refused until re-issued with a `justification` field naming the user request it serves; catastrophic commands cannot be unlocked.",
                 "Prefer foreground commands. A foreground command that exceeds timeout_ms continues as a background job; use job action tail or wait to read its progress, and job action cancel to stop it. Do not rerun a promoted command; use job wait instead of sleep loops.",
+                "For long-running servers, watchers or batch jobs, use `background: true` and wait with the job tool. Do not start a command with `nohup` or a trailing `&` in the foreground and poll it with `sleep`; that untracked process cannot be waited on or cancelled through the job tool.",
             ]
         } else {
             &[
@@ -152,6 +155,28 @@ impl Tool for BashTool {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
+        self.execute_inner(ctx, args, cancel, None).await
+    }
+
+    async fn execute_with_progress(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+        cancel: CancellationToken,
+        progress: Option<ToolProgress>,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute_inner(ctx, args, cancel, progress).await
+    }
+}
+
+impl BashTool {
+    async fn execute_inner(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+        cancel: CancellationToken,
+        progress: Option<ToolProgress>,
+    ) -> Result<ToolOutput, ToolError> {
         let args: BashArgs = parse_args(args)?;
         if args.command.trim().is_empty() {
             return Err(ToolError::Message("command must not be empty".to_string()));
@@ -185,6 +210,7 @@ impl Tool for BashTool {
             activity_tx.clone(),
             None,
             Some(combined_capture.clone()),
+            progress.clone(),
         ));
         let mut stderr_task = tokio::spawn(read_pipe(
             stderr,
@@ -192,6 +218,7 @@ impl Tool for BashTool {
             activity_tx,
             None,
             Some(combined_capture.clone()),
+            progress,
         ));
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -339,9 +366,7 @@ impl Tool for BashTool {
             &lossy(&stderr),
         ))
     }
-}
 
-impl BashTool {
     fn start_background(&self, ctx: &ToolContext, command: &str) -> Result<ToolOutput, ToolError> {
         let Some(jobs) = &self.jobs else {
             return Err(ToolError::Message(
@@ -1008,12 +1033,14 @@ async fn run_shell_foreground_inner(
         activity_tx.clone(),
         stdout_stream,
         None,
+        None,
     ));
     let mut stderr_task = tokio::spawn(read_pipe(
         stderr_pipe,
         stderr_capture.clone(),
         activity_tx,
         stderr_stream,
+        None,
         None,
     ));
 
@@ -1142,6 +1169,7 @@ async fn read_pipe(
         tokio::sync::mpsc::UnboundedSender<ShellChunk>,
     )>,
     combined: Option<Arc<Mutex<BoundedCapture>>>,
+    progress: Option<ToolProgress>,
 ) {
     let mut buffer = [0u8; 8192];
     let mut normalizer = StreamNormalizer::new();
@@ -1157,30 +1185,40 @@ async fn read_pipe(
                         capture.push(&buffer[..read]);
                     }
                 }
-                if let Some((kind, tx)) = &stream {
+                if stream.is_some() || progress.is_some() {
                     let mut text = String::new();
                     normalizer.push(&buffer[..read], false, &mut text);
                     if !text.is_empty() {
-                        let _ = tx.send(ShellChunk {
-                            stream: *kind,
-                            text,
-                            preview: false,
-                        });
+                        if let Some((kind, tx)) = &stream {
+                            let _ = tx.send(ShellChunk {
+                                stream: *kind,
+                                text: text.clone(),
+                                preview: false,
+                            });
+                        }
+                        if let Some(progress) = &progress {
+                            progress(&text);
+                        }
                     }
                 }
                 let _ = activity.try_send(());
             }
         }
     }
-    if let Some((kind, tx)) = &stream {
+    if stream.is_some() || progress.is_some() {
         let mut text = String::new();
         normalizer.push(&[], true, &mut text);
         if !text.is_empty() {
-            let _ = tx.send(ShellChunk {
-                stream: *kind,
-                text,
-                preview: false,
-            });
+            if let Some((kind, tx)) = &stream {
+                let _ = tx.send(ShellChunk {
+                    stream: *kind,
+                    text: text.clone(),
+                    preview: false,
+                });
+            }
+            if let Some(progress) = &progress {
+                progress(&text);
+            }
         }
     }
 }
@@ -1843,6 +1881,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(blocked.starts_with("blocked:"), "{blocked}");
+    }
+
+    #[tokio::test]
+    async fn foreground_command_streams_live_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        let chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&chunks);
+        let progress: ToolProgress = Arc::new(move |chunk: &str| {
+            sink.lock().unwrap().push(chunk.to_string());
+        });
+        let out = BashTool::new(None)
+            .execute_with_progress(
+                &ctx,
+                json!({"command": "printf 'live-one\\n'; sleep 0.25; printf 'live-two\\n'"}),
+                CancellationToken::new(),
+                Some(progress),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("live-one"), "{}", out.content);
+        let joined = chunks.lock().unwrap().join("");
+        assert!(joined.contains("live-one"), "{joined}");
+        assert!(joined.contains("live-two"), "{joined}");
     }
 
     #[tokio::test]

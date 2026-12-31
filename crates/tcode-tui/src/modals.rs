@@ -80,13 +80,13 @@ impl TasksModal {
 
 pub(crate) fn task_status_icon(status: SubagentStatus, spinner: &str) -> (String, Color) {
     match status {
-        SubagentStatus::Queued => ("○".to_string(), theme::MUTED),
-        SubagentStatus::Running => (spinner.to_string(), theme::ACCENT),
-        SubagentStatus::Completed => ("✓".to_string(), theme::OK),
-        SubagentStatus::Partial => ("◐".to_string(), theme::WARN),
-        SubagentStatus::Failed => ("✕".to_string(), theme::ERR),
-        SubagentStatus::Cancelled => ("–".to_string(), theme::MUTED),
-        SubagentStatus::Interrupted => ("!".to_string(), theme::WARN),
+        SubagentStatus::Queued => ("○".to_string(), theme::muted_color()),
+        SubagentStatus::Running => (spinner.to_string(), theme::accent_color()),
+        SubagentStatus::Completed => ("✓".to_string(), theme::ok_color()),
+        SubagentStatus::Partial => ("◐".to_string(), theme::warn_color()),
+        SubagentStatus::Failed => ("✕".to_string(), theme::error_color()),
+        SubagentStatus::Cancelled => ("–".to_string(), theme::muted_color()),
+        SubagentStatus::Interrupted => ("!".to_string(), theme::warn_color()),
     }
 }
 
@@ -232,9 +232,9 @@ pub(crate) fn task_detail_lines(
                 "result",
                 &result.summary,
                 Style::default().fg(if result.partial {
-                    theme::WARN
+                    theme::warn_color()
                 } else {
-                    theme::OK
+                    theme::ok_color()
                 }),
                 width,
             ));
@@ -275,9 +275,9 @@ pub(crate) fn task_detail_lines(
             "error",
             error,
             Style::default().fg(if entry.status == SubagentStatus::Interrupted {
-                theme::WARN
+                theme::warn_color()
             } else {
-                theme::ERR
+                theme::error_color()
             }),
             width,
         ));
@@ -327,9 +327,9 @@ pub(crate) fn task_detail_lines(
                             format_tool_call(name, preview)
                         };
                         let (state, state_color) = match ok {
-                            Some(true) => ("ok", theme::OK),
-                            Some(false) => ("failed", theme::ERR),
-                            None => ("running", theme::ACCENT),
+                            Some(true) => ("ok", theme::ok_color()),
+                            Some(false) => ("failed", theme::error_color()),
+                            None => ("running", theme::accent_color()),
                         };
                         let mut spans = vec![
                             Span::styled("  ● ", Style::default().fg(state_color)),
@@ -354,18 +354,18 @@ pub(crate) fn task_detail_lines(
                                 Span::styled(
                                     truncate_text(summary, width.saturating_sub(6).max(1)),
                                     Style::default().fg(if matches!(ok, Some(false)) {
-                                        theme::ERR
+                                        theme::error_color()
                                     } else {
-                                        theme::OK
+                                        theme::ok_color()
                                     }),
                                 ),
                             ]));
                         }
                         if !output.is_empty() {
                             let output_style = Style::default().fg(if matches!(ok, Some(false)) {
-                                theme::ERR
+                                theme::error_color()
                             } else {
-                                theme::MUTED
+                                theme::muted_color()
                             });
                             for raw in output.lines() {
                                 for line in
@@ -472,7 +472,7 @@ pub(crate) fn render_plan_modal(frame: &mut Frame, area: Rect, modal: &PlanModal
         } else if in_fence {
             theme::muted()
         } else if trimmed.starts_with('#') {
-            Style::default().fg(theme::ACCENT)
+            Style::default().fg(theme::accent_color())
         } else {
             theme::text()
         };
@@ -488,7 +488,7 @@ pub(crate) fn render_plan_modal(frame: &mut Frame, area: Rect, modal: &PlanModal
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Annotations:",
-            Style::default().fg(theme::ACCENT),
+            Style::default().fg(theme::accent_color()),
         )));
         for (index, comment) in modal.comments.iter().enumerate() {
             let wrapped = wrap_spans(

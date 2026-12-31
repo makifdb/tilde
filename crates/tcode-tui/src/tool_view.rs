@@ -264,6 +264,42 @@ pub(crate) fn tool_output_text_lines(
     out
 }
 
+/// Running tool card for the live tail: header plus the last few lines of
+/// streamed output (or a running placeholder when nothing arrived yet).
+pub(crate) fn tool_running_lines(
+    tool: &ToolEntry,
+    width: usize,
+    verbosity: ToolVerbosity,
+) -> Vec<StoredLine> {
+    let mut out = vec![StoredLine::spans(tool_header_spans(tool, width, None))];
+    let live = tool.output.as_deref().unwrap_or("").trim_end();
+    let max_lines = if verbosity == ToolVerbosity::Full {
+        12
+    } else {
+        5
+    };
+    let lines: Vec<&str> = live
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        out.extend(prefixed_lines(
+            "  ⎿ ",
+            "    ",
+            "running…",
+            theme::muted(),
+            width,
+        ));
+        return out;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    for (index, line) in lines[start..].iter().enumerate() {
+        let first = if index == 0 { "  ⎿ " } else { "    " };
+        out.extend(prefixed_lines(first, "    ", line, theme::muted(), width));
+    }
+    out
+}
+
 pub(crate) fn output_stored_lines(
     name: &str,
     output: &str,
@@ -358,7 +394,14 @@ pub(crate) fn cell_lines(
         TranscriptCell::User { text, attachments } => {
             user_message_lines_with_attachments(text, attachments, width)
                 .into_iter()
-                .map(|line| StoredLine::plain(line, Style::default().fg(theme::TEXT).bg(USER_BG)))
+                .map(|line| {
+                    StoredLine::plain(
+                        line,
+                        Style::default()
+                            .fg(theme::text_color())
+                            .bg(theme::user_bg()),
+                    )
+                })
                 .collect()
         }
         TranscriptCell::Notice { text, style, wrap } => notice_lines(text, *style, *wrap, width),
@@ -467,7 +510,7 @@ pub(crate) fn hard_wrap(text: &str, width: usize) -> Vec<String> {
 
 pub(crate) fn reasoning_lines(text: &str, width: usize, hyperlinks: bool) -> Vec<StoredLine> {
     let prose_style = Style::default()
-        .fg(theme::MUTED)
+        .fg(theme::muted_color())
         .add_modifier(Modifier::ITALIC);
     let prefix_width = UnicodeWidthStr::width("∴ ");
     let inner = width.saturating_sub(prefix_width).max(1);
@@ -569,9 +612,9 @@ pub(crate) fn tool_header_spans(
     stats: Option<(usize, usize)>,
 ) -> Vec<Span<'static>> {
     let (glyph, glyph_color, label_style) = match tool.result.as_ref() {
-        Some(result) if result.ok => ("✓", theme::OK, theme::accent()),
-        Some(_) => ("✕", theme::ERR, theme::error()),
-        None => ("–", theme::MUTED, theme::muted()),
+        Some(result) if result.ok => ("✓", theme::ok_color(), theme::accent()),
+        Some(_) => ("✕", theme::error_color(), theme::error()),
+        None => ("–", theme::muted_color(), theme::muted()),
     };
     let mut suffix = Vec::new();
     if let Some((added, removed)) = stats {
@@ -701,7 +744,11 @@ pub(crate) fn tool_card_lines_with_style(
         "  ⎿ ",
         "    ",
         &format!("{summary}{}", duration_suffix(result.duration_ms)),
-        Style::default().fg(if result.ok { theme::OK } else { theme::ERR }),
+        Style::default().fg(if result.ok {
+            theme::ok_color()
+        } else {
+            theme::error_color()
+        }),
         width,
     ));
 
@@ -803,7 +850,11 @@ pub(crate) fn explored_group_lines(
     out.push(StoredLine::spans(vec![
         Span::styled(
             if failed { "✕ " } else { "✓ " },
-            Style::default().fg(if failed { theme::ERR } else { theme::OK }),
+            Style::default().fg(if failed {
+                theme::error_color()
+            } else {
+                theme::ok_color()
+            }),
         ),
         Span::styled(clip_line(&header, width.saturating_sub(2)), theme::accent()),
     ]));

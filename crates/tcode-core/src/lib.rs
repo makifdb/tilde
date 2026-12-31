@@ -25,7 +25,7 @@ pub mod tool;
 pub mod util;
 pub mod workspace;
 
-pub use agent::Agent;
+pub use agent::{Agent, PendingModelChange};
 pub use approval::{
     ApprovalDecision, ApprovalOutcome, ApprovalPolicy, ApprovalRequest, Approver,
     AUTO_MODE_INSTRUCTION, PLAN_MODE_INSTRUCTION, YOLO_MODE_INSTRUCTION,
@@ -44,9 +44,9 @@ pub use catalog::{
 };
 pub use config::{
     compact_reserve_tokens, compact_threshold_tokens, critical_compact_threshold_tokens,
-    save_user_selection, AgentConfig, CatalogConfig, EditDiffStyle, FileConfig, LoadedConfig,
-    SelectionUpdate, ToggleUpdate, VariantUpdate, WebConfig, WebFetchConfig, WebSearchConfig,
-    CATALOG_DEFAULT_TTL_SECS, CATALOG_DEFAULT_URL, RECENT_MODELS_MAX,
+    save_user_selection, save_user_theme, AgentConfig, CatalogConfig, EditDiffStyle, FileConfig,
+    LoadedConfig, SelectionUpdate, ToggleUpdate, VariantUpdate, WebConfig, WebFetchConfig,
+    WebSearchConfig, CATALOG_DEFAULT_TTL_SECS, CATALOG_DEFAULT_URL, RECENT_MODELS_MAX,
 };
 pub use context::ProjectContext;
 pub use diagnostics::{diagnostics_for, format_diagnostics, Diagnostic, LspServerConfig};
@@ -104,7 +104,7 @@ pub use shell::{sed_script_writes, split_shell_segments, ShellWord};
 pub use tool::{
     coerce_tool_arguments, is_protected_path, is_protected_resolved_write, is_protected_write,
     is_sensitive_path, parse_arguments, RiskLevel, TodoItem, TodoStatus, Tool, ToolContext,
-    ToolError, ToolOutput, ToolRegistry, ToolReview, ToolSpec, ToolTier, ToolUi,
+    ToolError, ToolOutput, ToolProgress, ToolRegistry, ToolReview, ToolSpec, ToolTier, ToolUi,
     SENSITIVE_PATH_FRAGMENTS,
 };
 pub use workspace::{FileOp, FileTouch, WorkspaceActivity, WriteScope};

@@ -14,6 +14,7 @@ pub(crate) enum PaletteKind {
     Diff,
     Settings,
     EditDiffStyles,
+    Themes,
 }
 
 #[derive(Debug, Clone)]
@@ -402,7 +403,7 @@ pub(crate) fn diff_style_preview_lines(style: EditDiffStyle, width: usize) -> Ve
         return Vec::new();
     };
     let mut lines = vec![StoredLine::spans(vec![
-        Span::styled("✓ ", Style::default().fg(theme::OK)),
+        Span::styled("✓ ", Style::default().fg(theme::ok_color())),
         Span::styled("Edit(src/main.rs)", theme::accent()),
         Span::styled(" +2", theme::diff_add()),
         Span::styled(" -1", theme::diff_del()),
@@ -496,6 +497,7 @@ pub(crate) fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palett
         PaletteKind::Diff => "Enter/a accept · r revert hunk",
         PaletteKind::Settings => "Enter change",
         PaletteKind::EditDiffStyles => "Enter select",
+        PaletteKind::Themes => "Enter select",
     };
     let filter_status = if let Some(filter) = palette.session_filter.as_ref() {
         let status = if filter.done {
@@ -808,6 +810,7 @@ impl App {
                     | PaletteKind::Sessions
                     | PaletteKind::Settings
                     | PaletteKind::EditDiffStyles
+                    | PaletteKind::Themes
             )
         ) {
             return;
@@ -1066,6 +1069,12 @@ impl App {
         };
         let switched = runtime_provider != self.provider;
         if switched {
+            if self.active {
+                self.push_local(
+                    "provider switch is unavailable during an active run; pick a model from the current provider or abort with Esc",
+                );
+                return;
+            }
             if let Err(error) = self.switch_provider(&runtime_provider) {
                 self.push_local(&format!("cannot switch provider: {error}"));
                 return;
@@ -1090,13 +1099,18 @@ impl App {
         let opens_variants = self
             .catalog_model(&self.provider, &self.model)
             .is_some_and(|model| !model.effort_levels.is_empty());
+        let when = if self.active {
+            "next request"
+        } else {
+            "next turn"
+        };
         let notice = if switched {
             format!(
-                "provider set to {provider} · model set to {} (next turn)",
+                "provider set to {provider} · model set to {} ({when})",
                 self.model
             )
         } else {
-            format!("model set to {} (next turn)", self.model)
+            format!("model set to {} ({when})", self.model)
         };
         self.push_local(&notice);
         remember_recent_model(&mut self.recent_models, provider, &self.model);
@@ -1117,6 +1131,12 @@ impl App {
     pub(crate) fn switch_provider(&mut self, provider: &str) -> Result<(), String> {
         if provider == self.provider {
             return Ok(());
+        }
+        if self.active {
+            return Err(
+                "provider switching is unavailable during an active run; wait for it to finish or abort with Esc"
+                    .to_string(),
+            );
         }
         let spec = auth_spec(provider)
             .ok_or_else(|| format!("provider {provider} has no session preset"))?;
@@ -1162,10 +1182,6 @@ impl App {
     }
 
     pub(crate) fn cycle_variant(&mut self) {
-        if self.active {
-            self.push_local("abort the active run first (Esc)");
-            return;
-        }
         let Some(model) = self.catalog_model(&self.provider, &self.model) else {
             self.push_local(&format!(
                 "no variant catalog for {} / {}",
@@ -1228,10 +1244,6 @@ impl App {
     }
 
     pub(crate) fn enable_thinking(&mut self) {
-        if self.active {
-            self.push_local("abort the active run first (Esc)");
-            return;
-        }
         let level = match self.catalog_model(&self.provider, &self.model) {
             Some(model) => self
                 .last_thinking_variant
@@ -1259,13 +1271,53 @@ impl App {
     }
 
     pub(crate) fn disable_thinking(&mut self) {
-        if self.active {
-            self.push_local("abort the active run first (Esc)");
-            return;
-        }
         self.apply_variant(Some(tcode_core::VARIANT_OFF.to_string()));
         self.push_local("thinking disabled (next turn)");
         self.persist_variant();
+    }
+
+    pub(crate) fn open_theme_palette(&mut self, selected_value: Option<&str>) {
+        let current = selected_value.unwrap_or(self.theme_choice);
+        let items: Vec<PaletteItem> = theme::THEME_NAMES
+            .iter()
+            .map(|(name, description)| PaletteItem {
+                label: format!("{}{}", if *name == current { "● " } else { "  " }, name),
+                detail: (*description).to_string(),
+                value: (*name).to_string(),
+                header: false,
+            })
+            .collect();
+        let selected = items
+            .iter()
+            .position(|item| item.value == current)
+            .unwrap_or(0);
+        self.palette = Some(Palette::new(PaletteKind::Themes, "Theme", items, selected));
+        self.clear_input();
+        self.dirty = true;
+    }
+
+    pub(crate) fn apply_theme_choice(&mut self, choice: &'static str) {
+        self.theme_choice = choice;
+        theme::set_theme(choice);
+        self.invalidate_theme_caches();
+        self.dirty = true;
+    }
+
+    fn invalidate_theme_caches(&mut self) {
+        self.live_markdown_cache.reset();
+        self.live_reasoning_cache.reset();
+        self.live_tail_cache = None;
+        self.history.cache.reset();
+        self.history.placeholder_cache.reset();
+    }
+
+    pub(crate) fn persist_theme(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(error) = tcode_core::save_user_theme(&path, self.theme_choice) {
+            self.push_local(&format!("cannot save theme: {error}"));
+        }
     }
 
     pub(crate) fn open_settings_palette(&mut self, selected_value: Option<&str>) {
@@ -1535,6 +1587,18 @@ impl App {
                 if let Some(style) = EditDiffStyle::parse(&item.value) {
                     self.set_edit_diff_style(style);
                     self.open_settings_palette(Some("edit_diff_style"));
+                }
+            }
+            PaletteKind::Themes => {
+                if let Some(choice) = theme::parse_theme_name(&item.value) {
+                    self.apply_theme_choice(choice);
+                    self.persist_theme();
+                    let resolved = theme::current_theme_name();
+                    if choice == "auto" {
+                        self.push_local(&format!("theme: auto (resolved: {resolved})"));
+                    } else {
+                        self.push_local(&format!("theme: {resolved}"));
+                    }
                 }
             }
             PaletteKind::Sessions => {

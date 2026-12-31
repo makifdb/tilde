@@ -1759,6 +1759,93 @@ impl Provider for ModelCaptureProvider {
     }
 }
 
+type RecordedModels = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+struct MidRunSwitchProvider {
+    pending: Arc<Mutex<Option<Arc<Mutex<PendingModelChange>>>>>,
+    requests: RecordedModels,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for MidRunSwitchProvider {
+    fn name(&self) -> &str {
+        "mid-run-switch-test"
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.model, request.reasoning_effort));
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let events = if first {
+            if let Some(handle) = self.pending.lock().unwrap().as_ref() {
+                let mut pending = handle.lock().unwrap();
+                pending.set_model("switched-model".to_string());
+                pending.set_effort(Some("max".to_string()));
+            }
+            vec![
+                Ok(ProviderEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some(Arc::from("call_1")),
+                    name: Some(Arc::from("missing_tool")),
+                    arguments: Arc::from("{}"),
+                }),
+                Ok(ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                }),
+            ]
+        } else {
+            vec![
+                Ok(ProviderEvent::Text(Arc::from("done"))),
+                Ok(ProviderEvent::Done {
+                    stop: StopReason::Stop,
+                }),
+            ]
+        };
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn pending_model_and_variant_apply_on_the_next_turn_of_an_active_run() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let pending_slot = Arc::new(Mutex::new(None));
+    let provider = Arc::new(MidRunSwitchProvider {
+        pending: Arc::clone(&pending_slot),
+        requests: Arc::clone(&requests),
+        calls: AtomicUsize::new(0),
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        provider,
+        AgentConfig {
+            model: "initial-model".to_string(),
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ToolContext::new(std::env::temp_dir(), &[]).unwrap(),
+        tx,
+    );
+    *pending_slot.lock().unwrap() = Some(agent.pending_model_change_handle());
+    agent
+        .run_user(UserPrompt::text("go"), CancellationToken::new())
+        .await
+        .unwrap();
+    let seen = requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, "initial-model");
+    assert_eq!(seen[1].0, "switched-model");
+    assert_eq!(seen[1].1.as_deref(), Some("max"));
+    assert_eq!(agent.config.model, "switched-model");
+}
+
 #[tokio::test]
 async fn compaction_uses_per_model_threshold_and_separate_summary_model() {
     let seen = Arc::new(Mutex::new(Vec::new()));

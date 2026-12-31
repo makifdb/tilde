@@ -426,7 +426,11 @@ impl App {
     /// Renders the streaming live block, reusing the previous render while the
     /// content, width and reasoning visibility are unchanged.
     pub(crate) fn live_tail_lines(&mut self, width: usize) -> Option<Rc<Vec<StoredLine>>> {
-        if self.live.is_empty() && (!self.show_reasoning || self.live_reasoning.is_empty()) {
+        let has_running_tool = self.tool_entries.iter().any(|tool| tool.result.is_none());
+        if self.live.is_empty()
+            && (!self.show_reasoning || self.live_reasoning.is_empty())
+            && !has_running_tool
+        {
             return None;
         }
         let key = LiveTailKey {
@@ -442,7 +446,7 @@ impl App {
         let mut lines = Vec::new();
         if self.show_reasoning && !self.live_reasoning.is_empty() {
             let prose_style = Style::default()
-                .fg(theme::MUTED)
+                .fg(theme::muted_color())
                 .add_modifier(Modifier::ITALIC);
             let prefix_width = UnicodeWidthStr::width("∴ ");
             let inner = width.saturating_sub(prefix_width).max(1);
@@ -481,6 +485,13 @@ impl App {
                     .map(StoredLine::from_markdown),
             );
         }
+        for tool in self
+            .tool_entries
+            .iter()
+            .filter(|tool| tool.result.is_none())
+        {
+            lines.extend(tool_running_lines(tool, width, self.tool_verbosity));
+        }
         // The layout reserves the blank row above the bottom bar, so tails must
         // not append their own trailing padding.
         let lines = Rc::new(lines);
@@ -517,6 +528,7 @@ impl App {
         if self.active
             && self.live.is_empty()
             && (!self.show_reasoning || self.live_reasoning.is_empty())
+            && self.tool_entries.is_empty()
             && self.pending_approvals.is_empty()
             && self.palette.is_none()
             && self.auth_modal.is_none()

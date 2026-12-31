@@ -182,6 +182,8 @@ async fn custom_agent_profile_exposes_named_tool_and_runs() {
         model: None,
         variant: None,
         thinking: None,
+        max_turns: None,
+        turn_budget: None,
         path: dir.join("reviewer.md"),
         scope: "project".to_string(),
     };
@@ -222,6 +224,8 @@ fn worker_registry_has_shell_and_profiles_filter_tools() {
         model: None,
         variant: None,
         thinking: None,
+        max_turns: None,
+        turn_budget: None,
         path: std::path::PathBuf::new(),
         scope: "user".to_string(),
     };

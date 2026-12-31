@@ -17,6 +17,8 @@ pub(crate) struct RunSetup {
     pub(crate) sessionless_root: Option<PathBuf>,
     /// Last non-off variant level, used by the TUI to re-enable thinking.
     pub(crate) last_thinking_variant: Option<String>,
+    /// Live MCP server state for the TUI `/mcp` command.
+    pub(crate) mcp: std::sync::Arc<tcode_tools::mcp::McpRuntime>,
 }
 
 /// Removes a sessionless run's blob/undo directory when the process exits.
@@ -176,6 +178,7 @@ pub(crate) async fn build_setup(
         temperature: args.temperature,
         reasoning_effort,
         max_turns: args.max_turns.unwrap_or(if args.tui { 0 } else { 100 }),
+        soft_turn_budget: 0,
         context_window_tokens: tcode_core::context_window_tokens(
             &settings.kind,
             &settings.model,
@@ -224,17 +227,22 @@ pub(crate) async fn build_setup(
         cwd,
         &web,
     );
-    if let Some(path) = &args.mcp_config {
-        let count = tcode_tools::mcp::register_mcp_servers_trusted(
-            &mut tools,
-            path,
-            args.trust_mcp,
-            None,
-            sandbox_for_children.as_ref(),
-        )
-        .await?;
-        eprintln!("mcp: registered {count} tool(s) from {}", path.display());
+    let mcp_outcome = tcode_tools::mcp::register_mcp_servers_from_configs(
+        &mut tools,
+        args.mcp_config.as_deref(),
+        args.trust_mcp,
+        None,
+        sandbox_for_children.as_ref(),
+        cwd,
+    )
+    .await?;
+    if mcp_outcome.tools > 0 {
+        eprintln!("mcp: registered {} tool(s)", mcp_outcome.tools);
     }
+    for warning in &mcp_outcome.warnings {
+        eprintln!("tcode: mcp: {warning}");
+    }
+    let mcp_runtime = mcp_outcome.runtime;
     if !tools.lazy_tool_names().is_empty() {
         tcode_tools::tool_search::register_tool_search(&mut tools);
     }
@@ -253,6 +261,7 @@ pub(crate) async fn build_setup(
         subagent_manager,
         sessionless_root: sessionless_storage.disarm(),
         last_thinking_variant,
+        mcp: mcp_runtime,
     })
 }
 

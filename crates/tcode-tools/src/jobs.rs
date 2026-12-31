@@ -870,13 +870,29 @@ impl JobTool {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum JobIds {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl JobIds {
+    fn into_vec(self) -> Vec<u64> {
+        match self {
+            Self::One(id) => vec![id],
+            Self::Many(ids) => ids,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct JobArgs {
     action: String,
     #[serde(default)]
     id: Option<u64>,
     #[serde(default)]
-    ids: Option<Vec<u64>>,
+    ids: Option<JobIds>,
     #[serde(default)]
     wait_mode: Option<String>,
     #[serde(default)]
@@ -1126,19 +1142,35 @@ impl Tool for JobTool {
             "wait" => self.wait(args, cancel).await,
             "cancel" => {
                 let id = require_id(&args)?;
-                self.manager
-                    .kill(id)
-                    .map(|_| {
-                        ToolOutput::new(
-                            format!("job {id} cancelled"),
-                            format!("job {id} cancelled"),
-                        )
-                        .with_ui(ToolUi::Job {
-                            id: Some(id),
-                            status: "cancelled".to_string(),
-                        })
-                    })
-                    .map_err(ToolError::Message)
+                match self.manager.kill(id) {
+                    Ok(()) => Ok(ToolOutput::new(
+                        format!("job {id} cancelled"),
+                        format!("job {id} cancelled"),
+                    )
+                    .with_ui(ToolUi::Job {
+                        id: Some(id),
+                        status: "cancelled".to_string(),
+                    })),
+                    Err(error) => {
+                        let finished = self
+                            .manager
+                            .infos(&[id])
+                            .ok()
+                            .and_then(|jobs| jobs.into_iter().find(|job| job.id == id))
+                            .filter(|job| !job.running);
+                        match finished {
+                            Some(job) => Ok(ToolOutput::new(
+                                format!("job {id} already {}", job.status),
+                                format!("job {id} {}", job.status),
+                            )
+                            .with_ui(ToolUi::Job {
+                                id: Some(id),
+                                status: job.status,
+                            })),
+                            None => Err(ToolError::Message(error)),
+                        }
+                    }
+                }
             }
             "cleanup" => {
                 let hours = args.max_age_hours.unwrap_or(24).max(1);
@@ -1161,7 +1193,7 @@ impl JobTool {
         args: JobArgs,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        let mut ids = args.ids.clone().unwrap_or_default();
+        let mut ids = args.ids.clone().map(JobIds::into_vec).unwrap_or_default();
         if let Some(id) = args.id {
             ids.push(id);
         }
@@ -1470,6 +1502,32 @@ mod tests {
             !seen.lock().unwrap().contains(&id),
             "cancelled job must not send a completion notice"
         );
+    }
+
+    #[test]
+    fn wait_accepts_scalar_ids_and_finished_cancel_is_idempotent() {
+        let args: JobArgs = serde_json::from_value(json!({"action": "wait", "ids": 26})).unwrap();
+        assert_eq!(args.ids.unwrap().into_vec(), vec![26]);
+    }
+
+    #[tokio::test]
+    async fn cancel_already_finished_job_reports_status() {
+        let dir = std::env::temp_dir();
+        let manager = Arc::new(JobManager::new(None));
+        let id = manager.start(&dir, "printf 'done\\n'").unwrap();
+        wait_until_exited(&manager, id).await;
+        let tool = JobTool::new(manager.clone());
+        let ctx = ToolContext::new(&dir, &[]).unwrap();
+        let out = tool
+            .execute(
+                &ctx,
+                json!({"action": "cancel", "id": id}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, format!("job {id} already exited 0"));
+        assert_eq!(out.summary, format!("job {id} exited 0"));
     }
 
     #[tokio::test]

@@ -755,7 +755,7 @@ pub(crate) fn shell_prompt_lines(command: &str, width: usize) -> Vec<StoredLine>
     let prefix_width = UnicodeWidthStr::width(prefix);
     let inner = width.saturating_sub(prefix_width).max(1);
     let command_style = Style::default()
-        .fg(theme::TEXT)
+        .fg(theme::text_color())
         .add_modifier(Modifier::BOLD);
     let mut lines = Vec::new();
     for (line_index, raw) in command.split('\n').enumerate() {
@@ -775,7 +775,7 @@ pub(crate) fn shell_prompt_lines(command: &str, width: usize) -> Vec<StoredLine>
                     " ".repeat(prefix_width)
                 },
                 Style::default()
-                    .fg(theme::ACCENT)
+                    .fg(theme::accent_color())
                     .add_modifier(Modifier::BOLD),
             )];
             spans.extend(span_line);
@@ -790,7 +790,7 @@ pub(crate) fn shell_output_lines(text: &str, width: usize) -> Vec<StoredLine> {
         return Vec::new();
     }
     let body = text.strip_suffix('\n').unwrap_or(text);
-    let style = Style::default().fg(BTW_SURFACE_FG);
+    let style = Style::default().fg(theme::overlay_fg());
     wrap_preformatted(body, width)
         .into_iter()
         .map(|line| StoredLine::plain(line, style))
@@ -976,9 +976,12 @@ pub(crate) fn render_shell_modal(
         modal_height,
     );
     frame.render_widget(Clear, rect);
-    frame
-        .buffer_mut()
-        .set_style(rect, Style::default().fg(BTW_SURFACE_FG).bg(BTW_SURFACE_BG));
+    frame.buffer_mut().set_style(
+        rect,
+        Style::default()
+            .fg(theme::overlay_fg())
+            .bg(theme::overlay_bg()),
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1086,7 +1089,7 @@ pub(crate) fn render_shell_modal(
     };
     let input_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::ACCENT))
+        .border_style(Style::default().fg(theme::accent_color()))
         .title(title);
     let field = input_block.inner(input_area);
     frame.render_widget(input_block, input_area);

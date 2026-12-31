@@ -146,20 +146,20 @@ impl Palette {
         match self {
             Self::Default => Style::default(),
             Self::Comment => Style::default()
-                .fg(theme::MUTED)
+                .fg(theme::muted_color())
                 .add_modifier(Modifier::ITALIC),
-            Self::String => Style::default().fg(theme::SYNTAX_STRING),
-            Self::Special => Style::default().fg(theme::SYNTAX_ATTRIBUTE),
-            Self::Escape | Self::Label => Style::default().fg(theme::SYNTAX_LABEL),
-            Self::Keyword => Style::default().fg(theme::SYNTAX_KEYWORD),
-            Self::Function => Style::default().fg(theme::SYNTAX_FUNCTION),
-            Self::Type => Style::default().fg(theme::SYNTAX_TYPE),
-            Self::Property => Style::default().fg(theme::SYNTAX_PROPERTY),
-            Self::Number => Style::default().fg(theme::SYNTAX_NUMBER),
-            Self::Constant => Style::default().fg(theme::SYNTAX_CONSTANT),
-            Self::Attribute => Style::default().fg(theme::SYNTAX_ATTRIBUTE),
-            Self::Operator => Style::default().fg(theme::SYNTAX_OPERATOR),
-            Self::Punctuation => Style::default().fg(theme::SYNTAX_PUNCTUATION),
+            Self::String => Style::default().fg(theme::syntax_string()),
+            Self::Special => Style::default().fg(theme::syntax_attribute()),
+            Self::Escape | Self::Label => Style::default().fg(theme::syntax_label()),
+            Self::Keyword => Style::default().fg(theme::syntax_keyword()),
+            Self::Function => Style::default().fg(theme::syntax_function()),
+            Self::Type => Style::default().fg(theme::syntax_type()),
+            Self::Property => Style::default().fg(theme::syntax_property()),
+            Self::Number => Style::default().fg(theme::syntax_number()),
+            Self::Constant => Style::default().fg(theme::syntax_constant()),
+            Self::Attribute => Style::default().fg(theme::syntax_attribute()),
+            Self::Operator => Style::default().fg(theme::syntax_operator()),
+            Self::Punctuation => Style::default().fg(theme::syntax_punctuation()),
         }
     }
 }
@@ -301,6 +301,7 @@ thread_local! {
 
 fn cache_hash(language: &str, text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
+    theme::generation().hash(&mut hasher);
     language.hash(&mut hasher);
     text.hash(&mut hasher);
     hasher.finish()
@@ -435,9 +436,9 @@ mod tests {
         let lines = highlight_lines("fn main() {\n    let s = \"hi\";\n}", Some("rust"))
             .expect("highlight");
         assert_eq!(lines.len(), 3);
-        assert_eq!(span_color(&lines, "fn"), Some(theme::SYNTAX_KEYWORD));
-        assert_eq!(span_color(&lines, "let"), Some(theme::SYNTAX_KEYWORD));
-        assert_eq!(span_color(&lines, "\"hi\""), Some(theme::SYNTAX_STRING));
+        assert_eq!(span_color(&lines, "fn"), Some(theme::syntax_keyword()));
+        assert_eq!(span_color(&lines, "let"), Some(theme::syntax_keyword()));
+        assert_eq!(span_color(&lines, "\"hi\""), Some(theme::syntax_string()));
     }
 
     #[test]
@@ -504,7 +505,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0]
             .iter()
-            .any(|span| span.style.fg == Some(theme::SYNTAX_KEYWORD)));
+            .any(|span| span.style.fg == Some(theme::syntax_keyword())));
         let plain = highlight_hunk(&diff.hunks[0], None);
         assert_eq!(plain.len(), 2);
         assert!(plain
@@ -520,9 +521,10 @@ mod tests {
             .join("\n");
         let first = highlight_code_lines(&source, Some("rust")).expect("highlight");
         assert_eq!(first.len(), 450);
-        assert!(first[0].iter().any(
-            |span| span.content.contains("let") && span.style.fg == Some(theme::SYNTAX_KEYWORD)
-        ));
+        assert!(first[0]
+            .iter()
+            .any(|span| span.content.contains("let")
+                && span.style.fg == Some(theme::syntax_keyword())));
         assert!(first[449].iter().all(|span| span.style.fg.is_none()));
         let cached = highlight_code_lines(&source, Some("rust")).expect("cached");
         assert_eq!(cached, first);
@@ -540,13 +542,13 @@ mod tests {
                 .and_then(|span| span.style.fg)
                 .unwrap_or_else(|| panic!("missing token {token:?}"))
         };
-        assert_eq!(color("fn"), theme::SYNTAX_KEYWORD);
-        assert_eq!(color("f"), theme::SYNTAX_FUNCTION);
-        assert_eq!(color("'a"), theme::SYNTAX_LABEL);
-        assert_eq!(color("+"), theme::SYNTAX_OPERATOR);
-        assert_eq!(color("="), theme::SYNTAX_OPERATOR);
-        assert_eq!(color("{"), theme::SYNTAX_PUNCTUATION);
-        assert_eq!(color("1"), theme::SYNTAX_NUMBER);
+        assert_eq!(color("fn"), theme::syntax_keyword());
+        assert_eq!(color("f"), theme::syntax_function());
+        assert_eq!(color("'a"), theme::syntax_label());
+        assert_eq!(color("+"), theme::syntax_operator());
+        assert_eq!(color("="), theme::syntax_operator());
+        assert_eq!(color("{"), theme::syntax_punctuation());
+        assert_eq!(color("1"), theme::syntax_number());
     }
 
     #[test]
@@ -563,11 +565,11 @@ mod tests {
                 .find(|span| span.content.contains(token))
                 .unwrap_or_else(|| panic!("missing token {token:?}"))
         };
-        assert_eq!(find("const").style.fg, Some(theme::SYNTAX_KEYWORD));
-        assert_eq!(find("=").style.fg, Some(theme::SYNTAX_OPERATOR));
-        assert_eq!(find("1").style.fg, Some(theme::SYNTAX_NUMBER));
-        assert_eq!(find("\"hi\"").style.fg, Some(theme::SYNTAX_STRING));
-        assert_eq!(find("// note").style.fg, Some(theme::MUTED));
+        assert_eq!(find("const").style.fg, Some(theme::syntax_keyword()));
+        assert_eq!(find("=").style.fg, Some(theme::syntax_operator()));
+        assert_eq!(find("1").style.fg, Some(theme::syntax_number()));
+        assert_eq!(find("\"hi\"").style.fg, Some(theme::syntax_string()));
+        assert_eq!(find("// note").style.fg, Some(theme::muted_color()));
     }
 
     #[test]
@@ -581,10 +583,10 @@ mod tests {
                 .find(|span| span.content.contains(needle))
                 .unwrap_or_else(|| panic!("missing token {needle:?}"))
         };
-        assert_eq!(find("\"key\"").style.fg, Some(theme::SYNTAX_PROPERTY));
-        assert_eq!(find("\"value\"").style.fg, Some(theme::SYNTAX_STRING));
-        assert_eq!(find("{").style.fg, Some(theme::SYNTAX_PUNCTUATION));
-        assert_eq!(find("1").style.fg, Some(theme::SYNTAX_NUMBER));
+        assert_eq!(find("\"key\"").style.fg, Some(theme::syntax_property()));
+        assert_eq!(find("\"value\"").style.fg, Some(theme::syntax_string()));
+        assert_eq!(find("{").style.fg, Some(theme::syntax_punctuation()));
+        assert_eq!(find("1").style.fg, Some(theme::syntax_number()));
     }
 
     #[test]
@@ -598,10 +600,10 @@ mod tests {
                 .and_then(|span| span.style.fg)
                 .unwrap_or_else(|| panic!("missing css token {token:?}"))
         };
-        assert_eq!(color("a"), theme::SYNTAX_TYPE);
-        assert_eq!(color("x"), theme::SYNTAX_ATTRIBUTE);
-        assert_eq!(color("color"), theme::SYNTAX_PROPERTY);
-        assert_eq!(color("2"), theme::SYNTAX_NUMBER);
+        assert_eq!(color("a"), theme::syntax_type());
+        assert_eq!(color("x"), theme::syntax_attribute());
+        assert_eq!(color("color"), theme::syntax_property());
+        assert_eq!(color("2"), theme::syntax_number());
 
         let html =
             highlight_lines("<div class=\"x\">hi</div>", Some("html")).expect("html highlight");
@@ -612,8 +614,8 @@ mod tests {
                 .and_then(|span| span.style.fg)
                 .unwrap_or_else(|| panic!("missing html token {token:?}"))
         };
-        assert_eq!(color("div"), theme::SYNTAX_TYPE);
-        assert_eq!(color("class"), theme::SYNTAX_ATTRIBUTE);
-        assert_eq!(color("x"), theme::SYNTAX_STRING);
+        assert_eq!(color("div"), theme::syntax_type());
+        assert_eq!(color("class"), theme::syntax_attribute());
+        assert_eq!(color("x"), theme::syntax_string());
     }
 }

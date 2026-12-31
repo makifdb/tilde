@@ -842,6 +842,14 @@ fn open_browser(target: &str) {
     let _ = target;
 }
 
+/// Whether a stored, unexpired OAuth token exists for this resource.
+pub fn has_current_token(settings: &OAuthSettings, resource: &str) -> bool {
+    load_db(&token_path(settings))
+        .tokens
+        .get(resource)
+        .is_some_and(token_is_current)
+}
+
 /// Returns a bearer token, refreshing, discovering, or starting a login flow.
 pub async fn access_token(
     server: &str,

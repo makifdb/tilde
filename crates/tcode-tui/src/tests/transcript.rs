@@ -353,11 +353,11 @@ fn write_cards_show_diff_previews_and_omitted_summaries() {
                 .contains("+new")
         })
         .expect("added line");
-    assert_eq!(added.bg, Some(theme::DIFF_ADD_BG));
+    assert_eq!(added.bg, Some(theme::diff_add_bg()));
     assert!(added
         .spans
         .iter()
-        .any(|span| span.style.fg == Some(theme::DIFF_ADD_FG)));
+        .any(|span| span.style.fg == Some(theme::diff_add_fg())));
     assert!(text.contains("✓ Write(src/a.rs) +1 -1"), "{text}");
 
     let created = "wrote 12 bytes to src/b.rs";
@@ -423,7 +423,7 @@ fn reasoning_cells_render_markdown_and_code_blocks() {
                 .contains("fn main()")
         })
         .expect("code line");
-    assert_eq!(code.bg, Some(theme::CODE_BG));
+    assert_eq!(code.bg, Some(theme::code_bg()));
     assert!(code
         .spans
         .iter()
@@ -440,7 +440,7 @@ fn reasoning_cells_render_markdown_and_code_blocks() {
         .spans
         .iter()
         .any(|span| span.content.contains("Check the block:")
-            && span.style.fg == Some(theme::MUTED)
+            && span.style.fg == Some(theme::muted_color())
             && span.style.add_modifier.contains(Modifier::ITALIC)));
 }
 
@@ -727,4 +727,44 @@ async fn streaming_tail_keeps_a_gap_above_the_bottom_bar() {
         gap.trim().is_empty(),
         "committed text touches the bottom bar: {screen:?}"
     );
+}
+
+#[tokio::test]
+async fn running_tool_card_shows_live_progress_in_the_tail() {
+    let mut app = auth_test_app(None);
+    app.on_event(AgentEvent::RunStarted);
+    app.on_event(AgentEvent::ToolStarted {
+        call_id: Arc::from("call_1"),
+        name: Arc::from("bash"),
+        preview: "bash: cargo test".to_string(),
+    });
+    app.on_event(AgentEvent::ToolProgress {
+        call_id: Arc::from("call_1"),
+        chunk: "compiling workspace\n".to_string(),
+    });
+    app.commit_pending();
+    let rows = render_screen(&mut app, 90, 24);
+    let transcript = transcript_rows(&app, &rows).join("\n");
+    assert!(transcript.contains("Bash(cargo test)"), "{transcript}");
+    assert!(transcript.contains("compiling workspace"), "{transcript}");
+
+    app.on_event(AgentEvent::ToolOutput {
+        call_id: Arc::from("call_1"),
+        content: "exit_code: 0\nstdout:\nfinal output\n".to_string(),
+    });
+    app.on_event(AgentEvent::ToolFinished {
+        call_id: Arc::from("call_1"),
+        ok: true,
+        summary: "bash exit 0".to_string(),
+        duration_ms: 120,
+        usage: None,
+        ui: None,
+        attachment_modalities: Vec::new(),
+    });
+    app.commit_pending();
+    let rows = render_screen(&mut app, 90, 24);
+    let transcript = transcript_rows(&app, &rows).join("\n");
+    assert!(transcript.contains("120ms"), "{transcript}");
+    assert!(transcript.contains("exit 0"), "{transcript}");
+    assert!(app.tool_entries.is_empty());
 }

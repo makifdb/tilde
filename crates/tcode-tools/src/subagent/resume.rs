@@ -126,7 +126,14 @@ pub(super) fn prepare_resume(
             thinking,
         );
     }
-    config.max_turns = overrides.max_turns.unwrap_or(0);
+    config.max_turns = overrides
+        .max_turns
+        .or_else(|| profile.as_ref().and_then(|profile| profile.max_turns))
+        .unwrap_or(0);
+    config.soft_turn_budget = overrides
+        .turn_budget
+        .or_else(|| profile.as_ref().and_then(|profile| profile.turn_budget))
+        .unwrap_or(DEFAULT_SUBAGENT_TURN_BUDGET);
     config.system = Some(if let Some(profile) = profile.as_ref() {
         child_system_with(role, Some(profile), config.system.as_deref())
     } else {

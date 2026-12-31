@@ -81,13 +81,18 @@ are hard-blocked and cannot be unlocked by a justification.
 
 ## MCP trust
 
-MCP configs must be pinned by SHA-256 before servers connect. First use or a
-changed config fails with an actionable error unless explicitly trusted:
+The user-level `$XDG_CONFIG_HOME/tcode/mcp.json` is trusted as your own config.
+Project `.mcp.json` and explicit `--mcp-config` files must be pinned by SHA-256
+before servers connect; untrusted project configs are listed by `/mcp` but not
+connected. First use or a changed config fails with an actionable error unless
+explicitly trusted:
 
 ```sh
 tcode mcp trust path/to/mcp.json
 tcode mcp list
 tcode --mcp-config path/to/mcp.json --trust-mcp ...
+# or from the TUI:
+/mcp trust path/to/mcp.json
 ```
 
 Pins live in `$XDG_CONFIG_HOME/tcode/mcp-trust.json` (or

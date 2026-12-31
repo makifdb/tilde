@@ -786,8 +786,8 @@ fn btw_modal_renders_large_centered_screen() {
     assert!(buffer
         .content
         .iter()
-        .any(|cell| cell.bg == BTW_SURFACE_BG && cell.fg == BTW_SURFACE_FG));
-    assert_ne!(buffer.cell((0, 0)).unwrap().bg, BTW_SURFACE_BG);
+        .any(|cell| cell.bg == theme::overlay_bg() && cell.fg == theme::overlay_fg()));
+    assert_ne!(buffer.cell((0, 0)).unwrap().bg, theme::overlay_bg());
     assert_eq!(buffer.cell((119, 8)).unwrap().bg, Color::Reset);
     assert_eq!(buffer.cell((20, 35)).unwrap().bg, Color::Reset);
 

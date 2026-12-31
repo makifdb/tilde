@@ -212,9 +212,7 @@ impl App {
 
     fn try_config_command(&mut self, text: &str) -> bool {
         if text == "/models refresh" {
-            if self.active {
-                self.push_local("abort the active run first (Esc)");
-            } else if self.catalog.is_none() {
+            if self.catalog.is_none() {
                 self.push_local("model catalog refresh is unavailable in this session");
             } else if self.catalog.as_ref().is_some_and(|catalog| catalog.offline) {
                 self.push_local("model catalog refresh disabled (offline)");
@@ -225,26 +223,14 @@ impl App {
             return true;
         }
         if text == "/models" {
-            if self.active {
-                self.push_local("abort the active run first (Esc)");
-            } else {
-                self.open_model_palette(None);
-            }
+            self.open_model_palette(None);
             return true;
         }
         if text == "/variant" {
-            if self.active {
-                self.push_local("abort the active run first (Esc)");
-            } else {
-                self.open_variant_palette();
-            }
+            self.open_variant_palette();
             return true;
         }
         if let Some(value) = text.strip_prefix("/variant ") {
-            if self.active {
-                self.push_local("abort the active run first (Esc)");
-                return true;
-            }
             let value = value.trim();
             if value == "default" {
                 self.apply_variant(None);
@@ -325,6 +311,26 @@ impl App {
                 });
             }
             self.dirty = true;
+            return true;
+        }
+        if text == "/theme" {
+            self.open_theme_palette(Some(self.theme_choice));
+            return true;
+        }
+        if let Some(value) = text.strip_prefix("/theme ") {
+            let value = value.trim();
+            let Some(choice) = theme::parse_theme_name(value) else {
+                self.push_local("usage: /theme [auto|dark|light|contrast]");
+                return true;
+            };
+            self.apply_theme_choice(choice);
+            self.persist_theme();
+            let resolved = theme::current_theme_name();
+            if choice == "auto" {
+                self.push_local(&format!("theme: auto (resolved: {resolved})"));
+            } else {
+                self.push_local(&format!("theme: {resolved}"));
+            }
             return true;
         }
         if text == "/settings" {
@@ -662,6 +668,10 @@ impl App {
     }
 
     fn try_extensions_command(&mut self, text: &str) -> bool {
+        if text == "/mcp" || text.starts_with("/mcp ") {
+            self.handle_mcp_command(text);
+            return true;
+        }
         if let Some(rest) = text.strip_prefix("/goal") {
             if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
                 self.handle_goal_command(text);
@@ -750,6 +760,152 @@ impl App {
             return true;
         }
         false
+    }
+
+    fn handle_mcp_command(&mut self, text: &str) {
+        let rest = text.strip_prefix("/mcp").unwrap_or("").trim();
+        if rest.is_empty() {
+            let output = self.mcp_status_text();
+            self.push_local(&output);
+            return;
+        }
+        if rest == "reconnect" || rest.starts_with("reconnect ") {
+            let name = rest.strip_prefix("reconnect").unwrap_or("").trim();
+            if self.mcp.is_none() {
+                self.push_local("MCP is unavailable in this session");
+                return;
+            }
+            let target = (!name.is_empty()).then(|| name.to_string());
+            self.mcp_reconnect_request = Some(target);
+            match name {
+                "" => self.push_local("reconnecting MCP servers…"),
+                name => self.push_local(&format!("reconnecting MCP server {name}…")),
+            }
+            return;
+        }
+        if let Some(path) = rest.strip_prefix("trust ") {
+            let path = path.trim();
+            if path.is_empty() {
+                self.push_local("usage: /mcp trust <path>");
+                return;
+            }
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let resolved = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                cwd.join(path)
+            };
+            match tcode_tools::mcp::trust_mcp_config(&resolved, None) {
+                Ok(record) => self.push_local(&format!(
+                    "trusted MCP config {} (sha256 {}); restart tcode to load it",
+                    record.path,
+                    &record.sha256[..12.min(record.sha256.len())]
+                )),
+                Err(error) => self.push_local(&format!("cannot trust MCP config: {error}")),
+            }
+            return;
+        }
+        self.push_local(&self.mcp_server_detail(rest));
+    }
+
+    pub(crate) fn mcp_status_text(&self) -> String {
+        let snapshot = self.mcp.as_ref().map(|runtime| runtime.snapshot());
+        let Some(snapshot) = snapshot else {
+            return "MCP status is unavailable in this session".to_string();
+        };
+        if snapshot.servers.is_empty() {
+            let user = tcode_tools::mcp::default_user_mcp_config_path();
+            let project = std::env::current_dir()
+                .map(|cwd| tcode_tools::mcp::project_mcp_config_path(&cwd))
+                .unwrap_or_else(|_| PathBuf::from(".mcp.json"));
+            let mut lines = vec!["no MCP servers configured".to_string()];
+            lines.push(format!("  user config: {}", user.display()));
+            lines.push(format!(
+                "  project config: {} (trust with `/mcp trust {}` or --trust-mcp)",
+                project.display(),
+                project.display()
+            ));
+            for warning in &snapshot.warnings {
+                lines.push(format!("  warning: {warning}"));
+            }
+            return lines.join("\n");
+        }
+        let mut lines = vec![format!("MCP servers: {}", snapshot.servers.len())];
+        for server in &snapshot.servers {
+            let mut flags = vec![server.transport.clone()];
+            flags.push(if server.trusted {
+                "trusted".to_string()
+            } else {
+                "untrusted".to_string()
+            });
+            if server.oauth {
+                flags.push(
+                    if server.oauth_authenticated {
+                        "oauth authenticated"
+                    } else {
+                        "oauth login required"
+                    }
+                    .to_string(),
+                );
+            }
+            lines.push(format!("- {} ({})", server.name, flags.join(", ")));
+            lines.push(format!("  source: {}", server.source));
+            if server.tools.is_empty() {
+                lines.push("  tools: (none)".to_string());
+            } else {
+                lines.push(format!("  tools: {}", server.tools.join(", ")));
+            }
+            if let Some(error) = &server.error {
+                lines.push(format!("  error: {error}"));
+            }
+        }
+        if !snapshot.warnings.is_empty() {
+            lines.push(format!("warnings: {}", snapshot.warnings.join("; ")));
+        }
+        lines.push("hints: /mcp <name> · /mcp reconnect [name] · /mcp trust <path>".to_string());
+        lines.join("\n")
+    }
+
+    fn mcp_server_detail(&self, name: &str) -> String {
+        let Some(runtime) = self.mcp.as_ref() else {
+            return "MCP status is unavailable in this session".to_string();
+        };
+        let server = runtime
+            .snapshot()
+            .servers
+            .into_iter()
+            .find(|server| server.name == name);
+        let Some(server) = server else {
+            return format!("no MCP server named {name}");
+        };
+        let mut lines = vec![
+            format!("server: {}", server.name),
+            format!("source: {}", server.source),
+            format!("transport: {}", server.transport),
+            format!("trusted: {}", if server.trusted { "yes" } else { "no" }),
+        ];
+        if server.oauth {
+            lines.push(format!(
+                "oauth: configured ({})",
+                if server.oauth_authenticated {
+                    "token ready"
+                } else {
+                    "login required"
+                }
+            ));
+        }
+        lines.push(format!(
+            "tools: {}",
+            if server.tools.is_empty() {
+                "(none)".to_string()
+            } else {
+                server.tools.join(", ")
+            }
+        ));
+        if let Some(error) = server.error {
+            lines.push(format!("error: {error}"));
+        }
+        lines.join("\n")
     }
 
     pub(crate) fn handle_goal_command(&mut self, text: &str) {

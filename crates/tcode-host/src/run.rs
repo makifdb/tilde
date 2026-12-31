@@ -706,10 +706,9 @@ pub(crate) async fn run_prompt(
 ) -> PromptOutcome {
     let cancel = CancellationToken::new();
     let interrupt_flag = agent.interrupt_on_steer_flag();
+    let pending_changes = agent.pending_model_change_handle();
     let run = agent.run_user(prompt, cancel.clone());
     tokio::pin!(run);
-    let mut pending_model = None;
-    let mut pending_effort = None;
     let mut pending_promote = None;
     let mut pending_save = None;
     let mut pending_goals: Vec<GoalCommand> = Vec::new();
@@ -717,12 +716,18 @@ pub(crate) async fn run_prompt(
     loop {
         tokio::select! {
             result = &mut run => {
-                // The agent already emitted the terminal event.
+                // The agent already emitted the terminal event. Any change that
+                // arrived too late to be applied at a turn boundary is applied
+                // after the run finishes.
+                let (model, reasoning_effort) = pending_changes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
                 return PromptOutcome {
                     shutdown: false,
                     shutdown_ack: None,
-                    model: pending_model,
-                    reasoning_effort: pending_effort,
+                    model,
+                    reasoning_effort,
                     completed: matches!(&result, Ok(RunEnd::Completed)),
                     promote_btw: pending_promote,
                     save_btw: pending_save,
@@ -790,8 +795,18 @@ pub(crate) async fn run_prompt(
                         submission_ids: cleared,
                     });
                 }
-                Some(AgentCommand::SetModel(model)) => pending_model = Some(model),
-                Some(AgentCommand::SetReasoningEffort(effort)) => pending_effort = Some(effort),
+                Some(AgentCommand::SetModel(model)) => {
+                    pending_changes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_model(model);
+                }
+                Some(AgentCommand::SetReasoningEffort(effort)) => {
+                    pending_changes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_effort(effort);
+                }
                 Some(AgentCommand::SetInterruptOnSteer(enabled)) => {
                     interrupt_flag.store(enabled, std::sync::atomic::Ordering::Relaxed)
                 }

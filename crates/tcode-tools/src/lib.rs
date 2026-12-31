@@ -506,6 +506,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_edits_are_ignored_and_all_noop_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\nbeta\n").unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        let error = run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "a.txt", "edits": [{"oldText": "alpha", "newText": "alpha"}]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no changes to apply"), "{error}");
+        assert!(error.contains("identical"), "{error}");
+
+        let out = run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "a.txt", "edits": [
+                {"oldText": "alpha", "newText": "alpha"},
+                {"oldText": "beta", "newText": "gamma"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.content.contains("ignored 1 identical edit"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "alpha\ngamma\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_all_and_ambiguous_hints_cover_repeated_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\nbeta\nalpha\n").unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        let error = run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "a.txt", "edits": [{"oldText": "alpha", "newText": "x"}]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not unique"), "{error}");
+        assert!(error.contains("Matches:"), "{error}");
+        assert!(error.contains("alpha"), "{error}");
+
+        run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "a.txt", "edits": [{"oldText": "alpha", "newText": "x", "replaceAll": true}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "x\nbeta\nx\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_reports_when_new_text_is_already_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = "this is the final replacement line";
+        std::fs::write(dir.path().join("a.txt"), format!("{replacement}\n")).unwrap();
+        let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+        let error = run(
+            &edit::EditTool,
+            &ctx,
+            json!({"path": "a.txt", "edits": [{
+                "oldText": "old content that no longer exists",
+                "newText": replacement
+            }]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("oldText not found"), "{error}");
+        assert!(error.contains("newText is already in the file"), "{error}");
+    }
+
+    #[tokio::test]
     async fn edit_reads_fresh_content_without_a_prior_read() {
         let dir = tempfile::tempdir().unwrap();
         let body = (0..5000)

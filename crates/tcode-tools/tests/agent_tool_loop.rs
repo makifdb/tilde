@@ -1188,3 +1188,84 @@ async fn approval_denial_is_reported_to_the_model() {
     assert!(result.content.contains("denied"));
     assert!(!dir.path().join("b.txt").exists());
 }
+
+struct LazyEcho;
+
+#[async_trait]
+impl Tool for LazyEcho {
+    fn name(&self) -> &str {
+        "lazy_echo"
+    }
+
+    fn description(&self) -> &str {
+        "lazy echo test tool"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn tier(&self) -> ToolTier {
+        ToolTier::Read
+    }
+
+    fn lazy(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _ctx: &ToolContext,
+        _args: Value,
+        _cancel: CancellationToken,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::new("lazy ok", "lazy ok"))
+    }
+}
+
+#[tokio::test]
+async fn tool_search_activates_a_sibling_call_in_the_same_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+    let mut registry = ToolRegistry::new();
+    registry.register(LazyEcho);
+    tcode_tools::tool_search::register_tool_search(&mut registry);
+    let batch = vec![
+        ProviderEvent::ToolCallDelta {
+            index: 0,
+            id: Some(Arc::from("call_search")),
+            name: Some(Arc::from("tool_search")),
+            arguments: Arc::from(json!({"query": "lazy echo"}).to_string()),
+        },
+        ProviderEvent::ToolCallDelta {
+            index: 1,
+            id: Some(Arc::from("call_lazy")),
+            name: Some(Arc::from("lazy_echo")),
+            arguments: Arc::from("{}"),
+        },
+        ProviderEvent::Done {
+            stop: StopReason::Stop,
+        },
+    ];
+    let provider = Arc::new(ScriptedProvider::new(vec![batch, text_turn("done")]));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut agent = Agent::new(
+        provider,
+        AgentConfig::default(),
+        Arc::new(registry),
+        Arc::new(ApprovalPolicy::AllowAll),
+        ctx,
+        tx,
+    );
+    agent
+        .run("use lazy echo".to_string(), CancellationToken::new())
+        .await
+        .unwrap();
+    let results: Vec<_> = agent
+        .messages()
+        .iter()
+        .flat_map(|message| message.tool_results())
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[1].content, "lazy ok", "{results:?}");
+}

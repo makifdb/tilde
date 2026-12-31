@@ -45,6 +45,13 @@ pub struct AgentProfile {
     /// Default thinking toggle for the profile; unset inherits the session.
     #[serde(default)]
     pub thinking: Option<bool>,
+    /// Optional hard turn cap for this profile (final text-only summary turn).
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    /// Optional soft turn budget for this profile (wrap-up prompt at the
+    /// budget and a forced partial result at 1.5x).
+    #[serde(default)]
+    pub turn_budget: Option<u32>,
     pub path: PathBuf,
     pub scope: String,
 }
@@ -346,6 +353,14 @@ pub fn expand_command(body: &str, arguments: &str) -> String {
     out
 }
 
+fn parse_u32(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok()
+}
+
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    parse_u32(raw).filter(|value| *value > 0)
+}
+
 fn parse_toggle(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -400,6 +415,8 @@ pub fn reviewer_agent() -> AgentProfile {
         model: None,
         variant: None,
         thinking: None,
+        max_turns: None,
+        turn_budget: None,
         path: PathBuf::new(),
         scope: "builtin".to_string(),
     }
@@ -460,6 +477,10 @@ pub fn discover_agents(cwd: &Path) -> Vec<AgentProfile> {
                 model: meta.get("model").cloned(),
                 variant: meta.get("variant").cloned(),
                 thinking: meta.get("thinking").and_then(|raw| parse_toggle(raw)),
+                max_turns: meta
+                    .get("max_turns")
+                    .and_then(|raw| parse_positive_u32(raw)),
+                turn_budget: meta.get("turn_budget").and_then(|raw| parse_u32(raw)),
                 name,
                 path,
                 scope: scope.to_string(),

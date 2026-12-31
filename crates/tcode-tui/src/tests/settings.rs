@@ -652,3 +652,63 @@ async fn run_finished_queues_notification_only_for_completed_runs() {
     });
     assert!(app.take_notification().is_none());
 }
+
+#[tokio::test]
+async fn theme_command_applies_persists_and_palette_selects() {
+    let path = temp_config_file("theme");
+    let mut app = auth_test_app(None);
+    app.config_path = Some(path.clone());
+    app.run_command("/theme light");
+    assert_eq!(app.theme_choice, "light");
+    assert_eq!(theme::current_theme_name(), "light");
+    assert_eq!(theme::accent_color(), Color::Blue);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("theme = \"light\""), "{text}");
+
+    app.run_command("/theme");
+    assert!(app
+        .palette
+        .as_ref()
+        .is_some_and(|palette| palette.kind == PaletteKind::Themes));
+    // Items are auto, dark, light, contrast; choose dark.
+    app.palette.as_mut().unwrap().selected = 1;
+    app.select_palette();
+    assert_eq!(app.theme_choice, "dark");
+    assert_eq!(theme::current_theme_name(), "dark");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("theme = \"dark\""), "{text}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn model_variant_and_thinking_commands_are_allowed_during_a_run() {
+    assert!(!command_needs_idle("/models"));
+    assert!(!command_needs_idle("/variant"));
+    assert!(!command_needs_idle("/thinking on"));
+    assert!(!command_needs_idle("/theme light"));
+    let mut app = auth_test_app(None);
+    app.active = true;
+    app.run_command("/models");
+    assert!(
+        app.palette
+            .as_ref()
+            .is_some_and(|palette| palette.kind == PaletteKind::ModelScopes),
+        "model picker should open while active"
+    );
+}
+
+#[tokio::test]
+async fn mcp_command_lists_configured_servers() {
+    let mut app = auth_test_app(None);
+    app.mcp = Some(Arc::new(tcode_tools::mcp::McpRuntime::new()));
+    let text = app.mcp_status_text();
+    assert!(text.contains("no MCP servers configured"), "{text}");
+    app.run_command("/mcp");
+    app.commit_pending();
+    let rows = render_screen(&mut app, 100, 30);
+    let transcript = transcript_rows(&app, &rows).join("\n");
+    assert!(
+        transcript.contains("no MCP servers configured"),
+        "{transcript}"
+    );
+}

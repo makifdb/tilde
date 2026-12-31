@@ -29,6 +29,10 @@ use tcode_core::util::truncate_bytes;
 const CHILD_ROLE: &str = "You are a read-only explorer subagent. Use only the provided read-only tools. Never modify files, run shell commands, or ask the user questions. Inspect the workspace and return concise findings with file paths and line numbers. State assumptions when the task is ambiguous.";
 const WORKER_ROLE: &str = "You are a write-capable worker subagent sharing this workspace with the coordinator and other agents. Edit only files inside your assigned scope, and never modify protected project, build or CI files. If a workspace notice reports a peer change, check the current file before editing. You may run safe build, test and lint commands with bash, but never spawn more agents or ask the user questions. Return concise findings and list the files you changed.";
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 20;
+/// Soft turn budget for child agents when neither the call nor the profile
+/// sets one. At the budget the child is asked to wrap up; at 1.5x it is forced
+/// into a final text-only summary turn and returns a partial result.
+pub const DEFAULT_SUBAGENT_TURN_BUDGET: u32 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SubagentRole {
@@ -53,7 +57,7 @@ impl SubagentRole {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Explorer => "Spawn a read-only explorer subagent (read/glob/grep/index/search) in the shared workspace. Runs in the background by default: the report arrives automatically, or pass background:false to wait. Safe in parallel; no default turn cap; resume with resume:<id>.",
+            Self::Explorer => "Spawn a read-only explorer subagent (read/glob/grep/index/search) in the shared workspace. Runs in the background by default: the report arrives automatically, or pass background:false to wait. Safe in parallel; soft turn budget defaults to 200; resume with resume:<id>.",
             Self::Worker => "Spawn a write-capable worker subagent (read/glob/grep/index/search/write/edit/bash) in the shared workspace. Runs in the background by default: the report arrives automatically, or pass background:false to wait. Parallel workers share file guards and undo snapshots; bash allows safe build/test/lint commands only; resume with resume:<id>.",
         }
     }
@@ -114,6 +118,8 @@ struct TaskArgs {
     description: Option<String>,
     #[serde(default)]
     max_turns: Option<u32>,
+    #[serde(default)]
+    turn_budget: Option<u32>,
     #[serde(default)]
     scope: Option<Vec<String>>,
     #[serde(default)]
@@ -331,7 +337,12 @@ impl Tool for TaskTool {
                 "max_turns": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional turn cap; the final turn summarizes and marks the run partial"
+                    "description": "Optional hard turn cap; the final turn summarizes and marks the run partial"
+                },
+                "turn_budget": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional soft turn budget (default 200): ask to wrap up at the budget and force a partial result at 1.5x; 0 disables"
                 },
                 "scope": {
                     "type": "array",
@@ -419,6 +430,7 @@ impl Tool for TaskTool {
             model: optional_nonempty(args.model.as_deref(), "model")?,
             variant: optional_nonempty(args.variant.as_deref(), "variant")?,
             max_turns: args.max_turns,
+            turn_budget: args.turn_budget,
             thinking: args.thinking,
         };
         if overrides.max_turns == Some(0) {
@@ -617,6 +629,7 @@ struct LaunchContext {
 #[derive(Default)]
 struct ChildOverrides {
     max_turns: Option<u32>,
+    turn_budget: Option<u32>,
     model: Option<String>,
     variant: Option<String>,
     thinking: Option<bool>,
@@ -700,7 +713,14 @@ fn build_child_config(
     overrides: ChildOverrides,
 ) -> AgentConfig {
     let mut config = base.clone();
-    config.max_turns = overrides.max_turns.unwrap_or(0);
+    config.max_turns = overrides
+        .max_turns
+        .or_else(|| profile.and_then(|profile| profile.max_turns))
+        .unwrap_or(0);
+    config.soft_turn_budget = overrides
+        .turn_budget
+        .or_else(|| profile.and_then(|profile| profile.turn_budget))
+        .unwrap_or(DEFAULT_SUBAGENT_TURN_BUDGET);
     if let Some(model) = overrides.model {
         apply_model_override(&mut config, provider, model);
     }

@@ -376,6 +376,24 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         hidden: false,
     },
     CommandSpec {
+        name: "/mcp",
+        category: CommandCategory::Tools,
+        summary: "List MCP servers/tools: /mcp reconnect [name] · /mcp trust <path>",
+        subcommands: &[
+            SubcommandSpec {
+                name: "reconnect",
+                summary: "Reconnect all trusted MCP servers or one by name",
+                needs_arg: false,
+            },
+            SubcommandSpec {
+                name: "trust",
+                summary: "Pin an MCP config file hash: /mcp trust <path>",
+                needs_arg: true,
+            },
+        ],
+        hidden: false,
+    },
+    CommandSpec {
         name: "/skills",
         category: CommandCategory::Tools,
         summary: "List discovered SKILL.md skills; /skill <name> [args]",
@@ -470,6 +488,13 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         hidden: true,
     },
     CommandSpec {
+        name: "/theme",
+        category: CommandCategory::Tools,
+        summary: "Choose a TUI color theme (auto, dark, light, contrast)",
+        subcommands: &[],
+        hidden: false,
+    },
+    CommandSpec {
         name: "/settings",
         category: CommandCategory::Tools,
         summary: "Configure TUI settings",
@@ -541,14 +566,10 @@ const IDLE_COMMANDS: &[&str] = &[
     "/export",
     "/init",
     "/leaf",
-    "/models",
-    "/variant",
     "/auth login",
     "/auth logout",
     "/auth use",
     "/plan approve",
-    "/thinking on",
-    "/thinking off",
     "/context files",
 ];
 

@@ -33,6 +33,12 @@ fn parse_todo_args(args: Value) -> Result<TodoArgs, ToolError> {
                 let hint = match action.as_deref() {
                     Some("update") => " (each update needs an `id` from the current list)",
                     Some("remove") => " (each remove needs an `id` from the current list)",
+                    Some(
+                        "pending" | "in_progress" | "in-progress" | "inprogress" | "done"
+                        | "completed" | "finished" | "cancelled" | "canceled",
+                    ) => {
+                        " (status values belong in `status`, not `op`; use {\"op\":\"update\",\"id\":<id>,\"status\":\"<status>\"})"
+                    }
                     _ => "",
                 };
                 return Err(ToolError::Message(format!(
@@ -363,6 +369,20 @@ fn render(items: &[TodoItem]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn status_in_op_reports_update_example() {
+        let error = parse_todo_args(json!({
+            "ops": [{"op": "in_progress", "status": "in_progress", "text": "x"}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("status values belong in `status`, not `op`"),
+            "{error}"
+        );
+        assert!(error.contains("\"op\":\"update\""), "{error}");
+    }
 
     #[test]
     fn missing_update_id_reports_the_offending_op() {

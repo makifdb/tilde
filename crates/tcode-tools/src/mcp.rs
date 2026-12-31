@@ -1,6 +1,7 @@
 use crate::oauth::{self, OAuthSettings};
 use crate::sandbox::Sandbox;
 use async_trait::async_trait;
+use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,7 +14,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tcode_core::util::sha256_hex;
 use tcode_core::{
-    RiskLevel, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolReview, ToolTier,
+    AttachmentBlock, RiskLevel, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolReview,
+    ToolTier,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -60,10 +62,10 @@ fn validate_mcp_http_url(name: &str, url: &str) -> Result<(), String> {
 
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
-    servers: HashMap<String, ServerConfig>,
+    servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ServerConfig {
     #[serde(default)]
     command: Option<String>,
@@ -606,8 +608,38 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
-fn content_text(result: &Value) -> String {
+/// Upper bound on images forwarded from one MCP tool result. Matches the
+/// per-request image budget in the provider attachment planner.
+const MAX_MCP_IMAGES: usize = 16;
+
+fn image_attachment(data: &str, name: Option<&str>) -> Option<AttachmentBlock> {
+    let data = data.trim();
+    let payload = match data.split_once("base64,") {
+        Some((prefix, rest)) if prefix.starts_with("data:") => rest,
+        _ => data,
+    };
+    if payload.len() > tcode_media::MAX_INPUT_BYTES as usize * 2 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    let name = name.and_then(|name| {
+        let trimmed = name.rsplit('/').next().unwrap_or(name).trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    tcode_media::normalize_image(&bytes, name)
+        .ok()
+        .map(|normalized| normalized.block)
+}
+
+/// Converts an MCP `tools/call` result into model-facing text plus any image
+/// attachments. Image blocks (and embedded image resources) are normalized
+/// through `tcode-media` so MCP screenshot servers reach vision models just
+/// like the built-in `read` tool.
+fn content_parts(result: &Value) -> (String, Vec<AttachmentBlock>) {
     let mut parts = Vec::new();
+    let mut attachments = Vec::new();
     if let Some(items) = result.get("content").and_then(Value::as_array) {
         for item in items {
             match item.get("type").and_then(Value::as_str) {
@@ -617,16 +649,80 @@ fn content_text(result: &Value) -> String {
                         .unwrap_or("")
                         .to_string(),
                 ),
+                Some("image") => {
+                    if attachments.len() >= MAX_MCP_IMAGES {
+                        parts.push("[image omitted: attachment limit reached]".to_string());
+                        continue;
+                    }
+                    let data = item.get("data").and_then(Value::as_str).unwrap_or("");
+                    let name = item.get("name").and_then(Value::as_str);
+                    match image_attachment(data, name) {
+                        Some(block) => {
+                            parts.push(format!("[image: {}]", block.card_label()));
+                            attachments.push(block);
+                        }
+                        None => parts
+                            .push("[image omitted: unsupported or invalid image data]".to_string()),
+                    }
+                }
+                Some("resource") => {
+                    let Some(resource) = item.get("resource") else {
+                        parts.push("[resource]".to_string());
+                        continue;
+                    };
+                    if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                        parts.push(text.to_string());
+                    } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                        let mime = resource
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if mime.starts_with("image/") {
+                            if attachments.len() >= MAX_MCP_IMAGES {
+                                parts.push("[image omitted: attachment limit reached]".to_string());
+                                continue;
+                            }
+                            let uri = resource.get("uri").and_then(Value::as_str);
+                            match image_attachment(blob, uri) {
+                                Some(block) => {
+                                    parts.push(format!("[image: {}]", block.card_label()));
+                                    attachments.push(block);
+                                }
+                                None => parts.push(
+                                    "[image omitted: unsupported or invalid image data]"
+                                        .to_string(),
+                                ),
+                            }
+                        } else {
+                            parts.push(format!(
+                                "[binary resource: {}]",
+                                resource
+                                    .get("uri")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("resource")
+                            ));
+                        }
+                    } else {
+                        parts.push(format!(
+                            "[resource: {}]",
+                            resource
+                                .get("uri")
+                                .and_then(Value::as_str)
+                                .unwrap_or("resource")
+                        ));
+                    }
+                }
                 Some(kind) => parts.push(format!("[{kind}]")),
                 None => {}
             }
         }
     }
-    if parts.is_empty() {
+    let text = if parts.is_empty() {
         result.to_string()
     } else {
         parts.join("\n")
-    }
+    };
+    (text, attachments)
 }
 
 #[async_trait]
@@ -673,17 +769,18 @@ impl Tool for McpTool {
                     .map_err(ToolError::Message)?
             }
         };
-        let text = content_text(&result);
+        let (text, attachments) = content_parts(&result);
         let is_error = result
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let summary = format!("MCP {}/{}", self.server, self.tool);
-        Ok(if is_error {
+        let output = if is_error {
             ToolOutput::error(text, summary)
         } else {
             ToolOutput::new(text, summary)
-        })
+        };
+        Ok(output.with_attachments(attachments))
     }
 }
 
@@ -971,6 +1068,466 @@ pub async fn register_mcp_servers_trusted(
     Ok(count)
 }
 
+/// User-level MCP config path (`$XDG_CONFIG_HOME/tcode/mcp.json`).
+pub fn default_user_mcp_config_path() -> PathBuf {
+    config_dir_fallback().join("mcp.json")
+}
+
+/// Project-level MCP config path (`.mcp.json` in the working directory).
+pub fn project_mcp_config_path(cwd: &Path) -> PathBuf {
+    cwd.join(".mcp.json")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpConfigSource {
+    Explicit,
+    User,
+    Project,
+}
+
+/// Sanitized snapshot of one configured MCP server for `/mcp` and diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub source: String,
+    pub transport: String,
+    pub trusted: bool,
+    pub oauth: bool,
+    pub oauth_authenticated: bool,
+    pub tools: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Snapshot returned by [`McpRuntime::snapshot`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpSnapshot {
+    pub servers: Vec<McpServerInfo>,
+    pub warnings: Vec<String>,
+}
+
+struct McpRuntimeServer {
+    info: McpServerInfo,
+    config: Option<ServerConfig>,
+    cwd: PathBuf,
+    sandbox: Option<Sandbox>,
+    client: Option<Arc<Mutex<McpClient>>>,
+}
+
+struct ReconnectTarget {
+    server_name: String,
+    config: ServerConfig,
+    cwd: PathBuf,
+    sandbox: Option<Sandbox>,
+    client: Option<Arc<Mutex<McpClient>>>,
+}
+
+/// Live MCP server state shared by the tool registry and the TUI `/mcp`
+/// command. Server clients are shared with the registered MCP tools, so a
+/// successful reconnect replaces the transport under the same tool entries.
+pub struct McpRuntime {
+    servers: std::sync::Mutex<Vec<McpRuntimeServer>>,
+    warnings: std::sync::Mutex<Vec<String>>,
+}
+
+impl Default for McpRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpRuntime {
+    pub fn new() -> Self {
+        Self {
+            servers: std::sync::Mutex::new(Vec::new()),
+            warnings: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push_warning(&self, warning: String) {
+        let mut warnings = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        warnings.push(warning);
+    }
+
+    fn push_server(&self, server: McpRuntimeServer) {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        servers.push(server);
+    }
+
+    /// Current server list, trust/OAuth state and warnings.
+    pub fn snapshot(&self) -> McpSnapshot {
+        let servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let warnings = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        McpSnapshot {
+            servers: servers.iter().map(|server| server.info.clone()).collect(),
+            warnings: warnings.clone(),
+        }
+    }
+
+    /// Reconnects every trusted configured server, or one named server.
+    /// Returns a one-line summary; individual failures are reported in it.
+    pub async fn reconnect(&self, name: Option<&str>) -> Result<String, String> {
+        let targets: Vec<ReconnectTarget> = {
+            let servers = self
+                .servers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            servers
+                .iter()
+                .filter(|server| {
+                    name.is_none_or(|wanted| server.info.name == wanted)
+                        && server.info.trusted
+                        && server.config.is_some()
+                })
+                .map(|server| ReconnectTarget {
+                    server_name: server.info.name.clone(),
+                    config: server.config.clone().expect("checked above"),
+                    cwd: server.cwd.clone(),
+                    sandbox: server.sandbox.clone(),
+                    client: server.client.clone(),
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(match name {
+                Some(name) => format!("no trusted MCP server named {name}"),
+                None => "no trusted MCP servers configured".to_string(),
+            });
+        }
+        let mut reconnected = Vec::new();
+        let mut failed = Vec::new();
+        for ReconnectTarget {
+            server_name,
+            config,
+            cwd,
+            sandbox,
+            client: existing_client,
+        } in targets
+        {
+            match McpClient::connect(&server_name, &config, &cwd, sandbox.as_ref()).await {
+                Ok(mut client) => match client.list_tools().await {
+                    Ok(tools) => {
+                        let tool_names: Vec<String> =
+                            tools.into_iter().map(|tool| tool.name).collect();
+                        if let Some(existing) = existing_client {
+                            let mut guard = existing.lock().await;
+                            *guard = client;
+                            let mut servers = self
+                                .servers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(entry) = servers
+                                .iter_mut()
+                                .find(|entry| entry.info.name == server_name)
+                            {
+                                entry.info.tools = tool_names;
+                                entry.info.error = None;
+                            }
+                            reconnected.push(server_name);
+                        } else {
+                            let mut servers = self
+                                .servers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(entry) = servers
+                                .iter_mut()
+                                .find(|entry| entry.info.name == server_name)
+                            {
+                                entry.info.tools = tool_names;
+                                entry.info.error = Some(
+                                    "reconnected; restart tcode to register its tools".to_string(),
+                                );
+                            }
+                            failed.push(format!(
+                                "{server_name}: reconnected, restart tcode to load its tools"
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        self.record_error(&server_name, &error);
+                        failed.push(format!("{server_name}: {error}"));
+                    }
+                },
+                Err(error) => {
+                    self.record_error(&server_name, &error);
+                    failed.push(format!("{server_name}: {error}"));
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        if !reconnected.is_empty() {
+            parts.push(format!("reconnected {}", reconnected.join(", ")));
+        }
+        if !failed.is_empty() {
+            parts.push(format!("failed: {}", failed.join("; ")));
+        }
+        Ok(format!("mcp: {}", parts.join(" · ")))
+    }
+
+    fn record_error(&self, server_name: &str, error: &str) {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = servers
+            .iter_mut()
+            .find(|entry| entry.info.name == server_name)
+        {
+            entry.info.error = Some(error.to_string());
+        }
+    }
+}
+
+/// Result of loading explicit and auto-discovered MCP configs.
+pub struct McpLoadOutcome {
+    pub runtime: Arc<McpRuntime>,
+    pub tools: usize,
+    pub warnings: Vec<String>,
+}
+
+struct ConfigSourceOptions<'a> {
+    trust_new: bool,
+    trust_file: Option<&'a Path>,
+    sandbox: Option<&'a Sandbox>,
+    cwd: &'a Path,
+}
+
+async fn register_config_source(
+    registry: &mut ToolRegistry,
+    runtime: &Arc<McpRuntime>,
+    path: &Path,
+    source: McpConfigSource,
+    options: &ConfigSourceOptions<'_>,
+    seen_servers: &mut std::collections::HashSet<String>,
+) -> Result<usize, String> {
+    let ConfigSourceOptions {
+        trust_new,
+        trust_file,
+        sandbox,
+        cwd,
+    } = *options;
+    let strict = source == McpConfigSource::Explicit;
+    if !path.is_file() {
+        if strict {
+            return Err(format!(
+                "cannot read MCP config {}: file not found",
+                path.display()
+            ));
+        }
+        return Ok(0);
+    }
+    let (bytes, trusted, trust_note) = match source {
+        McpConfigSource::Explicit => (verify_or_trust(path, trust_new, trust_file)?, true, None),
+        McpConfigSource::User => (
+            std::fs::read(path)
+                .map_err(|error| format!("cannot read MCP config {}: {error}", path.display()))?,
+            true,
+            None,
+        ),
+        McpConfigSource::Project => match verify_or_trust(path, trust_new, trust_file) {
+            Ok(bytes) => (bytes, true, None),
+            Err(error) => {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                (bytes, false, Some(error))
+            }
+        },
+    };
+    let config: ConfigFile = match serde_json::from_slice(&bytes) {
+        Ok(config) => config,
+        Err(error) => {
+            let message = format!("invalid MCP config {}: {error}", path.display());
+            if strict {
+                return Err(message);
+            }
+            runtime.push_warning(message);
+            return Ok(0);
+        }
+    };
+    let mut count = 0;
+    for (server_name, server) in config.servers {
+        if !seen_servers.insert(server_name.clone()) {
+            runtime.push_warning(format!(
+                "mcp server {server_name} from {} ignored: duplicate server name",
+                path.display()
+            ));
+            continue;
+        }
+        let transport = if server.url.is_some() {
+            "http"
+        } else {
+            "stdio"
+        };
+        let oauth_configured = server.oauth.is_some();
+        let oauth_authenticated = server
+            .oauth
+            .as_ref()
+            .zip(server.url.as_deref())
+            .is_some_and(|(settings, url)| oauth::has_current_token(settings, url));
+        let mut info = McpServerInfo {
+            name: server_name.clone(),
+            source: path.display().to_string(),
+            transport: transport.to_string(),
+            trusted,
+            oauth: oauth_configured,
+            oauth_authenticated,
+            tools: Vec::new(),
+            error: None,
+        };
+        if !trusted {
+            let error = trust_note.clone().unwrap_or_else(|| {
+                format!(
+                    "MCP config {} is not trusted; run `tcode mcp trust {}` or pass --trust-mcp",
+                    path.display(),
+                    path.display()
+                )
+            });
+            info.error = Some(error.clone());
+            runtime.push_warning(format!("mcp server {server_name} skipped: {error}"));
+            runtime.push_server(McpRuntimeServer {
+                info,
+                config: Some(server),
+                cwd: cwd.to_path_buf(),
+                sandbox: sandbox.cloned(),
+                client: None,
+            });
+            continue;
+        }
+        let mut client = match McpClient::connect(&server_name, &server, cwd, sandbox).await {
+            Ok(client) => client,
+            Err(error) => {
+                if strict {
+                    return Err(error);
+                }
+                info.error = Some(error.clone());
+                runtime.push_warning(format!("mcp server {server_name}: {error}"));
+                runtime.push_server(McpRuntimeServer {
+                    info,
+                    config: Some(server),
+                    cwd: cwd.to_path_buf(),
+                    sandbox: sandbox.cloned(),
+                    client: None,
+                });
+                continue;
+            }
+        };
+        let tools = match client.list_tools().await {
+            Ok(tools) => tools,
+            Err(error) => {
+                if strict {
+                    return Err(error);
+                }
+                info.error = Some(error.clone());
+                runtime.push_warning(format!("mcp server {server_name}: {error}"));
+                runtime.push_server(McpRuntimeServer {
+                    info,
+                    config: Some(server),
+                    cwd: cwd.to_path_buf(),
+                    sandbox: sandbox.cloned(),
+                    client: None,
+                });
+                continue;
+            }
+        };
+        let client = Arc::new(Mutex::new(client));
+        for tool in tools {
+            info.tools.push(tool.name.clone());
+            let name = format!("mcp__{}__{}", sanitize(&server_name), sanitize(&tool.name));
+            let description = if tool.description.is_empty() {
+                format!("MCP tool {} from {}", tool.name, server_name)
+            } else {
+                format!("[MCP:{}] {}", server_name, tool.description)
+            };
+            registry.register(McpTool {
+                name,
+                server: server_name.clone(),
+                tool: tool.name,
+                description,
+                schema: tool.input_schema,
+                client: client.clone(),
+            });
+            count += 1;
+        }
+        runtime.push_server(McpRuntimeServer {
+            info,
+            config: Some(server),
+            cwd: cwd.to_path_buf(),
+            sandbox: sandbox.cloned(),
+            client: Some(client),
+        });
+    }
+    Ok(count)
+}
+
+/// Loads the explicit `--mcp-config` (if any), the user `mcp.json`, and the
+/// project `.mcp.json` (trust-gated). Explicit configs keep strict error
+/// handling; auto-discovered configs record per-server errors and warnings in
+/// the returned [`McpLoadOutcome`].
+pub async fn register_mcp_servers_from_configs(
+    registry: &mut ToolRegistry,
+    explicit: Option<&Path>,
+    trust_new: bool,
+    trust_file: Option<&Path>,
+    sandbox: Option<&Sandbox>,
+    cwd: &Path,
+) -> Result<McpLoadOutcome, String> {
+    let runtime = Arc::new(McpRuntime::new());
+    let mut seen_servers = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut sources: Vec<(PathBuf, McpConfigSource)> = Vec::new();
+    let mut add_source = |path: PathBuf, source: McpConfigSource| {
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if seen_paths.insert(key) {
+            sources.push((path, source));
+        }
+    };
+    if let Some(explicit) = explicit {
+        add_source(explicit.to_path_buf(), McpConfigSource::Explicit);
+    }
+    let user_path = default_user_mcp_config_path();
+    if user_path.is_file() {
+        add_source(user_path, McpConfigSource::User);
+    }
+    let project_path = project_mcp_config_path(cwd);
+    if project_path.is_file() {
+        add_source(project_path, McpConfigSource::Project);
+    }
+    let options = ConfigSourceOptions {
+        trust_new,
+        trust_file,
+        sandbox,
+        cwd,
+    };
+    let mut tools = 0usize;
+    for (path, source) in sources {
+        tools += register_config_source(
+            registry,
+            &runtime,
+            &path,
+            source,
+            &options,
+            &mut seen_servers,
+        )
+        .await?;
+    }
+    let warnings = runtime.snapshot().warnings;
+    Ok(McpLoadOutcome {
+        runtime,
+        tools,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1664,114 @@ mod tests {
             .arg("--version")
             .output()
             .is_ok()
+    }
+
+    #[test]
+    fn content_parts_converts_images_and_keeps_text() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let result = json!({
+            "content": [
+                {"type": "text", "text": "screenshot attached"},
+                {"type": "image", "data": png, "mimeType": "image/png"},
+                {"type": "image", "data": "not-base64", "mimeType": "image/png"},
+                {"type": "resource", "resource": {
+                    "uri": "mcp://shot.png",
+                    "mimeType": "image/png",
+                    "blob": png
+                }}
+            ]
+        });
+        let (text, attachments) = content_parts(&result);
+        assert!(text.contains("screenshot attached"), "{text}");
+        assert!(text.contains("[image:"), "{text}");
+        assert!(text.contains("image omitted"), "{text}");
+        assert_eq!(attachments.len(), 2);
+        assert!(attachments
+            .iter()
+            .all(|block| block.mime.as_ref() == "image/png"));
+    }
+
+    #[tokio::test]
+    async fn project_mcp_config_requires_trust_before_connecting() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mcp_echo.py");
+        let dir = std::env::temp_dir().join(format!(
+            "tcode-mcp-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join(".mcp.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "servers": {"echo": {"command": "python3", "args": [fixture]}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let trust = dir.join("mcp-trust.json");
+        let mut registry = ToolRegistry::new();
+        let runtime = Arc::new(McpRuntime::new());
+        let mut seen = std::collections::HashSet::new();
+        let untrusted = register_config_source(
+            &mut registry,
+            &runtime,
+            &config,
+            McpConfigSource::Project,
+            &ConfigSourceOptions {
+                trust_new: false,
+                trust_file: Some(&trust),
+                sandbox: None,
+                cwd: &dir,
+            },
+            &mut seen,
+        )
+        .await
+        .unwrap();
+        assert_eq!(untrusted, 0);
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.servers.len(), 1);
+        assert!(!snapshot.servers[0].trusted);
+        assert!(snapshot.servers[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not trusted")));
+        assert!(registry.get("mcp__echo__echo").is_none());
+
+        let mut registry = ToolRegistry::new();
+        let runtime = Arc::new(McpRuntime::new());
+        let mut seen = std::collections::HashSet::new();
+        let trusted = register_config_source(
+            &mut registry,
+            &runtime,
+            &config,
+            McpConfigSource::Project,
+            &ConfigSourceOptions {
+                trust_new: true,
+                trust_file: Some(&trust),
+                sandbox: None,
+                cwd: &dir,
+            },
+            &mut seen,
+        )
+        .await
+        .unwrap();
+        assert_eq!(trusted, 1);
+        let snapshot = runtime.snapshot();
+        assert!(snapshot.servers[0].trusted);
+        assert_eq!(snapshot.servers[0].tools, vec!["echo".to_string()]);
+        assert!(registry.get("mcp__echo__echo").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

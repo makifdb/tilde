@@ -109,6 +109,32 @@ pub(super) fn tool_preview(summary: &str) -> String {
     preview
 }
 
+/// Builds a throttled progress callback that emits `AgentEvent::ToolProgress`
+/// at most about ten times per second. The final tool result still arrives
+/// through the ordinary `ToolOutput` event.
+fn tool_progress_sink(
+    events: &UnboundedSender<AgentEvent>,
+    call_id: std::sync::Arc<str>,
+) -> crate::tool::ToolProgress {
+    let events = events.clone();
+    let last = Mutex::new(None::<Instant>);
+    Arc::new(move |chunk: &str| {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let chunk: String = chunk.chars().take(16 * 1024).collect();
+        let _ = events.send(AgentEvent::ToolProgress {
+            call_id: call_id.clone(),
+            chunk,
+        });
+    })
+}
+
 impl Agent {
     /// Approves all calls first, then runs consecutive parallel-safe tools
     /// concurrently while writes/exec stay serial barriers. Results are
@@ -230,6 +256,23 @@ impl Agent {
                 outcomes[index] = Some(error_outcome(&call, message));
                 continue;
             }
+            if call.name.as_ref() == "tool_search" {
+                // Activate matching lazy tools before sibling calls in this
+                // same batch are validated, so `tool_search` + its result can
+                // be emitted together. The search itself has still gone
+                // through preflight, review, approval and hooks above.
+                let started = Instant::now();
+                let result = tool
+                    .execute(&self.tool_context, args, cancel.child_token())
+                    .await;
+                let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let outcome = outcome_from_result(call, result, duration_ms);
+                for name in &outcome.activate {
+                    self.activate_tool(name);
+                }
+                outcomes[index] = Some(outcome);
+                continue;
+            }
             ready.push(PreparedCall {
                 index,
                 call,
@@ -267,9 +310,15 @@ impl Agent {
                 }
             }
             let started = Instant::now();
+            let progress = tool_progress_sink(&self.events, prepared.call.id.clone());
             let result = prepared
                 .tool
-                .execute(&self.tool_context, prepared.args, cancel.clone())
+                .execute_with_progress(
+                    &self.tool_context,
+                    prepared.args,
+                    cancel.clone(),
+                    Some(progress),
+                )
                 .await;
             let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             outcomes[prepared.index] =
@@ -338,11 +387,12 @@ impl Agent {
         for prepared in group {
             let context = self.tool_context.clone();
             let tool_cancel = cancel.clone();
+            let progress = tool_progress_sink(&self.events, prepared.call.id.clone());
             set.spawn(async move {
                 let started = Instant::now();
                 let result = prepared
                     .tool
-                    .execute(&context, prepared.args, tool_cancel)
+                    .execute_with_progress(&context, prepared.args, tool_cancel, Some(progress))
                     .await;
                 let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 (prepared.index, prepared.call, result, duration_ms)

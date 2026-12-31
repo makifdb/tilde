@@ -838,6 +838,7 @@ fn child_config_has_no_hardcoded_context_or_turn_caps() {
         ChildOverrides::default(),
     );
     assert_eq!(config.max_turns, 0);
+    assert_eq!(config.soft_turn_budget, DEFAULT_SUBAGENT_TURN_BUDGET);
     assert_eq!(config.context_window_tokens, 321_000);
     assert_eq!(config.keep_recent, 9);
     assert_eq!(config.keep_recent_tokens, 44_000);
@@ -884,6 +885,45 @@ async fn subagent_runs_past_the_old_eight_turn_cap_by_default() {
     let entry = manager.get(1).expect("task entry");
     assert_eq!(entry.status, SubagentStatus::Completed);
     assert!(!entry.result.unwrap().partial);
+}
+
+#[tokio::test]
+async fn soft_turn_budget_wraps_up_and_forces_partial_result() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let ctx = ToolContext::new(dir.path(), &[]).unwrap();
+    let mut scripts = read_turns(5);
+    scripts.push(scripted_text("soft summary"));
+    let scripted = Arc::new(ScriptedProvider::new(scripts));
+    let provider: Arc<dyn Provider> = scripted.clone();
+    let manager = Arc::new(SubagentManager::new());
+    let tool =
+        TaskTool::new(provider, AgentConfig::default(), false).with_manager(Arc::clone(&manager));
+    let out = tool
+        .execute(
+            &ctx,
+            json!({"prompt": "audit", "turn_budget": 4, "background": false}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "soft summary");
+    assert!(out.summary.contains("(partial)"), "{}", out.summary);
+    let requests = scripted.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests[4]
+            .messages
+            .last()
+            .is_some_and(|message| message.text().contains("Soft turn budget reached")),
+        "turn 5 should carry the wrap-up prompt"
+    );
+    assert!(
+        requests[5].tools.is_empty(),
+        "the 1.5x budget turn must disable tools"
+    );
+    let entry = manager.get(1).expect("task entry");
+    assert_eq!(entry.status, SubagentStatus::Partial);
 }
 
 #[tokio::test]

@@ -197,6 +197,10 @@ impl ToolError {
     }
 }
 
+/// Best-effort live output sink for a running tool call. Tools throttle their
+/// own updates; the model never sees these chunks (only the final result).
+pub type ToolProgress = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
@@ -243,6 +247,20 @@ pub trait Tool: Send + Sync {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError>;
+
+    /// Same as [`Tool::execute`], with an optional live-output callback for
+    /// UIs. Tools that produce incremental output (for example `bash`)
+    /// override this; the default ignores the callback.
+    async fn execute_with_progress(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+        cancel: CancellationToken,
+        progress: Option<ToolProgress>,
+    ) -> Result<ToolOutput, ToolError> {
+        let _ = progress;
+        self.execute(ctx, args, cancel).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

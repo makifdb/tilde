@@ -75,6 +75,10 @@ pub struct AgentConfig {
     /// Thinking variant for the model: `off` or one of its effort levels.
     pub reasoning_effort: Option<String>,
     pub max_turns: u32,
+    /// Soft turn budget for long-running child agents. Zero disables it. When
+    /// crossed, the agent gets a wrap-up prompt; at 1.5x it is forced into a
+    /// final text-only turn and returns a partial result.
+    pub soft_turn_budget: u32,
     /// Effective context window used for compaction estimates; synced from the
     /// catalog on model switches unless `context_window_pinned` is set.
     pub context_window_tokens: usize,
@@ -123,6 +127,7 @@ impl Default for AgentConfig {
             temperature: None,
             reasoning_effort: None,
             max_turns: 100,
+            soft_turn_budget: 0,
             context_window_tokens: crate::models::DEFAULT_CONTEXT_WINDOW_TOKENS,
             context_window_pinned: false,
             compact_threshold: 0.8,
@@ -218,6 +223,9 @@ pub struct FileConfig {
     /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
+    /// TUI color theme: auto | dark | light | contrast.
+    #[serde(default)]
+    pub theme: Option<String>,
     /// Recently selected models as `provider/model`, newest first (user config only).
     #[serde(default)]
     pub recent_models: Vec<String>,
@@ -381,6 +389,7 @@ impl LoadedConfig {
         validate_catalog_url(&mut loaded.user, &mut warnings);
         validate_mode(&mut loaded.user, &mut warnings);
         validate_edit_diff_style(&mut loaded.user, &mut warnings);
+        validate_theme(&mut loaded.user, &mut warnings);
         validate_compaction(&mut loaded.user, &mut warnings);
         loaded.warnings = warnings;
         Ok(loaded)
@@ -491,6 +500,11 @@ impl LoadedConfig {
             .as_deref()
             .and_then(EditDiffStyle::parse)
             .unwrap_or_default()
+    }
+
+    /// TUI color theme: `auto`, `dark`, `light` or `contrast`.
+    pub fn theme(&self) -> &str {
+        self.user.theme.as_deref().unwrap_or("auto")
     }
 
     /// Recently selected `provider/model` entries, newest first, deduplicated
@@ -778,6 +792,65 @@ pub fn save_user_selection(path: &Path, selection: &SelectionUpdate<'_>) -> Resu
     write_config_atomic(path, &bytes)
 }
 
+/// Writes the TUI theme selection to the user config while keeping comments,
+/// key order and unrelated tables intact.
+pub fn save_user_theme(path: &Path, theme: &str) -> Result<(), String> {
+    let theme = match theme.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "dark" => "dark",
+        "light" => "light",
+        "contrast" | "high-contrast" | "high_contrast" => "contrast",
+        _ => return Err(format!("unknown theme {theme:?}")),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create config dir {}: {error}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to overwrite symlinked config file {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect config file {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(format!(
+                "cannot read config file {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| format!("invalid config file {}: {error}", path.display()))?;
+    if doc.get("theme").and_then(|item| item.as_str()) == Some(theme) {
+        return Ok(());
+    }
+    doc["theme"] = toml_edit::value(theme);
+    let mut bytes = doc.to_string().into_bytes();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    write_config_atomic(path, &bytes)
+}
+
 fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let existing_permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
@@ -869,6 +942,10 @@ fn sanitize_project(
         disallowed.push("edit_diff_style");
         config.edit_diff_style = None;
     }
+    if config.theme.is_some() {
+        disallowed.push("theme");
+        config.theme = None;
+    }
     if !config.recent_models.is_empty() {
         disallowed.push("recent_models");
         config.recent_models.clear();
@@ -917,6 +994,19 @@ fn validate_mode(config: &mut FileConfig, warnings: &mut Vec<String>) {
             "manual" | "auto" | "yolo" | "plan" => config.mode = Some(normalized),
             _ => warnings.push(format!(
                 "mode {mode:?} is not manual, auto, yolo or plan; ignoring"
+            )),
+        }
+    }
+}
+
+fn validate_theme(config: &mut FileConfig, warnings: &mut Vec<String>) {
+    if let Some(theme) = config.theme.take() {
+        let normalized = theme.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "auto" | "dark" | "light" | "contrast" => config.theme = Some(normalized),
+            "high-contrast" | "high_contrast" => config.theme = Some("contrast".to_string()),
+            _ => warnings.push(format!(
+                "theme {theme:?} is not auto, dark, light or contrast; ignoring"
             )),
         }
     }

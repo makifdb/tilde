@@ -58,6 +58,8 @@ tools: read, glob, grep, edit, bash
 model: deepseek-flash
 variant: high
 thinking: on
+max_turns: 40
+turn_budget: 200
 ---
 You run the test suite and fix failures inside your scope. Report changed files.
 ```
@@ -69,6 +71,9 @@ You run the test suite and fix failures inside your scope. Report changed files.
   to safe commands).
 - `model`, `variant` and `thinking` set defaults when the tool call does not
   override them.
+- `max_turns` is an optional hard turn cap (the final turn is a text-only
+  summary) and `turn_budget` is the soft budget (default 200 requests: wrap-up
+  prompt at the budget, forced partial summary at 1.5×; `0` disables it).
 
 A built-in `reviewer` profile (`read`, `glob`, `grep`, `index`, `bash`) backs
 `/review` and is available to the model as `agent_reviewer`. A profile of your
@@ -170,11 +175,22 @@ tools.
 
 ## MCP servers
 
-MCP: `--mcp-config <file>` loads stdio or Streamable HTTP servers. Their tools are
-registered lazily as `mcp__<server>__<tool>`: call `tool_search` to find and expose
-the needed tools on the next turn. HTTP servers may return JSON or
-`text/event-stream`; `Mcp-Session-Id` and custom headers are forwarded. MCP tools
-use Exec approval, have a 60s call timeout and are called serially per server.
+MCP servers load from three places: the user config
+`$XDG_CONFIG_HOME/tcode/mcp.json` (trusted as your own config), `.mcp.json` in
+the working directory (trust-gated like any project file; untrusted configs are
+listed by `/mcp` but not connected), and an explicit `--mcp-config <file>`. All
+three use the same JSON shape. Their tools are registered lazily as
+`mcp__<server>__<tool>`: call `tool_search` to find and expose the needed tools;
+matching tools become callable immediately, including sibling calls in the same
+assistant message. HTTP servers may return JSON or `text/event-stream`;
+`Mcp-Session-Id` and custom headers are forwarded. MCP tools use Exec approval,
+have a 60s call timeout and are called serially per server. MCP tool results
+with `image` content blocks (or embedded image resources) are normalized into
+model attachments, so screenshot/browser MCP servers work with vision models.
+Inside the TUI, `/mcp` lists servers, trust/OAuth status and tools, `/mcp
+<name>` shows one server, `/mcp reconnect [name]` reconnects connected servers,
+and `/mcp trust <path>` pins a config file (`tcode mcp trust|list` does the same
+from the CLI).
 ```json
 {
   "servers": {
@@ -207,12 +223,14 @@ The browser/code URL is always printed; `no_browser` skips launching it. For
 authorization-code DCR, provide a loopback `redirect_uri` so the registered client
 has a callback URI. Anonymous DCR and `client_secret_post` are supported; mTLS and
 private_key_jwt are not. `redirect_uri` must be loopback. MCP configs require a
-pinned SHA-256 trust record (`tcode mcp trust`, `mcp list`, or `--trust-mcp`);
-changed configs are rejected until re-trusted. Stdio servers run under the bash
+pinned SHA-256 trust record (`tcode mcp trust`, `mcp list`, `--trust-mcp`, or
+`/mcp trust`); changed project configs are rejected until re-trusted, while the
+user-level `mcp.json` is trusted by ownership. Stdio servers run under the bash
 sandbox when `--sandbox` is active; without a sandbox they run as trusted
 processes. Remote URLs/headers are trusted too — do not load untrusted configs.
 Lazy MCP tools are intentionally absent from the provider tool list until
-`tool_search` activates them; direct calls before activation are rejected.
+`tool_search` activates them; direct calls before activation are rejected
+unless a `tool_search` call in the same batch activates them first.
 Activated schemas are appended after the existing tool list so the old schema
 prefix stays cache-stable, and they are restored from the session log on resume
 so stored tool calls remain valid.

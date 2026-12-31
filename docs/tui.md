@@ -27,7 +27,11 @@ command without running it, and `Enter` runs it. The completion suffix appears i
 the cursor. `/models` opens the model picker (catalog and prices); choosing a
 model with thinking support then opens its variant picker (`off`, `low`, `high`,
 `max`). `Alt+T` cycles the current model's variant without opening a menu, and
-`/variant [off|low|high|max|default]` selects one directly. The statusline shows
+`/variant [off|low|high|max|default]` selects one directly. `/models`,
+`/variant` and `/thinking on|off` also work while a run is active: a
+same-provider change is shown in the picker/status bar and applied on the next
+provider request of the active run. Switching providers requires an idle agent
+(abort with `Esc` or wait for the run to finish). The statusline shows
 the effective level (for example `deepseek-flash:high`). Thinking content is
 streamed and stored with the turn; `Ctrl+T` shows or hides the dim `∴` blocks,
 `/thinking on|off` enables or disables model thinking, writing `thinking` to
@@ -60,7 +64,12 @@ the collapsed preview keeps changed rows plus nearby context (up to 8 lines,
 ending with `… +N more lines · Ctrl+O`); other calls keep their body hidden.
 `/settings` lets you pick the edit diff style (`default`, `gutter`, `dual`,
 `inline`, `side_by_side`, `gutter_inline`) with a live preview above the picker;
-it is saved as `edit_diff_style` and defaults to `default`.
+it is saved as `edit_diff_style` and defaults to `default`. `/theme` picks a
+TUI palette (`auto`, `dark`, `light`, `contrast`); `auto` follows the terminal
+background from `COLORFGBG` (dark fallback). The choice is saved as `theme` and
+applies immediately, including syntax colors and cached transcript rows. While
+a tool is running, its card shows the last lines of streamed output (for
+example `bash` progress) before the final result replaces the live card.
 `/toolcalls full` widens previews (Bash tail, Grep/Glob/Search/Index head,
 Write/Edit diff up to 12 lines); failed calls always show their error tail. Long
 headers and tool-output preview lines are clipped with `…` instead of hard-wrapped,
@@ -210,6 +219,10 @@ config/auth paths, context window and tool output budget; `/context` shows the
 context window, last request size, compaction threshold, wall-time cap and
 message count, while `/context files` lists the loaded AGENTS.md/CLAUDE.md
 files, imports and warnings.
+`/mcp` lists configured MCP servers with trust/OAuth status and tools; `/mcp
+<name>` shows one server, `/mcp reconnect [name]` reconnects connected servers,
+and `/mcp trust <path>` pins an MCP config file. `/theme` chooses the TUI
+palette (`auto|dark|light|contrast`) and persists it to the user config.
 `/toolcalls quiet|full` sets the tool-card density; `/keys` lists global bindings
 and `/help` lists local commands grouped by category. `--max-cost-usd` warns at 80% and stops with a budget
 error when the estimated session cost reaches the cap; `--max-wall-seconds` does
@@ -360,4 +373,4 @@ Session commands in the TUI:
   diagnostics; `TCODE_LOG_LEVEL`/`TCODE_LOG_FILE` configure it.
 - `/context` shows context window usage, compaction threshold and message count;
   `/context files` lists loaded instruction files, imports and warnings.
-Session-changing commands require an idle agent; press `Esc` to cancel an active run first.
+Session-changing commands require an idle agent; press `Esc` to cancel an active run first. `/models`, `/variant` and `/thinking on|off` are allowed during a run and apply to the next provider request (same-provider models only).

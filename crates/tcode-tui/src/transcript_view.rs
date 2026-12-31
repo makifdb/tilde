@@ -38,6 +38,7 @@ pub(crate) struct LayoutConfig {
     pub show_reasoning: bool,
     pub edit_diff_style: EditDiffStyle,
     pub hyperlinks: bool,
+    pub theme_generation: u64,
 }
 
 #[derive(Debug)]
@@ -1375,8 +1376,8 @@ pub(crate) fn render_viewport(
 mod tests {
     use super::*;
     use crate::{
-        append_cell_lines, line_plain, stored_line_view, transcript_lines, Style, ToolVerbosity,
-        TranscriptCell,
+        append_cell_lines, line_plain, stored_line_view, theme, transcript_lines, Style,
+        ToolVerbosity, TranscriptCell,
     };
     use ratatui::text::Span;
 
@@ -1427,6 +1428,7 @@ mod tests {
             show_reasoning,
             edit_diff_style: EditDiffStyle::Current,
             hyperlinks: false,
+            theme_generation: theme::generation(),
         }
     }
 
@@ -1467,6 +1469,7 @@ mod tests {
                             show_reasoning,
                             edit_diff_style: EditDiffStyle::Current,
                             hyperlinks: false,
+                            theme_generation: theme::generation(),
                         };
                         let expected_stored =
                             transcript_lines(&cells, width, expanded, verbosity, show_reasoning);

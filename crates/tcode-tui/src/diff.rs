@@ -338,16 +338,16 @@ fn row_content_spans(hunk: &DiffHunk, language: Option<&str>) -> Vec<Vec<Span<'s
 
 fn kind_fg(kind: DiffKind) -> Color {
     match kind {
-        DiffKind::Added => theme::DIFF_ADD_FG,
-        DiffKind::Removed => theme::DIFF_DEL_FG,
-        DiffKind::Context => theme::SUBTLE,
+        DiffKind::Added => theme::diff_add_fg(),
+        DiffKind::Removed => theme::diff_del_fg(),
+        DiffKind::Context => theme::subtle_color(),
     }
 }
 
 fn kind_bg(kind: DiffKind) -> Option<Color> {
     match kind {
-        DiffKind::Added => Some(theme::DIFF_ADD_BG),
-        DiffKind::Removed => Some(theme::DIFF_DEL_BG),
+        DiffKind::Added => Some(theme::diff_add_bg()),
+        DiffKind::Removed => Some(theme::diff_del_bg()),
         DiffKind::Context => None,
     }
 }
@@ -467,7 +467,7 @@ fn render_current(
                 if line_index == 0 {
                     spans.push(Span::styled(
                         format!("{:>number_width$} ", row.number),
-                        Style::default().fg(theme::MUTED),
+                        Style::default().fg(theme::muted_color()),
                     ));
                     spans.push(Span::styled(sign.to_string(), Style::default().fg(fg)));
                 } else {
@@ -533,7 +533,7 @@ fn render_gutter(
             rendered_any = true;
             let fg = kind_fg(row.kind);
             let (bar, bar_color) = match row.kind {
-                DiffKind::Context => ("│", theme::MUTED),
+                DiffKind::Context => ("│", theme::muted_color()),
                 _ => ("▌", fg),
             };
             let spans = explained
@@ -562,7 +562,7 @@ fn render_gutter(
                         Span::styled(format!("{bar} "), Style::default().fg(bar_color)),
                         Span::styled(
                             format!("{:>number_width$} ", row.number),
-                            Style::default().fg(theme::MUTED),
+                            Style::default().fg(theme::muted_color()),
                         ),
                         Span::styled(kind_sign(row.kind), Style::default().fg(fg)),
                     ]
@@ -608,16 +608,16 @@ fn render_dual_numbers(
             rendered_any = true;
             let fg = kind_fg(row.kind);
             let (bar, bar_color) = match row.kind {
-                DiffKind::Context => ("│", theme::MUTED),
+                DiffKind::Context => ("│", theme::muted_color()),
                 _ => ("▌", fg),
             };
             let old_style = match row.kind {
-                DiffKind::Removed => Style::default().fg(theme::DIFF_DEL_FG),
-                _ => Style::default().fg(theme::MUTED),
+                DiffKind::Removed => Style::default().fg(theme::diff_del_fg()),
+                _ => Style::default().fg(theme::muted_color()),
             };
             let new_style = match row.kind {
-                DiffKind::Added => Style::default().fg(theme::DIFF_ADD_FG),
-                _ => Style::default().fg(theme::MUTED),
+                DiffKind::Added => Style::default().fg(theme::diff_add_fg()),
+                _ => Style::default().fg(theme::muted_color()),
             };
             let old_text = row
                 .old_number
@@ -711,7 +711,7 @@ fn render_inline_emphasis(
                 if line_index == 0 {
                     spans.push(Span::styled(
                         format!("{:>number_width$} ", row.number),
-                        Style::default().fg(theme::MUTED),
+                        Style::default().fg(theme::muted_color()),
                     ));
                     spans.push(Span::styled(kind_sign(row.kind), Style::default().fg(fg)));
                 } else {
@@ -1035,7 +1035,7 @@ fn pane_lines(
         .enumerate()
         .map(|(line_index, content)| {
             let mut out = if line_index == 0 {
-                let mut number_style = Style::default().fg(theme::MUTED);
+                let mut number_style = Style::default().fg(theme::muted_color());
                 let mut sign_style = Style::default().fg(fg);
                 if let Some(bg) = bg {
                     number_style = number_style.bg(bg);
@@ -1192,20 +1192,20 @@ mod tests {
             .iter()
             .find(|line| text_of(line).contains("-    let x"))
             .unwrap();
-        assert_eq!(removed.bg, Some(theme::DIFF_DEL_BG));
+        assert_eq!(removed.bg, Some(theme::diff_del_bg()));
         assert!(removed
             .spans
             .iter()
-            .any(|span| span.style.fg == Some(theme::DIFF_DEL_FG)));
+            .any(|span| span.style.fg == Some(theme::diff_del_fg())));
         let added = lines
             .iter()
             .find(|line| text_of(line).contains("+    let x"))
             .unwrap();
-        assert_eq!(added.bg, Some(theme::DIFF_ADD_BG));
+        assert_eq!(added.bg, Some(theme::diff_add_bg()));
         assert!(added
             .spans
             .iter()
-            .any(|span| span.style.fg == Some(theme::DIFF_ADD_FG)));
+            .any(|span| span.style.fg == Some(theme::diff_add_fg())));
     }
 
     #[test]
@@ -1315,7 +1315,7 @@ mod tests {
         assert!(removed
             .spans
             .iter()
-            .any(|span| span.style.fg == Some(theme::DIFF_DEL_FG)));
+            .any(|span| span.style.fg == Some(theme::diff_del_fg())));
     }
 
     #[test]
@@ -1345,7 +1345,7 @@ mod tests {
             .iter()
             .find(|line| text_of(line).contains("-    let x"))
             .unwrap();
-        assert_eq!(removed.bg, Some(theme::DIFF_DEL_BG));
+        assert_eq!(removed.bg, Some(theme::diff_del_bg()));
         let emphasized = removed
             .spans
             .iter()

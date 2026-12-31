@@ -13,9 +13,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme;
 use crate::wrap::{display_cells, display_width, wrap_preformatted_from};
 
-const CODE_BG: Color = theme::CODE_BG;
-const INLINE_CODE_BG: Color = theme::INLINE_CODE_BG;
-
 /// Display column range linked to a destination URL (columns relative to the
 /// start of the rendered line, prefix included).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,15 +438,15 @@ impl Renderer {
             }
             MdEvent::FootnoteReference(name) => {
                 let style = Style::default()
-                    .fg(theme::LINK)
+                    .fg(theme::link_color())
                     .add_modifier(Modifier::UNDERLINED);
                 self.push_text(&format!("[^{name}]"), style);
             }
             MdEvent::Code(text) => {
                 let mut style = self
                     .inline_style()
-                    .fg(theme::INLINE_CODE_FG)
-                    .bg(INLINE_CODE_BG);
+                    .fg(theme::inline_code_fg())
+                    .bg(theme::inline_code_bg());
                 if self
                     .options
                     .prose_style
@@ -574,11 +571,11 @@ impl Renderer {
                 self.reset_block_prefix();
                 if let Some(kind) = kind {
                     let (label, color) = match kind {
-                        BlockQuoteKind::Note => ("NOTE", theme::ACCENT),
-                        BlockQuoteKind::Tip => ("TIP", theme::ACCENT),
-                        BlockQuoteKind::Important => ("IMPORTANT", theme::ACCENT),
-                        BlockQuoteKind::Warning => ("WARNING", theme::WARN),
-                        BlockQuoteKind::Caution => ("CAUTION", theme::WARN),
+                        BlockQuoteKind::Note => ("NOTE", theme::accent_color()),
+                        BlockQuoteKind::Tip => ("TIP", theme::accent_color()),
+                        BlockQuoteKind::Important => ("IMPORTANT", theme::accent_color()),
+                        BlockQuoteKind::Warning => ("WARNING", theme::warn_color()),
+                        BlockQuoteKind::Caution => ("CAUTION", theme::warn_color()),
                     };
                     let mut spans = self.quote_prefix();
                     spans.push(Span::styled(
@@ -816,7 +813,7 @@ impl Renderer {
     fn inline_style(&self) -> Style {
         let mut style = self.options.prose_style;
         if self.quote_depth > 0 && style.fg.is_none() {
-            style = style.fg(theme::SUBTLE);
+            style = style.fg(theme::subtle_color());
         }
         if let Some(level) = self.heading {
             if style.fg.is_none() {
@@ -837,7 +834,9 @@ impl Renderer {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
         if self.link.is_some() {
-            style = style.fg(theme::LINK).add_modifier(Modifier::UNDERLINED);
+            style = style
+                .fg(theme::link_color())
+                .add_modifier(Modifier::UNDERLINED);
         }
         style
     }
@@ -1028,7 +1027,7 @@ impl Renderer {
         // Narrow multi-column tables become key/value records using the header
         // row as labels, like codex's table fallback.
         let key_style = Style::default()
-            .fg(theme::ACCENT)
+            .fg(theme::accent_color())
             .add_modifier(Modifier::BOLD);
         let body = &rows[header_rows..];
         for (row_index, row) in body.iter().enumerate() {
@@ -1093,7 +1092,7 @@ impl Renderer {
                 if line_spans.is_empty() {
                     self.out.push(MarkdownLine {
                         spans: prefix.clone(),
-                        bg: Some(CODE_BG),
+                        bg: Some(theme::code_bg()),
                         links: Vec::new(),
                         copy: code_copy(false),
                     });
@@ -1107,7 +1106,7 @@ impl Renderer {
                     spans.extend(wrapped);
                     self.out.push(MarkdownLine {
                         spans,
-                        bg: Some(CODE_BG),
+                        bg: Some(theme::code_bg()),
                         links: Vec::new(),
                         copy: code_copy(row > 0),
                     });
@@ -1125,7 +1124,7 @@ impl Renderer {
                     }
                     self.out.push(MarkdownLine {
                         spans,
-                        bg: Some(CODE_BG),
+                        bg: Some(theme::code_bg()),
                         links: Vec::new(),
                         copy: code_copy(row > 0),
                     });
@@ -1233,7 +1232,7 @@ fn header_style(style: Style) -> Style {
     if style.fg.is_some() {
         style
     } else {
-        style.fg(theme::ACCENT)
+        style.fg(theme::accent_color())
     }
 }
 
@@ -1369,9 +1368,9 @@ fn table_row_lines(
 
 fn heading_color(level: HeadingLevel) -> Color {
     match level {
-        HeadingLevel::H1 | HeadingLevel::H2 => theme::ACCENT,
-        HeadingLevel::H3 => theme::TEXT,
-        HeadingLevel::H4 | HeadingLevel::H5 | HeadingLevel::H6 => theme::SUBTLE,
+        HeadingLevel::H1 | HeadingLevel::H2 => theme::accent_color(),
+        HeadingLevel::H3 => theme::text_color(),
+        HeadingLevel::H4 | HeadingLevel::H5 | HeadingLevel::H6 => theme::subtle_color(),
     }
 }
 
@@ -1740,7 +1739,7 @@ mod tests {
         let text = all_text(&lines);
         assert!(text.contains("fn main() {}"));
         assert!(!text.contains("```"));
-        assert!(lines.iter().any(|line| line.bg == Some(CODE_BG)));
+        assert!(lines.iter().any(|line| line.bg == Some(theme::code_bg())));
         assert!(lines
             .iter()
             .flat_map(|line| &line.spans)
@@ -1752,7 +1751,7 @@ mod tests {
         let lines = render_markdown("```rust\nlet x = 1;", 80);
         let text = all_text(&lines);
         assert!(text.contains("let x = 1;"));
-        assert!(lines.iter().any(|line| line.bg == Some(CODE_BG)));
+        assert!(lines.iter().any(|line| line.bg == Some(theme::code_bg())));
     }
 
     #[test]
@@ -1769,14 +1768,14 @@ mod tests {
             .flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref() == "fn")
             .expect("keyword span");
-        assert_eq!(keyword.style.fg, Some(theme::SYNTAX_KEYWORD));
+        assert_eq!(keyword.style.fg, Some(theme::syntax_keyword()));
     }
 
     #[test]
     fn prose_style_and_soft_breaks_do_not_style_code() {
         let options = MarkdownOptions {
             prose_style: Style::default()
-                .fg(theme::MUTED)
+                .fg(theme::muted_color())
                 .add_modifier(Modifier::ITALIC),
             preserve_soft_breaks: true,
             ..MarkdownOptions::default()
@@ -1797,13 +1796,13 @@ mod tests {
         assert_eq!(prose_lines.len(), 2, "text={text:?}");
         assert!(prose_lines.iter().all(|line| {
             line.spans.iter().all(|span| {
-                span.style.fg == Some(theme::MUTED)
+                span.style.fg == Some(theme::muted_color())
                     && span.style.add_modifier.contains(Modifier::ITALIC)
             })
         }));
         let code = lines
             .iter()
-            .find(|line| line.bg == Some(CODE_BG) && text_of(line).contains("let"))
+            .find(|line| line.bg == Some(theme::code_bg()) && text_of(line).contains("let"))
             .expect("code line");
         assert!(code
             .spans
@@ -2149,7 +2148,7 @@ mod tests {
         assert!(lines.first().unwrap().copy.skip_row);
         let code_line = lines
             .iter()
-            .find(|line| line.bg == Some(CODE_BG))
+            .find(|line| line.bg == Some(theme::code_bg()))
             .expect("code line");
         assert_eq!(text_of(code_line), "let x = 1;");
         assert_eq!(code_line.copy.skip_cols, 0);
@@ -2158,7 +2157,7 @@ mod tests {
         let wrapped = render_markdown("```\nalpha beta gamma delta\n```", 12);
         let rows: Vec<&MarkdownLine> = wrapped
             .iter()
-            .filter(|line| line.bg == Some(CODE_BG))
+            .filter(|line| line.bg == Some(theme::code_bg()))
             .collect();
         assert!(rows.len() > 1, "expected wrapped code rows: {wrapped:?}");
         assert!(!rows[0].copy.join_prev);
@@ -2177,12 +2176,14 @@ mod tests {
         let lines = render_markdown(&md, 80);
         let code_lines: Vec<&MarkdownLine> = lines
             .iter()
-            .filter(|line| line.bg == Some(CODE_BG))
+            .filter(|line| line.bg == Some(theme::code_bg()))
             .collect();
         assert_eq!(code_lines.len(), 450);
-        assert!(code_lines[0].spans.iter().any(
-            |span| span.content.contains("let") && span.style.fg == Some(theme::SYNTAX_KEYWORD)
-        ));
+        assert!(code_lines[0]
+            .spans
+            .iter()
+            .any(|span| span.content.contains("let")
+                && span.style.fg == Some(theme::syntax_keyword())));
         assert!(
             code_lines[449]
                 .spans
@@ -2204,7 +2205,7 @@ mod tests {
         let text = all_text(&lines);
         assert!(text.contains("let x = 1;"), "text={text:?}");
         assert!(!text.contains("``"), "text={text:?}");
-        assert!(lines.iter().any(|line| line.bg == Some(CODE_BG)));
+        assert!(lines.iter().any(|line| line.bg == Some(theme::code_bg())));
     }
 
     #[test]

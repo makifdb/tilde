@@ -474,6 +474,7 @@ fn goal_test_setup(provider: Arc<dyn Provider>, dir: &Path) -> RunSetup {
         subagent_manager: Arc::new(SubagentManager::new()),
         sessionless_root: None,
         last_thinking_variant: None,
+        mcp: Arc::new(tcode_tools::mcp::McpRuntime::new()),
     }
 }
 

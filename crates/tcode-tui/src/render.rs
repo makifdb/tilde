@@ -88,7 +88,7 @@ pub(crate) fn todo_strip_lines(
         for item in todos.iter().take(max_items) {
             let style = match item.status {
                 TodoStatus::Done | TodoStatus::Cancelled => theme::muted(),
-                TodoStatus::InProgress => Style::default().fg(theme::ACCENT),
+                TodoStatus::InProgress => Style::default().fg(theme::accent_color()),
                 TodoStatus::Pending => Style::default(),
             };
             let text = format!(" {} {}. {}", todo_mark(item.status), item.id, item.text);
@@ -460,8 +460,8 @@ pub(crate) fn paint_selection(frame: &mut Frame, area: Rect, selection: Option<T
         return;
     }
     let style = Style::default()
-        .fg(theme::ON_ACCENT)
-        .bg(theme::SELECTION_BG);
+        .fg(theme::on_accent())
+        .bg(theme::selection_bg());
     let buffer = frame.buffer_mut();
     for row in start.1..=end.1 {
         let from = if row == start.1 { start.0 } else { area.x };
@@ -737,6 +737,7 @@ impl App {
                 show_reasoning: self.show_reasoning,
                 edit_diff_style: self.edit_diff_style,
                 hyperlinks: self.hyperlinks,
+                theme_generation: theme::generation(),
             };
             let tail = self.transcript_tail_parts(width);
             let live_part = tail
