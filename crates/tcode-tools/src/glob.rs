@@ -67,7 +67,10 @@ impl Tool for GlobTool {
         _cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let args: GlobArgs = parse_args(args)?;
-        if Path::new(&args.pattern).is_absolute() {
+        let pattern_path = Path::new(&args.pattern);
+        // `has_root` also catches rooted paths like `/etc/*.conf` on Windows,
+        // where they are rooted but not drive-absolute.
+        if pattern_path.is_absolute() || pattern_path.has_root() {
             return Err(ToolError::Message(
                 "glob: absolute pattern not permitted; pass a relative pattern and optionally path"
                     .to_string(),
