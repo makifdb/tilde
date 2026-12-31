@@ -328,6 +328,12 @@ fn log_has_message_record(path: &Path) -> std::io::Result<bool> {
 }
 
 fn session_lock_available(path: &Path) -> std::io::Result<bool> {
+    // A missing sidecar cannot be locked, and probing must not create it:
+    // the lock file appears when a session is opened.
+    #[cfg(windows)]
+    if !path.with_extension("lock").exists() {
+        return Ok(true);
+    }
     match acquire_session_lock(path) {
         Ok(lock) => {
             drop(lock);
