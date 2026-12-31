@@ -163,6 +163,12 @@ jobs:
       - name: Binary size gate
         run: ./scripts/check_binary_size.sh target/release/tcode
 
+      - name: Install tmux
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            brew install tmux
+          fi
+
       - name: PTY smoke tests
         run: |
           for script in scripts/pty_*smoke.sh; do

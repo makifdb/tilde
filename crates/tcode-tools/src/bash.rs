@@ -645,7 +645,8 @@ pub async fn run_shell_pty_stream(
     let master = pair.master;
     let size = Arc::new(AtomicU32::new(pack_pty_size(initial_cols, initial_rows)));
     let capture = Arc::new(Mutex::new(BoundedCapture::new()));
-    let (pty_tx, pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    #[cfg_attr(unix, allow(unused_mut))]
+    let (pty_tx, mut pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let processor = PtyOutputProcessor::new(capture.clone(), chunks, pty_tx.clone(), size.clone());
 
     #[cfg(unix)]
@@ -676,7 +677,7 @@ pub async fn run_shell_pty_stream(
         let mut reader = master
             .try_clone_reader()
             .map_err(|error| format!("pty reader failed: {error}"))?;
-        let mut writer = master
+        let writer = master
             .take_writer()
             .map_err(|error| format!("pty writer failed: {error}"))?;
         let mut reader_processor = processor;
