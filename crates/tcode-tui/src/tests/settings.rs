@@ -475,7 +475,7 @@ async fn settings_palette_selects_and_persists_edit_diff_style() {
         .iter()
         .position(|item| !item.header && item.value == "edit_diff_style")
         .expect("style row");
-    assert_eq!(palette.items[style_index].detail, "Default");
+    assert_eq!(palette.items[style_index].detail, "Gutter + inline");
     app.set_palette_selected(style_index);
     app.select_palette();
 
@@ -578,7 +578,7 @@ fn transcript_cell_lines_use_the_selected_edit_diff_style() {
         80,
         false,
         ToolVerbosity::Quiet,
-        tcode_core::EditDiffStyle::Current,
+        tcode_core::EditDiffStyle::Classic,
         false,
     ));
     let gutter = lines_text(&cell_lines(

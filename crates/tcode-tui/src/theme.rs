@@ -29,6 +29,8 @@ pub struct Palette {
     pub inline_code_bg: Color,
     pub diff_add_bg: Color,
     pub diff_del_bg: Color,
+    pub diff_emphasis_add_bg: Color,
+    pub diff_emphasis_del_bg: Color,
     pub diff_add_fg: Color,
     pub diff_del_fg: Color,
     pub syntax_keyword: Color,
@@ -75,6 +77,8 @@ const DARK: Palette = Palette {
     inline_code_bg: Color::Indexed(236),
     diff_add_bg: Color::Indexed(22),
     diff_del_bg: Color::Indexed(52),
+    diff_emphasis_add_bg: Color::Indexed(28),
+    diff_emphasis_del_bg: Color::Indexed(124),
     diff_add_fg: Color::LightGreen,
     diff_del_fg: Color::LightRed,
     syntax_keyword: Color::Magenta,
@@ -110,6 +114,8 @@ const LIGHT: Palette = Palette {
     inline_code_bg: Color::Indexed(254),
     diff_add_bg: Color::Indexed(194),
     diff_del_bg: Color::Indexed(224),
+    diff_emphasis_add_bg: Color::Indexed(157),
+    diff_emphasis_del_bg: Color::Indexed(217),
     diff_add_fg: Color::Indexed(22),
     diff_del_fg: Color::Indexed(88),
     syntax_keyword: Color::Magenta,
@@ -145,6 +151,8 @@ const CONTRAST: Palette = Palette {
     inline_code_bg: Color::Indexed(234),
     diff_add_bg: Color::Indexed(22),
     diff_del_bg: Color::Indexed(52),
+    diff_emphasis_add_bg: Color::Indexed(28),
+    diff_emphasis_del_bg: Color::Indexed(124),
     diff_add_fg: Color::LightGreen,
     diff_del_fg: Color::LightRed,
     syntax_keyword: Color::LightMagenta,
@@ -337,6 +345,12 @@ pub fn diff_add_bg() -> Color {
 }
 pub fn diff_del_bg() -> Color {
     palette().diff_del_bg
+}
+pub fn diff_emphasis_add_bg() -> Color {
+    palette().diff_emphasis_add_bg
+}
+pub fn diff_emphasis_del_bg() -> Color {
+    palette().diff_emphasis_del_bg
 }
 pub fn diff_add_fg() -> Color {
     palette().diff_add_fg

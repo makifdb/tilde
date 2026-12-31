@@ -670,3 +670,21 @@ async fn diff_review_does_not_open_over_a_new_draft() {
     app.on_diff_outcome(DiffOutcome::Review(Ok(vec![hunk()])));
     assert_eq!(app.palette.as_ref().unwrap().kind, PaletteKind::Diff);
 }
+
+#[tokio::test]
+async fn diff_review_preview_skips_headers_and_shows_changed_lines() {
+    // A git patch starts with file headers and a hunk header; the preview pane
+    // is only three rows tall, so it must skip them to show changed lines.
+    let mut app = auth_test_app(None);
+    app.on_diff_outcome(DiffOutcome::Review(Ok(vec![DiffHunk {
+        path: "a.rs".to_string(),
+        header: "@@ -1 +1 @@".to_string(),
+        patch: "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n".to_string(),
+    }])));
+    let rows = render_screen(&mut app, 100, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("─ diff hunk ─"), "{screen}");
+    assert!(screen.contains("-a"), "{screen}");
+    assert!(screen.contains("+b"), "{screen}");
+    assert!(!screen.contains("--- a/a.rs"), "{screen}");
+}

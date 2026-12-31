@@ -21,7 +21,7 @@ use syntect::highlighting::{
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-use crate::diff::DiffHunk;
+use crate::diff::{DiffHunk, DiffKind};
 use crate::theme;
 
 /// Blocks larger than this are left unstyled so streaming stays responsive.
@@ -395,6 +395,10 @@ pub(crate) fn highlight_code_lines(
 
 /// Highlights all rows of a diff hunk together so multi-line strings and
 /// block comments keep their parser state. Falls back to plain spans.
+///
+/// Removed rows describe the pre-edit file and added rows the post-edit file,
+/// so they are highlighted as two streams: sharing one stream lets an
+/// unterminated token on a removed line bleed into every added line after it.
 pub(crate) fn highlight_hunk(hunk: &DiffHunk, language: Option<&str>) -> Vec<Vec<Span<'static>>> {
     let plain = || {
         hunk.rows
@@ -405,17 +409,39 @@ pub(crate) fn highlight_hunk(hunk: &DiffHunk, language: Option<&str>) -> Vec<Vec
     let Some(language) = language else {
         return plain();
     };
-    let mut source = String::new();
+    let mut old_source = String::new();
+    let mut old_rows: Vec<usize> = Vec::new();
+    let mut new_source = String::new();
+    let mut new_rows: Vec<usize> = Vec::new();
     for (index, row) in hunk.rows.iter().enumerate() {
-        if index > 0 {
-            source.push('\n');
+        if row.kind != DiffKind::Added {
+            if !old_rows.is_empty() {
+                old_source.push('\n');
+            }
+            old_source.push_str(&row.text);
+            old_rows.push(index);
         }
-        source.push_str(&row.text);
+        if row.kind != DiffKind::Removed {
+            if !new_rows.is_empty() {
+                new_source.push('\n');
+            }
+            new_source.push_str(&row.text);
+            new_rows.push(index);
+        }
     }
-    match highlight_lines(&source, Some(language)) {
-        Some(lines) if lines.len() == hunk.rows.len() => lines,
-        _ => plain(),
+    let mut out = plain();
+    for (source, rows) in [(&old_source, &old_rows), (&new_source, &new_rows)] {
+        let Some(lines) = highlight_lines(source, Some(language)) else {
+            continue;
+        };
+        if lines.len() != rows.len() {
+            continue;
+        }
+        for (line, &row_index) in lines.into_iter().zip(rows) {
+            out[row_index] = line;
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -511,6 +537,30 @@ mod tests {
         assert!(plain
             .iter()
             .all(|row| row.iter().all(|span| span.style.fg.is_none())));
+    }
+
+    #[test]
+    fn removed_and_added_rows_highlight_as_separate_streams() {
+        // An unterminated string on a removed line must not bleed into the
+        // added lines that follow it.
+        let detail =
+            "--- before\n+++ after\n@@ -1,3 +1,3 @@\n-let s = \"oops;\n+let t = 1;\n let u = 2;\n";
+        let ParsedDetail::Diff(diff) = parse_detail(detail) else {
+            panic!("expected diff");
+        };
+        let lines = highlight_hunk(&diff.hunks[0], Some("src/a.rs"));
+        assert_eq!(lines.len(), 3);
+        let color = |row: usize, needle: &str| {
+            lines[row]
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .and_then(|span| span.style.fg)
+        };
+        // The removed line's string is colored; the added line's number is a
+        // number, not still-inside-a-string.
+        assert_eq!(color(0, "\"oops;"), Some(theme::syntax_string()));
+        assert_eq!(color(1, "1"), Some(theme::syntax_number()));
+        assert_eq!(color(2, "2"), Some(theme::syntax_number()));
     }
 
     #[test]

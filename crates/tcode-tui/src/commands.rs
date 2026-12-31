@@ -349,7 +349,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/diff",
         category: CommandCategory::Tools,
-        summary: "Review working-tree diff hunks (a accept · r revert)",
+        summary: "Review working-tree diff hunks (a stage · r revert)",
         subcommands: &[SubcommandSpec {
             name: "raw",
             summary: "Print the raw git diff summary",

@@ -486,6 +486,8 @@ struct App {
     mode_editable: bool,
     previous_mode: Option<ApprovalMode>,
     diff_hunks: Vec<DiffHunk>,
+    /// Working directory used by git helpers (`/diff` accept/revert).
+    cwd: PathBuf,
     sandbox: String,
     tool_output_tokens: usize,
     tasks: Arc<SubagentManager>,
@@ -1035,6 +1037,7 @@ impl App {
             mode_editable: config.mode_editable,
             previous_mode: None,
             diff_hunks: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             sandbox: config.sandbox,
             tool_output_tokens: config.tool_output_tokens,
             tasks: config.tasks,

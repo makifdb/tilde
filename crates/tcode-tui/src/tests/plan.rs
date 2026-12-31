@@ -167,16 +167,54 @@ async fn plan_search_cache_and_diff_review_work() {
     assert!(cache.contains("miss · prefix changed"), "{cache}");
     app.usage_modal = None;
 
+    // `/diff` accept and dismiss flow against a real temporary repository so
+    // staging via `git apply --cached` is exercised end to end.
+    let repo = std::env::temp_dir().join(format!("tcode-diff-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    app.cwd = repo.clone();
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.rs"), "a\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "c\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::write(repo.join("a.rs"), "b\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "d\n").unwrap();
+    let patch = |path: &str| {
+        let mut text = git(&["diff", "--no-ext-diff", "--color=never", path])
+            .lines()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push('\n');
+        text
+    };
     app.diff_hunks = vec![
         DiffHunk {
             path: "a.rs".to_string(),
             header: "@@ -1 +1 @@".to_string(),
-            patch: String::new(),
+            patch: patch("a.rs"),
         },
         DiffHunk {
             path: "b.rs".to_string(),
             header: "@@ -2 +2 @@".to_string(),
-            patch: String::new(),
+            patch: patch("b.rs"),
         },
     ];
     app.palette = Some(
@@ -210,12 +248,21 @@ async fn plan_search_cache_and_diff_review_work() {
     )));
     assert_eq!(app.diff_hunks.len(), 1);
     assert_eq!(app.palette.as_ref().unwrap().items.len(), 1);
+    // The accepted hunk is staged: it leaves the unstaged diff, the file keeps
+    // its new content.
+    assert_eq!(
+        git(&["diff", "--name-only", "--no-ext-diff"]).trim(),
+        "b.rs"
+    );
+    assert_eq!(git(&["diff", "--cached", "--name-only"]).trim(), "a.rs");
+    assert_eq!(std::fs::read_to_string(repo.join("a.rs")).unwrap(), "b\n");
     app.on_input(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(app.palette.is_none());
     assert!(app.diff_hunks.is_empty());
+    let _ = std::fs::remove_dir_all(&repo);
 }
 
 #[test]

@@ -213,11 +213,12 @@ pub(crate) fn git_diff_hunks() -> Result<Vec<DiffHunk>, String> {
     Ok(hunks)
 }
 
-pub(crate) fn git_apply_reverse(patch: &str) -> Result<(), String> {
+fn run_git_apply(dir: &Path, args: &[&str], patch: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::Stdio;
     let mut child = Command::new("git")
-        .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
+        .current_dir(dir)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -236,6 +237,25 @@ pub(crate) fn git_apply_reverse(patch: &str) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+/// Reverse-applies a patch to the working tree, reverting a reviewed hunk.
+pub(crate) fn git_apply_reverse(dir: &Path, patch: &str) -> Result<(), String> {
+    run_git_apply(
+        dir,
+        &["apply", "--reverse", "--whitespace=nowarn", "-"],
+        patch,
+    )
+}
+
+/// Stages a reviewed hunk so it no longer shows up in the unstaged `/diff`
+/// review, without moving it out of the working tree.
+pub(crate) fn git_apply_cached(dir: &Path, patch: &str) -> Result<(), String> {
+    run_git_apply(
+        dir,
+        &["apply", "--cached", "--whitespace=nowarn", "-"],
+        patch,
+    )
 }
 
 /// A resolved `/review` target with at least one change in it.

@@ -62,9 +62,9 @@ between cards. Write and edit cards show a line-numbered diff preview with `+`/`
 gutter signs and subtle add/remove tints: the header carries `+A -R` counts, and
 the collapsed preview keeps changed rows plus nearby context (up to 8 lines,
 ending with `… +N more lines · Ctrl+O`); other calls keep their body hidden.
-`/settings` lets you pick the edit diff style (`default`, `gutter`, `dual`,
-`inline`, `side_by_side`, `gutter_inline`) with a live preview above the picker;
-it is saved as `edit_diff_style` and defaults to `default`. `/theme` picks a
+`/settings` lets you pick the edit diff style (`gutter_inline`, `inline`,
+`side_by_side`, `gutter`, `dual`, `classic`) with a live preview above the picker;
+it is saved as `edit_diff_style` and defaults to `gutter_inline`. `/theme` picks a
 TUI palette (`auto`, `dark`, `light`, `contrast`); `auto` follows the terminal
 background from `COLORFGBG` (dark fallback). The choice is saved as `theme` and
 applies immediately, including syntax colors and cached transcript rows. While
@@ -273,9 +273,9 @@ Session commands in the TUI:
   effects already made by the fork remain if it is discarded.
 - `/tree` prints the active session's id/parent/role/leaf tree.
 - `/leaf <entry-id>` switches to that entry and starts a new branch from it.
-- `/diff` opens a hunk review palette (`a`/Enter accept, `r` reverse-apply the
-  hunk with `git apply --reverse`, Esc close); `/diff raw` prints the previous
-  status/stat/diff text summary.
+- `/diff` opens a hunk review palette (`a`/Enter stage the hunk with
+  `git apply --cached`, `r` reverse-apply the hunk with `git apply --reverse`,
+  Esc close); `/diff raw` prints the previous status/stat/diff text summary.
 - `/review [<branch> | commit <ref>]` starts a background reviewer subagent on
   the uncommitted changes, on everything since the merge base with `<branch>`
   (uncommitted changes included), or on one commit. Untracked files are part of

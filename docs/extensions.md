@@ -103,9 +103,9 @@ Headless `--plan -p ...` starts in plan mode and allows only read tools plus the
 
 ## TUI review, search, cache and logs
 
-- `/diff` opens a hunk review palette (`Enter`/`a` accept, `r` reverse-apply the
-  hunk with `git apply --reverse`, `Esc` close). `/diff raw` prints the previous
-  text summary.
+- `/diff` opens a hunk review palette (`Enter`/`a` stage the hunk with
+  `git apply --cached`, `r` reverse-apply the hunk with `git apply --reverse`,
+  `Esc` close). `/diff raw` prints the previous text summary.
 - `/search <query>` and `Ctrl+F` search history, live and pending transcript
   cells. Recent tool outputs and commands are included.
 - `/cache` shows cache hit rates, prefix fingerprints, drift detection and the

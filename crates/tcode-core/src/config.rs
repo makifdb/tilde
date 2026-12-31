@@ -150,43 +150,44 @@ impl Default for AgentConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditDiffStyle {
     #[default]
-    Current,
-    GutterBar,
-    DualNumbers,
+    GutterInline,
     InlineEmphasis,
     SideBySide,
-    GutterInline,
+    GutterBar,
+    DualNumbers,
+    /// Plain line number + sign layout; kept for existing configs.
+    Classic,
 }
 
 impl EditDiffStyle {
     pub const ALL: [Self; 6] = [
-        Self::Current,
-        Self::GutterBar,
-        Self::DualNumbers,
+        Self::GutterInline,
         Self::InlineEmphasis,
         Self::SideBySide,
-        Self::GutterInline,
+        Self::GutterBar,
+        Self::DualNumbers,
+        Self::Classic,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Current => "default",
-            Self::GutterBar => "gutter",
-            Self::DualNumbers => "dual",
+            Self::GutterInline => "gutter_inline",
             Self::InlineEmphasis => "inline",
             Self::SideBySide => "side_by_side",
-            Self::GutterInline => "gutter_inline",
+            Self::GutterBar => "gutter",
+            Self::DualNumbers => "dual",
+            Self::Classic => "classic",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
-            "default" => Some(Self::Current),
-            "gutter" => Some(Self::GutterBar),
-            "dual" => Some(Self::DualNumbers),
+            "gutter_inline" => Some(Self::GutterInline),
             "inline" => Some(Self::InlineEmphasis),
             "side_by_side" => Some(Self::SideBySide),
-            "gutter_inline" => Some(Self::GutterInline),
+            "gutter" => Some(Self::GutterBar),
+            "dual" => Some(Self::DualNumbers),
+            "classic" | "default" => Some(Self::Classic),
             _ => None,
         }
     }
@@ -220,7 +221,7 @@ pub struct FileConfig {
     /// Maximum token budget a goal may request. User config only.
     #[serde(default)]
     pub max_goal_token_budget: Option<u64>,
-    /// Edit/write diff card style: default | gutter | dual | inline | side_by_side | gutter_inline.
+    /// Edit/write diff card style: gutter_inline | inline | side_by_side | gutter | dual | classic.
     #[serde(default)]
     pub edit_diff_style: Option<String>,
     /// TUI color theme: auto | dark | light | contrast.
@@ -1017,7 +1018,7 @@ fn validate_edit_diff_style(config: &mut FileConfig, warnings: &mut Vec<String>)
         match EditDiffStyle::parse(&style) {
             Some(parsed) => config.edit_diff_style = Some(parsed.as_str().to_string()),
             None => warnings.push(format!(
-                "edit_diff_style {style:?} is not default, gutter, dual, inline, side_by_side or gutter_inline; ignoring"
+                "edit_diff_style {style:?} is not gutter_inline, inline, side_by_side, gutter, dual or classic; ignoring"
             )),
         }
     }
@@ -1300,18 +1301,23 @@ offline = true
 
         assert_eq!(
             EditDiffStyle::parse("default"),
-            Some(EditDiffStyle::Current)
+            Some(EditDiffStyle::Classic)
+        );
+        assert_eq!(
+            EditDiffStyle::parse("classic"),
+            Some(EditDiffStyle::Classic)
         );
         assert_eq!(
             EditDiffStyle::parse("gutter_inline"),
             Some(EditDiffStyle::GutterInline)
         );
         assert_eq!(EditDiffStyle::parse("current"), None);
-        assert_eq!(EditDiffStyle::default().as_str(), "default");
+        assert_eq!(EditDiffStyle::default().as_str(), "gutter_inline");
+        assert_eq!(EditDiffStyle::default(), EditDiffStyle::GutterInline);
 
         std::fs::write(&user, "edit_diff_style = \"fancy\"\n").unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, dir.join("missing.toml")).unwrap();
-        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::Current);
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::GutterInline);
         assert!(loaded
             .warnings
             .iter()
@@ -1455,13 +1461,13 @@ command = "rm -rf /"
                 show_reasoning: ToggleUpdate::Clear,
                 notify: ToggleUpdate::Clear,
                 interrupt_on_steer: ToggleUpdate::Clear,
-                edit_diff_style: Some("default"),
+                edit_diff_style: Some("classic"),
                 recent_models: None,
             },
         )
         .unwrap();
         let loaded = LoadedConfig::load_from_paths(&user, dir.join("project.toml")).unwrap();
-        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::Current);
+        assert_eq!(loaded.edit_diff_style(), EditDiffStyle::Classic);
         assert_eq!(loaded.variant(None, "deepseek"), None);
         assert_eq!(loaded.thinking(None, "deepseek"), None);
         assert_eq!(loaded.mode(), Some("plan"));
@@ -1479,7 +1485,7 @@ command = "rm -rf /"
         assert!(!text.contains("notify"), "{text}");
         assert!(!text.contains("interrupt_on_steer"), "{text}");
         assert!(text.contains("mode = \"plan\""), "{text}");
-        assert!(text.contains("edit_diff_style = \"default\""), "{text}");
+        assert!(text.contains("edit_diff_style = \"classic\""), "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

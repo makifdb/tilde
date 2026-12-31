@@ -814,8 +814,18 @@ impl App {
         let Some(selected) = self.palette.as_ref().map(|palette| palette.selected) else {
             return;
         };
-        self.remove_diff_hunk(selected);
-        self.show_toast("hunk accepted".to_string());
+        let Some(hunk) = self.diff_hunks.get(selected).cloned() else {
+            return;
+        };
+        match git_apply_cached(&self.cwd, &hunk.patch) {
+            Ok(()) => {
+                self.remove_diff_hunk(selected);
+                self.show_toast("hunk staged".to_string());
+            }
+            Err(error) => {
+                self.push_local(&format!("cannot stage hunk in {}: {error}", hunk.path));
+            }
+        }
     }
 
     pub(crate) fn reject_selected_hunk(&mut self) {
@@ -825,7 +835,7 @@ impl App {
         let Some(hunk) = self.diff_hunks.get(selected).cloned() else {
             return;
         };
-        match git_apply_reverse(&hunk.patch) {
+        match git_apply_reverse(&self.cwd, &hunk.patch) {
             Ok(()) => {
                 self.remove_diff_hunk(selected);
                 self.show_toast("hunk reverted".to_string());

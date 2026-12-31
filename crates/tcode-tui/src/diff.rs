@@ -11,10 +11,8 @@ use crate::theme;
 use crate::StoredLine;
 
 /// Below this transcript width the side-by-side layout wraps too aggressively
-/// and falls back to the unified current style.
+/// and falls back to the unified classic style.
 const SIDE_BY_SIDE_MIN_WIDTH: usize = 100;
-const EMPH_ADD_BG: Color = Color::Indexed(28);
-const EMPH_DEL_BG: Color = Color::Indexed(124);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiffKind {
@@ -232,7 +230,9 @@ fn parse_diff(detail: &str) -> Option<ParsedDiff> {
 }
 
 /// Chooses which diff rows survive a collapsed preview. Changed rows always
-/// win; the remaining budget goes to context rows nearest to a change.
+/// win, kept as consecutive removed/added runs so a full rewrite shows both
+/// sides instead of a wall of deletions; the remaining budget goes to context
+/// rows nearest to a change.
 fn select_rows(diff: &ParsedDiff, max_rows: Option<usize>) -> (Vec<Vec<bool>>, usize) {
     let total = diff.row_count();
     let all = || {
@@ -247,43 +247,64 @@ fn select_rows(diff: &ParsedDiff, max_rows: Option<usize>) -> (Vec<Vec<bool>>, u
     if total <= budget {
         return (all(), 0);
     }
-    let changed = diff
-        .hunks
-        .iter()
-        .flat_map(|hunk| &hunk.rows)
-        .filter(|row| row.kind != DiffKind::Context)
-        .count();
     let mut keep = diff
         .hunks
         .iter()
         .map(|hunk| vec![false; hunk.rows.len()])
         .collect::<Vec<_>>();
-    if changed >= budget {
-        let mut left = budget;
-        'outer: for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
-            for (row_index, row) in hunk.rows.iter().enumerate() {
-                if row.kind == DiffKind::Context {
-                    continue;
+    let mut left = budget;
+    for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+        let mut row_index = 0;
+        while row_index < hunk.rows.len() {
+            if hunk.rows[row_index].kind == DiffKind::Context {
+                row_index += 1;
+                continue;
+            }
+            // Collect the same-kind sub-runs inside this changed region: a
+            // full rewrite is one region of a removed run followed by an added
+            // run with no context between them.
+            let start = row_index;
+            while row_index < hunk.rows.len() && hunk.rows[row_index].kind != DiffKind::Context {
+                row_index += 1;
+            }
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut scan = start;
+            while scan < row_index {
+                let kind = hunk.rows[scan].kind;
+                let run_start = scan;
+                while scan < row_index && hunk.rows[scan].kind == kind {
+                    scan += 1;
                 }
-                if left == 0 {
-                    break 'outer;
+                runs.push((run_start, scan));
+            }
+            // Take rows round-robin from each sub-run so a collapsed preview
+            // shows matched -/+ pairs from both sides of the change.
+            let mut heads: Vec<usize> = runs.iter().map(|(run_start, _)| *run_start).collect();
+            loop {
+                let mut progressed = false;
+                for (run_index, &(_, run_end)) in runs.iter().enumerate() {
+                    if left == 0 {
+                        break;
+                    }
+                    let head = heads[run_index];
+                    if head < run_end {
+                        keep[hunk_index][head] = true;
+                        heads[run_index] = head + 1;
+                        left -= 1;
+                        progressed = true;
+                    }
                 }
-                keep[hunk_index][row_index] = true;
-                left -= 1;
+                if !progressed || left == 0 {
+                    break;
+                }
             }
         }
-    } else {
-        for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
-            for (row_index, row) in hunk.rows.iter().enumerate() {
-                if row.kind != DiffKind::Context {
-                    keep[hunk_index][row_index] = true;
-                }
-            }
-        }
+    }
+    if left > 0 {
         let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
         for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
             for (row_index, row) in hunk.rows.iter().enumerate() {
-                if row.kind != DiffKind::Context {
+                if row.kind != DiffKind::Context || keep[hunk_index][row_index] {
                     continue;
                 }
                 let distance = hunk
@@ -299,7 +320,7 @@ fn select_rows(diff: &ParsedDiff, max_rows: Option<usize>) -> (Vec<Vec<bool>>, u
         }
         candidates
             .sort_by_key(|(distance, hunk_index, row_index)| (*distance, *hunk_index, *row_index));
-        for (_, hunk_index, row_index) in candidates.into_iter().take(budget - changed) {
+        for (_, hunk_index, row_index) in candidates.into_iter().take(left) {
             keep[hunk_index][row_index] = true;
         }
     }
@@ -352,6 +373,14 @@ fn kind_bg(kind: DiffKind) -> Option<Color> {
     }
 }
 
+fn emphasis_add_bg() -> Color {
+    theme::diff_emphasis_add_bg()
+}
+
+fn emphasis_del_bg() -> Color {
+    theme::diff_emphasis_del_bg()
+}
+
 fn kind_sign(kind: DiffKind) -> &'static str {
     match kind {
         DiffKind::Added => "+",
@@ -399,18 +428,15 @@ pub(crate) fn render_diff(
     style: EditDiffStyle,
 ) -> Vec<StoredLine> {
     let width = width.max(8);
-    let style = if style == EditDiffStyle::SideBySide && width < SIDE_BY_SIDE_MIN_WIDTH {
-        EditDiffStyle::Current
+    let fell_back = style == EditDiffStyle::SideBySide && width < SIDE_BY_SIDE_MIN_WIDTH;
+    let style = if fell_back {
+        EditDiffStyle::Classic
     } else {
         style
     };
-    match style {
-        EditDiffStyle::Current => render_current(diff, width, max_rows, with_hint, language),
-        EditDiffStyle::GutterBar => {
-            render_gutter(diff, width, max_rows, with_hint, language, false)
-        }
-        EditDiffStyle::DualNumbers => {
-            render_dual_numbers(diff, width, max_rows, with_hint, language)
+    let mut out = match style {
+        EditDiffStyle::GutterInline => {
+            render_gutter(diff, width, max_rows, with_hint, language, true)
         }
         EditDiffStyle::InlineEmphasis => {
             render_inline_emphasis(diff, width, max_rows, with_hint, language)
@@ -418,10 +444,21 @@ pub(crate) fn render_diff(
         EditDiffStyle::SideBySide => {
             render_side_by_side(diff, width, max_rows, with_hint, language)
         }
-        EditDiffStyle::GutterInline => {
-            render_gutter(diff, width, max_rows, with_hint, language, true)
+        EditDiffStyle::GutterBar => {
+            render_gutter(diff, width, max_rows, with_hint, language, false)
         }
+        EditDiffStyle::DualNumbers => {
+            render_dual_numbers(diff, width, max_rows, with_hint, language)
+        }
+        EditDiffStyle::Classic => render_current(diff, width, max_rows, with_hint, language),
+    };
+    if fell_back {
+        out.push(StoredLine::plain(
+            format!("  side-by-side needs {SIDE_BY_SIDE_MIN_WIDTH}+ cols · showing classic"),
+            theme::muted(),
+        ));
     }
+    out
 }
 
 fn render_current(
@@ -588,7 +625,8 @@ fn render_dual_numbers(
     language: Option<&str>,
 ) -> Vec<StoredLine> {
     let number_width = dual_number_width(diff);
-    let prefix_width = number_width * 2 + 6;
+    // old + " " + new + " " + bar + " " + sign
+    let prefix_width = number_width * 2 + 5;
     let content_width = width.saturating_sub(prefix_width).max(1);
     let (keep, hidden) = select_rows(diff, max_rows);
     let mut out = Vec::new();
@@ -840,8 +878,8 @@ fn emphasized_spans(
     let start = char_to_byte(row_text, start_char);
     let end = char_to_byte(row_text, end_char);
     let emphasis_bg = match kind {
-        DiffKind::Added => EMPH_ADD_BG,
-        DiffKind::Removed => EMPH_DEL_BG,
+        DiffKind::Added => emphasis_add_bg(),
+        DiffKind::Removed => emphasis_del_bg(),
         DiffKind::Context => return style_code(spans.to_vec(), fg, None),
     };
     let mut out = Vec::new();
@@ -955,6 +993,28 @@ fn split_hunk_rows(hunk: &DiffHunk, keep: &[bool]) -> Vec<SplitRow> {
     out
 }
 
+fn old_number_width(diff: &ParsedDiff) -> usize {
+    diff.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.rows)
+        .flat_map(|row| row.old_number)
+        .map(|number| number.to_string().len())
+        .max()
+        .unwrap_or(1)
+        .max(2)
+}
+
+fn new_number_width(diff: &ParsedDiff) -> usize {
+    diff.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.rows)
+        .flat_map(|row| row.new_number)
+        .map(|number| number.to_string().len())
+        .max()
+        .unwrap_or(1)
+        .max(2)
+}
+
 fn render_side_by_side(
     diff: &ParsedDiff,
     width: usize,
@@ -962,7 +1022,8 @@ fn render_side_by_side(
     with_hint: bool,
     language: Option<&str>,
 ) -> Vec<StoredLine> {
-    let number_width = number_width(diff);
+    let left_number_width = old_number_width(diff);
+    let right_number_width = new_number_width(diff);
     let left_width = width.saturating_sub(3) / 2;
     let right_width = width.saturating_sub(3).saturating_sub(left_width);
     let (keep, hidden) = select_rows(diff, max_rows);
@@ -981,8 +1042,8 @@ fn render_side_by_side(
             }
             first_in_hunk = false;
             rendered_any = true;
-            let left = pane_lines(row.left, hunk, &explained, number_width, left_width);
-            let right = pane_lines(row.right, hunk, &explained, number_width, right_width);
+            let left = pane_lines(row.left, hunk, &explained, left_number_width, left_width);
+            let right = pane_lines(row.right, hunk, &explained, right_number_width, right_width);
             let height = left.len().max(right.len());
             for line_index in 0..height {
                 let mut spans = Vec::new();
@@ -1179,7 +1240,7 @@ mod tests {
         let ParsedDetail::Diff(diff) = parse_detail(&sample_detail()) else {
             panic!("expected diff");
         };
-        let lines = render_diff(&diff, 60, None, false, None, EditDiffStyle::Current);
+        let lines = render_diff(&diff, 60, None, false, None, EditDiffStyle::Classic);
         let text = all_text(&lines);
         assert!(text.contains("10  fn main() {"), "{text}");
         assert!(text.contains("11 -    let x = 1;"), "{text}");
@@ -1209,6 +1270,33 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_preview_keeps_both_sides_of_a_full_rewrite() {
+        // diffy emits one removed run followed by one added run; the collapsed
+        // preview must show both sides, not a wall of deletions.
+        let mut detail =
+            String::from("applied 1 edit(s) to a.rs\n\n--- before\n+++ after\n@@ -1,20 +1,20 @@\n");
+        for index in 1..=20 {
+            detail.push_str(&format!("-old {index}\n"));
+        }
+        for index in 1..=20 {
+            detail.push_str(&format!("+new {index}\n"));
+        }
+        let ParsedDetail::Diff(diff) = parse_detail(&detail) else {
+            panic!("expected diff");
+        };
+        for style in EditDiffStyle::ALL {
+            let lines = render_diff(&diff, 60, Some(8), true, None, style);
+            let text = all_text(&lines);
+            assert!(text.contains("-old 1"), "{style:?}: {text}");
+            assert!(text.contains("+new 1"), "{style:?}: {text}");
+            assert!(text.contains("-old 4"), "{style:?}: {text}");
+            assert!(text.contains("+new 4"), "{style:?}: {text}");
+            assert!(!text.contains("-old 5"), "{style:?}: {text}");
+            assert!(text.contains("… +32 more lines"), "{style:?}: {text}");
+        }
+    }
+
+    #[test]
     fn collapsed_preview_keeps_changed_rows_and_reports_hidden_lines() {
         let mut detail = String::from(
             "applied 1 edit(s) to src/a.rs\n\n--- before\n+++ after\n@@ -1,20 +1,20 @@\n",
@@ -1219,7 +1307,7 @@ mod tests {
         let ParsedDetail::Diff(diff) = parse_detail(&detail) else {
             panic!("expected diff");
         };
-        let lines = render_diff(&diff, 60, Some(12), true, None, EditDiffStyle::Current);
+        let lines = render_diff(&diff, 60, Some(12), true, None, EditDiffStyle::Classic);
         let text = all_text(&lines);
         assert!(text.contains("-old 1"), "{text}");
         assert!(text.contains("+new 1"), "{text}");
@@ -1251,13 +1339,13 @@ mod tests {
         let ParsedDetail::Diff(diff) = parse_detail(&detail) else {
             panic!("expected diff");
         };
-        let all = render_diff(&diff, 60, None, false, None, EditDiffStyle::Current);
+        let all = render_diff(&diff, 60, None, false, None, EditDiffStyle::Classic);
         let text = all_text(&all);
         assert!(text.contains("⋮"), "{text}");
         assert!(text.contains("-c"), "{text}");
         assert!(text.contains("+Y"), "{text}");
 
-        let collapsed = render_diff(&diff, 60, Some(4), true, None, EditDiffStyle::Current);
+        let collapsed = render_diff(&diff, 60, Some(4), true, None, EditDiffStyle::Classic);
         let text = all_text(&collapsed);
         assert!(text.contains("-c"), "{text}");
         assert!(text.contains("+Y"), "{text}");
@@ -1275,7 +1363,7 @@ mod tests {
         let ParsedDetail::Diff(diff) = parse_detail(&detail) else {
             panic!("expected diff");
         };
-        let lines = render_diff(&diff, 40, None, false, None, EditDiffStyle::Current);
+        let lines = render_diff(&diff, 40, None, false, None, EditDiffStyle::Classic);
         assert!(lines.len() > 2, "{}", all_text(&lines));
         for line in &lines {
             let used: usize = line
@@ -1336,6 +1424,68 @@ mod tests {
     }
 
     #[test]
+    fn dual_number_continuation_lines_align_with_the_sign_column() {
+        let long = "y".repeat(60);
+        let detail = format!("x\n\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-old\n+{long}");
+        let ParsedDetail::Diff(diff) = parse_detail(&detail) else {
+            panic!("expected diff");
+        };
+        let lines = render_diff(&diff, 40, None, false, None, EditDiffStyle::DualNumbers);
+        let column = |line: &StoredLine| text_of(line).chars().position(|ch| ch == 'y');
+        let first = lines
+            .iter()
+            .find(|line| text_of(line).contains("+yyy"))
+            .expect("first wrapped line");
+        let continuation = lines
+            .iter()
+            .find(|line| text_of(line).starts_with(' ') && text_of(line).contains('y'))
+            .expect("continuation line");
+        assert_eq!(
+            column(continuation),
+            column(first),
+            "{} vs {}",
+            text_of(continuation),
+            text_of(first)
+        );
+    }
+
+    #[test]
+    fn emphasis_colors_come_from_the_active_theme() {
+        crate::theme::set_theme("light");
+        let detail =
+            "x\n\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-let s = \"hello\";\n+let s = \"world\";";
+        let ParsedDetail::Diff(diff) = parse_detail(detail) else {
+            panic!("expected diff");
+        };
+        let lines = render_diff(
+            &diff,
+            60,
+            None,
+            false,
+            Some("a.rs"),
+            EditDiffStyle::InlineEmphasis,
+        );
+        let emphasized = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .collect::<Vec<_>>();
+        assert!(!emphasized.is_empty());
+        for span in emphasized {
+            assert_ne!(
+                span.style.fg, span.style.bg,
+                "emphasis bg must contrast with the token fg: {:?}",
+                span.content
+            );
+        }
+        assert_eq!(
+            theme::diff_emphasis_add_bg(),
+            crate::theme::diff_emphasis_add_bg()
+        );
+        crate::theme::set_theme("dark");
+    }
+
+    #[test]
     fn inline_emphasis_highlights_the_changed_token() {
         let ParsedDetail::Diff(diff) = parse_detail(&sample_detail()) else {
             panic!("expected diff");
@@ -1351,7 +1501,7 @@ mod tests {
             .iter()
             .find(|span| span.content.as_ref() == "1")
             .expect("changed token span");
-        assert_eq!(emphasized.style.bg, Some(EMPH_DEL_BG));
+        assert_eq!(emphasized.style.bg, Some(emphasis_del_bg()));
         assert!(emphasized.style.add_modifier.contains(Modifier::BOLD));
         let added = lines
             .iter()
@@ -1362,7 +1512,7 @@ mod tests {
             .iter()
             .find(|span| span.content.as_ref() == "2")
             .expect("changed token span");
-        assert_eq!(emphasized.style.bg, Some(EMPH_ADD_BG));
+        assert_eq!(emphasized.style.bg, Some(emphasis_add_bg()));
     }
 
     #[test]
@@ -1381,7 +1531,7 @@ mod tests {
         assert!(removed
             .spans
             .iter()
-            .any(|span| span.style.bg == Some(EMPH_DEL_BG)));
+            .any(|span| span.style.bg == Some(emphasis_del_bg())));
     }
 
     #[test]
@@ -1395,8 +1545,29 @@ mod tests {
         assert!(text.contains("-    let x = 1;"), "{text}");
         assert!(text.contains("+    let x = 2;"), "{text}");
         let narrow = render_diff(&diff, 80, None, false, None, EditDiffStyle::SideBySide);
-        let current = render_diff(&diff, 80, None, false, None, EditDiffStyle::Current);
-        assert_eq!(all_text(&narrow), all_text(&current));
+        let text = all_text(&narrow);
+        assert!(text.contains("side-by-side needs 100+ cols"), "{text}");
+        let classic = render_diff(&diff, 80, None, false, None, EditDiffStyle::Classic);
+        assert!(text.starts_with(&all_text(&classic)));
+    }
+
+    #[test]
+    fn side_by_side_panes_size_their_own_number_columns() {
+        // Old numbers are 3 digits (line 100) while new numbers are 2 digits
+        // (line 99): each pane must size its own number column, not borrow the
+        // other side's width.
+        let detail = "x\n\n--- before\n+++ after\n@@ -100,1 +99,1 @@\n-old\n+new";
+        let ParsedDetail::Diff(diff) = parse_detail(detail) else {
+            panic!("expected diff");
+        };
+        assert_eq!(old_number_width(&diff), 3);
+        assert_eq!(new_number_width(&diff), 2);
+        let lines = render_diff(&diff, 110, None, false, None, EditDiffStyle::SideBySide);
+        let text = all_text(&lines);
+        let row = text.lines().next().expect("row");
+        let (left, right) = row.split_once('│').expect("separator");
+        assert!(left.contains("100 -old"), "{text}");
+        assert!(right.contains("99 +new"), "{text}");
     }
 
     #[test]

@@ -452,7 +452,7 @@ pub(crate) fn transcript_lines(
                 width,
                 expanded,
                 verbosity,
-                EditDiffStyle::Current,
+                EditDiffStyle::Classic,
                 false,
             ),
         );
@@ -645,7 +645,7 @@ pub(crate) fn tool_card_lines(
     expanded: bool,
     verbosity: ToolVerbosity,
 ) -> Vec<StoredLine> {
-    tool_card_lines_with_style(tool, width, expanded, verbosity, EditDiffStyle::Current)
+    tool_card_lines_with_style(tool, width, expanded, verbosity, EditDiffStyle::Classic)
 }
 
 pub(crate) fn tool_card_lines_with_style(

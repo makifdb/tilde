@@ -362,23 +362,23 @@ pub(crate) fn workspace_files() -> Vec<String> {
 
 pub(crate) fn edit_diff_style_label(style: EditDiffStyle) -> &'static str {
     match style {
-        EditDiffStyle::Current => "Default",
-        EditDiffStyle::GutterBar => "Gutter bar",
-        EditDiffStyle::DualNumbers => "Dual line numbers",
+        EditDiffStyle::GutterInline => "Gutter + inline",
         EditDiffStyle::InlineEmphasis => "Inline emphasis",
         EditDiffStyle::SideBySide => "Side-by-side",
-        EditDiffStyle::GutterInline => "Gutter + inline",
+        EditDiffStyle::GutterBar => "Gutter bar",
+        EditDiffStyle::DualNumbers => "Dual line numbers",
+        EditDiffStyle::Classic => "Classic",
     }
 }
 
 pub(crate) fn edit_diff_style_description(style: EditDiffStyle) -> &'static str {
     match style {
-        EditDiffStyle::Current => "line number + sign · full-row tint",
-        EditDiffStyle::GutterBar => "colored bar · no full-width background",
-        EditDiffStyle::DualNumbers => "old / new number columns · colored bar",
+        EditDiffStyle::GutterInline => "bar gutter · changed-token highlight (default)",
         EditDiffStyle::InlineEmphasis => "default layout · changed-token tint",
         EditDiffStyle::SideBySide => "old / new panes · wide terminals (100+ cols)",
-        EditDiffStyle::GutterInline => "bar gutter · changed-token highlight",
+        EditDiffStyle::GutterBar => "colored bar · no full-width background",
+        EditDiffStyle::DualNumbers => "old / new number columns · colored bar",
+        EditDiffStyle::Classic => "line number + sign · full-row tint",
     }
 }
 
@@ -494,7 +494,7 @@ pub(crate) fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palett
         PaletteKind::Files => "Enter insert",
         PaletteKind::Sessions if palette.delete_armed.is_some() => "Delete again to remove",
         PaletteKind::Sessions => "Enter open · Del delete · type filter",
-        PaletteKind::Diff => "Enter/a accept · r revert hunk",
+        PaletteKind::Diff => "Enter/a stage · r revert hunk",
         PaletteKind::Settings => "Enter change",
         PaletteKind::EditDiffStyles => "Enter select",
         PaletteKind::Themes => "Enter select",
@@ -609,10 +609,18 @@ pub(crate) fn render_palette(frame: &mut Frame, area: Rect, palette: &mut Palett
         )));
         let mut added = 1usize;
         if let Some(preview) = palette.preview_texts.get(palette.selected) {
-            for line in preview
+            // Patch previews start with file headers and a hunk header; skip
+            // them so the limited preview space shows actual changed lines.
+            let content = preview
                 .lines()
-                .take((preview_rows as usize).saturating_sub(1))
-            {
+                .filter(|line| {
+                    !line.starts_with("--- ")
+                        && !line.starts_with("+++")
+                        && !line.starts_with("@@")
+                        && !line.starts_with("diff --git ")
+                })
+                .take((preview_rows as usize).saturating_sub(1));
+            for line in content {
                 let style = if line.starts_with('+') {
                     theme::ok()
                 } else if line.starts_with('-') {

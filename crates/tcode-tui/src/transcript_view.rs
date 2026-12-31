@@ -1426,7 +1426,7 @@ mod tests {
             expanded: false,
             verbosity: ToolVerbosity::Quiet,
             show_reasoning,
-            edit_diff_style: EditDiffStyle::Current,
+            edit_diff_style: EditDiffStyle::Classic,
             hyperlinks: false,
             theme_generation: theme::generation(),
         }
@@ -1467,7 +1467,7 @@ mod tests {
                             expanded,
                             verbosity,
                             show_reasoning,
-                            edit_diff_style: EditDiffStyle::Current,
+                            edit_diff_style: EditDiffStyle::Classic,
                             hyperlinks: false,
                             theme_generation: theme::generation(),
                         };
