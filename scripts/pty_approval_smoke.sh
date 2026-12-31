@@ -59,6 +59,7 @@ if ! grep -q "Permission" <<<"$CAPTURE"; then
   exit 1
 fi
 
+sleep 0.6
 tmux send-keys -t "$SESSION" 'y'
 for _ in $(seq 1 30); do
   [[ -f "$TMP/tui-approved.txt" ]] && break
