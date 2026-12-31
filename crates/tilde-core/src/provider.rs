@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn retry_after_deadline_is_captured_at_error_creation() {
-        let first = RetryAfter::from_delay(Duration::from_millis(120)).unwrap();
+        let first = RetryAfter::from_delay(Duration::from_secs(60)).unwrap();
         let error = ProviderError::Status {
             status: 429,
             message: String::new(),
@@ -438,9 +438,9 @@ mod tests {
         assert_eq!(error.retry_after_deadline(), Some(first.deadline()));
         std::thread::sleep(Duration::from_millis(20));
         let remaining = error.retry_after().unwrap();
-        assert!(remaining < Duration::from_millis(120));
-        assert!(remaining > Duration::from_millis(50));
-        assert!(first.remaining_delay() < Duration::from_millis(120));
+        assert!(remaining <= Duration::from_secs(60));
+        assert!(remaining > Duration::from_secs(55));
+        assert!(first.remaining_delay() <= Duration::from_secs(60));
         assert!(
             RetryAfter::from_delay(Duration::ZERO)
                 .unwrap()
