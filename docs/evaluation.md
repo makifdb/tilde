@@ -124,10 +124,11 @@ Every agent runs with an isolated HOME/config under a temp dir; a HOME guard
 snapshots the real user dirs and fails the run if anything leaked. Agents are
 never installed on PATH (`bench/setup_agents.sh --clean` removes the cache).
 
-On macOS the numbers include the platform's keychain cost (tilde's default
-`auth_store = auto` spawns `security` probes at startup; `--auth-store file`
-avoids them). Linux numbers come from the container and are not comparable with
-the macOS table:
+On macOS the numbers include the platform's keychain cost: `auth_store = auto`
+spawns `security` probes at startup. `--offline` and deterministic sessions
+(mock/replay) skip the catalog credential probes, `--auth-store file` skips the
+keyring entirely, and the remaining per-provider probes run in parallel. Linux
+numbers come from the container and are not comparable with the macOS table:
 
 ```sh
 bench/run_in_container.sh                       # build + full run

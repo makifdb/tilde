@@ -13,6 +13,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const AUTH_VERSION: u32 = 2;
@@ -292,7 +293,7 @@ const KEYRING_SERVICE: &str = "tilde";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
 
-trait KeyringBackend: Send {
+trait KeyringBackend: Send + Sync {
     fn available(&self) -> bool;
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
@@ -355,25 +356,32 @@ fn is_wsl() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
+fn system_keyring_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match SystemKeyring::security_command(&["default-keychain"], None) {
+            Ok(output) => {
+                output.success && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !is_wsl() && secret_tool_installed()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 impl KeyringBackend for SystemKeyring {
     fn available(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            match Self::security_command(&["default-keychain"], None) {
-                Ok(output) => {
-                    output.success && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
-                }
-                Err(_) => false,
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            !is_wsl() && secret_tool_installed()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            false
-        }
+        // Probing the OS store costs a subprocess on macOS; the answer cannot
+        // change within one process.
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(system_keyring_available)
     }
 
     fn get(&self, account: &str) -> Result<Option<String>, String> {
@@ -746,6 +754,15 @@ impl CredentialStore {
         self.keyring_available
     }
 
+    /// True when reads go through the OS credential store.
+    fn uses_keyring(&self) -> bool {
+        match self.mode {
+            AuthStoreMode::Keyring => true,
+            AuthStoreMode::Auto => self.keyring_available,
+            AuthStoreMode::File | AuthStoreMode::Ephemeral => false,
+        }
+    }
+
     /// Returns the active account metadata for a provider.
     pub fn get(&self, provider: &str) -> Option<StoredAuth> {
         self.read_provider(provider)
@@ -765,6 +782,39 @@ impl CredentialStore {
     /// Returns the provider's saved accounts and active label.
     pub fn accounts(&self, provider: &str) -> Result<Option<ProviderAccounts>, String> {
         self.read_provider(provider)
+    }
+
+    /// Reads several providers at once. Keyring lookups run in parallel threads
+    /// because each one is a separate OS subprocess; file reads stay inline.
+    pub fn accounts_many(&self, providers: &[&str]) -> BTreeMap<String, Option<ProviderAccounts>> {
+        if !self.uses_keyring() {
+            return providers
+                .iter()
+                .map(|provider| {
+                    (
+                        (*provider).to_string(),
+                        self.file.providers.get(*provider).cloned(),
+                    )
+                })
+                .collect();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = providers
+                .iter()
+                .map(|provider| {
+                    scope.spawn(move || {
+                        (
+                            (*provider).to_string(),
+                            self.read_provider(provider).unwrap_or(None),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
     }
 
     /// Replaces the default account and makes it active.
@@ -1408,6 +1458,40 @@ mod tests {
         assert!(store
             .set_api_key("deepseek", "sk-test-secret-123456")
             .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accounts_many_reads_every_provider_and_skips_keyring_for_file_stores() {
+        let dir = temp_dir("accounts-many");
+        let path = dir.join("auth.json");
+        let mut store = CredentialStore::load(&path).unwrap();
+        store
+            .set_api_key("openai", "sk-openai-secret-123456")
+            .unwrap();
+        store
+            .set_api_key("deepseek", "sk-deepseek-secret-1234")
+            .unwrap();
+
+        let loaded = store.accounts_many(&["openai", "deepseek", "gemini"]);
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded["openai"].is_some());
+        assert!(loaded["deepseek"].is_some());
+        assert!(loaded["gemini"].is_none());
+
+        let keyring = FakeKeyring::available();
+        let mut keyring_store = fake_store(&path, AuthStoreMode::Keyring, keyring);
+        keyring_store
+            .set_api_key("openai", "sk-keyring-secret-1234")
+            .unwrap();
+        let loaded = keyring_store.accounts_many(&["openai", "gemini"]);
+        assert_eq!(
+            loaded["openai"]
+                .as_ref()
+                .and_then(|accounts| accounts.active_key()),
+            Some("sk-keyring-secret-1234")
+        );
+        assert!(loaded["gemini"].is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

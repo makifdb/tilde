@@ -905,6 +905,11 @@ pub async fn run_tui(
                             }
                         }
                         app.commit_pending();
+                        // Draw on the keystroke instead of waiting for the 16 ms
+                        // ticker so input echo is not quantized to the frame rate.
+                        if app.dirty {
+                            app.draw(&mut terminal).map_err(|error| error.to_string())?;
+                        }
                     }
                     Some(Err(error)) => return Err(error.to_string()),
                     None => break,

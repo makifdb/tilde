@@ -3,6 +3,17 @@
 All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
 
+## Unreleased
+
+### Changed
+
+- Startup no longer probes the OS keyring for providers that cannot use it:
+  offline, deterministic (mock/replay/record) sessions skip the catalog
+  credential lookup entirely, the remaining per-provider keyring reads run in
+  parallel, and keyring availability is probed once per process.
+- The TUI draws on input instead of waiting for the 16 ms ticker, so keystroke
+  echo is no longer quantized to the frame rate.
+
 ## 0.2.2
 
 ### Added

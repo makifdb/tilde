@@ -663,6 +663,28 @@ fn restart_args_keep_flags_and_resume_the_live_session() {
 }
 
 #[test]
+fn offline_catalog_options_skip_remote_provider_credentials() {
+    let config = LoadedConfig::default();
+    let args = Args::parse_from(["tilde", "--provider", "mock", "--offline"]);
+    let settings = provider_settings(&args, &config, "mock", None).unwrap();
+    let options = resolve_catalog_options(
+        &args,
+        &config,
+        &settings,
+        std::env::temp_dir().as_path(),
+        AuthStoreMode::File,
+        None,
+    )
+    .unwrap();
+    assert!(options.offline);
+    assert!(options.openrouter_base_url.is_none());
+    assert!(options.opengateway_base_url.is_none());
+    assert!(options.flyrouter_base_url.is_none());
+    assert!(options.opencode_base_url.is_none());
+    assert!(options.fireworks.is_none());
+}
+
+#[test]
 fn restart_args_drop_session_selection_and_goal_forms() {
     let args = os_args(&[
         "--session",

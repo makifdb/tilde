@@ -237,16 +237,22 @@ pub(crate) fn resolve_catalog_options(
         args.offline || env_flag(OFFLINE_ENV) || config.catalog_offline() || deterministic;
     let mut override_files = default_override_paths(cwd);
     override_files.extend(args.model_catalog_file.iter().cloned());
-    // One lookup for all gateways: each may read the system keyring.
-    let statuses = tilde_providers::auth::provider_statuses_configured(
-        Some(&settings.kind),
-        Some(&settings.api_key_env),
-        auth_mode,
-        api_key_helper,
-    )
-    .unwrap_or_default();
+    // Offline and deterministic sessions never refresh the catalog, so the
+    // per-provider credentials that gate remote catalogs are not needed.
+    let (statuses, fireworks) = if offline {
+        (Vec::new(), None)
+    } else {
+        let statuses = tilde_providers::auth::provider_statuses_configured(
+            Some(&settings.kind),
+            Some(&settings.api_key_env),
+            auth_mode,
+            api_key_helper,
+        )
+        .unwrap_or_default();
+        let fireworks = fireworks_catalog_config(settings, &statuses, auth_mode, api_key_helper);
+        (statuses, fireworks)
+    };
     let remote_base_url = |provider| remote_catalog_base_url(provider, settings, &statuses);
-    let fireworks = fireworks_catalog_config(settings, &statuses, auth_mode, api_key_helper);
     Ok(CatalogOptions {
         models_dev_url,
         openrouter_base_url: remote_base_url("openrouter"),

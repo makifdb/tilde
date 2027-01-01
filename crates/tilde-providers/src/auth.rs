@@ -403,6 +403,10 @@ fn provider_statuses_with_store(
     helper: Option<&str>,
 ) -> Result<Vec<ProviderStatus>, String> {
     let helper_set = helper.is_some_and(|helper| !helper.trim().is_empty());
+    // Every OS keyring lookup is a separate subprocess on macOS, so the
+    // per-provider reads run in parallel instead of serially.
+    let ids: Vec<&str> = PROVIDER_AUTH_SPECS.iter().map(|spec| spec.id).collect();
+    let accounts = store.accounts_many(&ids);
     let mut out = Vec::with_capacity(PROVIDER_AUTH_SPECS.len());
     for spec in PROVIDER_AUTH_SPECS {
         let env_var = if current_provider == Some(spec.id) {
@@ -414,7 +418,7 @@ fn provider_statuses_with_store(
             && std::env::var(&env_var)
                 .map(|value| !value.trim().is_empty())
                 .unwrap_or(false);
-        let accounts = store.accounts(spec.id).unwrap_or(None);
+        let accounts = accounts.get(spec.id).cloned().flatten();
         let stored_key = accounts
             .as_ref()
             .and_then(|accounts| accounts.active_key().map(str::to_string));
