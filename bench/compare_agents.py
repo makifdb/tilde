@@ -256,35 +256,64 @@ def measure_tmux_floor() -> float:
     Any first-frame number below this is noise, not a real measurement.
     """
     session = f"bench-floor-{os.getpid()}"
+    home = tempfile.mkdtemp(prefix="tilde-agent-floor-")
+    env_args = [
+        "-eHOME=" + home,
+        "-eXDG_CONFIG_HOME=" + str(Path(home) / ".config"),
+        "-eXDG_DATA_HOME=" + str(Path(home) / ".local/share"),
+        "-eXDG_STATE_HOME=" + str(Path(home) / ".local/state"),
+        "-eXDG_CACHE_HOME=" + str(Path(home) / ".cache"),
+    ]
     samples: list[float] = []
-    for _ in range(5):
-        tmux("kill-session", "-t", session)
-        started = time.perf_counter()
-        tmux(
-            "new-session", "-d", "-s", session, "-x", "120", "-y", "40",
-            "sleep 2",
-        )
-        tmux("capture-pane", "-p", "-t", session)
-        samples.append((time.perf_counter() - started) * 1000)
-        tmux("kill-session", "-t", session)
+    try:
+        for _ in range(5):
+            tmux("kill-session", "-t", session)
+            started = time.perf_counter()
+            # Explicit argv, not a single string: tmux runs a string command
+            # through the user's default shell, whose init hooks (fnm, uv)
+            # write into the real HOME.
+            tmux(
+                "new-session", "-d", "-s", session, "-x", "120", "-y", "40",
+                *env_args, "sleep", "2",
+            )
+            tmux("capture-pane", "-p", "-t", session)
+            samples.append((time.perf_counter() - started) * 1000)
+            tmux("kill-session", "-t", session)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
     return statistics.median(samples)
+
+
+def isolated_env(home: str) -> dict[str, str]:
+    """Environment for a throwaway HOME.
+
+    The shell version managers (fnm, uv) keep state under the real HOME in
+    variables inherited from the caller; a shell the agent spawns would write
+    there. Point them at the throwaway HOME too.
+    """
+    base = Path(home)
+    env = {
+        **os.environ,
+        "HOME": home,
+        "XDG_CONFIG_HOME": str(base / ".config"),
+        "XDG_DATA_HOME": str(base / ".local/share"),
+        "XDG_STATE_HOME": str(base / ".local/state"),
+        "XDG_CACHE_HOME": str(base / ".cache"),
+        "UV_CACHE_DIR": str(base / ".cache/uv"),
+    }
+    state = base / ".local/state/fnm_multishells/bench"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    env["FNM_MULTISHELL_PATH"] = str(state)
+    return env
 
 
 def agent_version(binary: str) -> str:
     """Best-effort version string, run in a throwaway HOME."""
     home = tempfile.mkdtemp(prefix="tilde-agent-ver-")
     try:
-        env = {
-            **os.environ,
-            "HOME": home,
-            "XDG_CONFIG_HOME": str(Path(home) / ".config"),
-            "XDG_DATA_HOME": str(Path(home) / ".local/share"),
-            "XDG_STATE_HOME": str(Path(home) / ".local/state"),
-            "XDG_CACHE_HOME": str(Path(home) / ".cache"),
-        }
         result = subprocess.run(
             [binary, "--version"], capture_output=True, text=True,
-            env=env, timeout=20,
+            env=isolated_env(home), timeout=20,
         )
         text = (result.stdout or result.stderr or "").strip().splitlines()
         return text[0].strip() if text else ""
@@ -300,16 +329,8 @@ def measure_version(binary: str, runs: int) -> float:
     for _ in range(runs):
         home = tempfile.mkdtemp(prefix="tilde-agent-ver-")
         try:
-            env = {
-                **os.environ,
-                "HOME": home,
-                "XDG_CONFIG_HOME": str(Path(home) / ".config"),
-                "XDG_DATA_HOME": str(Path(home) / ".local/share"),
-                "XDG_STATE_HOME": str(Path(home) / ".local/state"),
-                "XDG_CACHE_HOME": str(Path(home) / ".cache"),
-            }
             started = time.perf_counter()
-            subprocess.run([binary, "--version"], capture_output=True, env=env)
+            subprocess.run([binary, "--version"], capture_output=True, env=isolated_env(home))
             samples.append((time.perf_counter() - started) * 1000)
         finally:
             shutil.rmtree(home, ignore_errors=True)
@@ -1224,6 +1245,15 @@ def main() -> int:
             env = dict(source)
             fresh = Path(tempfile.mkdtemp(prefix="tilde-agent-run-"))
             created_dirs.append(fresh)
+            # tmux panes inherit the server's environment, including the shell
+            # version manager and cache paths. Init hooks (fnm, uv) would
+            # otherwise write under the real HOME; keep that state isolated and
+            # leave FNM_DIR (installed node versions) readable.
+            env.setdefault("XDG_CACHE_HOME", str(fresh / ".cache"))
+            env["UV_CACHE_DIR"] = str(fresh / ".cache/uv")
+            target = fresh / ".local/state/fnm_multishells/bench"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            env["FNM_MULTISHELL_PATH"] = str(target)
             for key, value in list(env.items()):
                 if not value.startswith("/"):
                     continue
