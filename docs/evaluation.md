@@ -62,7 +62,9 @@ OUT=bench/multi-agent.json ./scripts/eval_multi_agent.sh deepseek deepseek-flash
 
 ## CI gates
 
-`.github/workflows/ci.yml`:
+`.github/workflows/ci.yml` runs on release tags (`v*`) and on manual
+`workflow_dispatch`, not on every push or pull request. Run the same gates
+locally before tagging (see `CONTRIBUTING.md`):
 
 - **ubuntu**: `cargo fmt --check`, strict `clippy -D warnings`, workspace tests,
   release build, binary size gate (25 MiB), deterministic task eval with JSON
@@ -70,19 +72,21 @@ OUT=bench/multi-agent.json ./scripts/eval_multi_agent.sh deepseek deepseek-flash
 - **macos**: format, strict clippy, workspace tests, release build, size gate
   and PTY smokes.
 - **windows**: format, strict clippy, `cargo check --workspace --all-targets`,
-  release build and a Windows sandbox smoke.
+  workspace tests, release build and a Windows sandbox smoke.
+- **bench**: builds the Linux bench image, records tilde/tilde-file numbers
+  with `bench/run_in_container.sh` and uploads the report as an artifact.
 
-## Nightly
+## Real-model evals (manual)
 
-`.github/workflows/nightly.yml` runs real-model evals when repository secrets
-are configured:
+`.github/workflows/eval.yml` runs real-model evals on manual
+`workflow_dispatch` only, when repository secrets are configured:
 
 - DeepSeek: 50-task eval (`DEEPSEEK_API_KEY`) plus multi-agent eval, gated by
   `eval_report_gate.py` with a $5 cost cap.
 - OpenRouter: 50-task eval (`OPENROUTER_API_KEY`) with optional model override,
   same gates.
 
-Reports are uploaded as workflow artifacts under `bench/nightly/`.
+Reports are uploaded as workflow artifacts under `bench/eval/`.
 
 ## Benchmarks
 
@@ -179,7 +183,7 @@ usage parsing end to end.
 
 Each task lives under `eval/tasks/<name>/` with `task.md`, a `seed/` workspace,
 `check.sh`, and a deterministic `replay.jsonl`. CI runs the deterministic
-50-task eval on every push and pull request alongside fmt, clippy, tests and
+50-task eval on release tags alongside fmt, clippy, tests and
 PTY smokes. The suite now has **50 tasks**
 across Rust, Python, JavaScript, shell, Makefile, JSON, TOML, and YAML:
 `fix-add`, `fix-multiply`, `fix-import`, `fix-rust-type`, `fix-rust-loop`,

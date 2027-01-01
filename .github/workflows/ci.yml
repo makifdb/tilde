@@ -2,17 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A new push to a pull request cancels its stale run; pushes to main keep a
-  # group per commit so every commit gets a verdict (opencode/pi do the same).
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -204,14 +203,12 @@ jobs:
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
 
-      # jcode compiles its tests on Windows on every push and opencode runs the
-      # full Windows unit suite on pushes to its main branch. Running the tests
-      # on push only keeps PRs fast while still covering platform-specific code.
+      # CI only runs on release tags, so the full Windows unit suite runs every
+      # time instead of being gated to main pushes.
       - name: Compile tests
         run: cargo test --workspace --locked --no-run
 
-      - name: Test (push to main)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary

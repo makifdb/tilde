@@ -1,8 +1,6 @@
-name: Nightly real-model eval
+name: Real-model eval
 
 on:
-  schedule:
-    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       model:
@@ -14,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-eval
+  group: real-model-eval
   cancel-in-progress: false
 
 env:
@@ -38,32 +36,31 @@ jobs:
       # breakage. Codex's v8 canary treats "missing must mean run" and goose's
       # eval script errors on a missing key; fail loudly instead.
       - name: Require DEEPSEEK_API_KEY
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           if [ -z "$DEEPSEEK_API_KEY" ]; then
-            echo "::error::DEEPSEEK_API_KEY secret is not configured; nightly eval would not run"
+            echo "::error::DEEPSEEK_API_KEY secret is not configured; eval would not run"
             exit 1
           fi
       - name: Run task eval
         env:
-          EVAL_JSON: bench/nightly/deepseek-tasks.json
+          EVAL_JSON: bench/eval/deepseek-tasks.json
           MAX_COST_USD: "5.0"
         run: |
-          mkdir -p bench/nightly
+          mkdir -p bench/eval
           ./scripts/eval_tasks.sh deepseek deepseek-flash
           python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --max-cost-usd 5.0
       - name: Run multi-agent eval
         env:
-          OUT: bench/nightly/deepseek-multi-agent.json
+          OUT: bench/eval/deepseek-multi-agent.json
         run: |
-          mkdir -p bench/nightly
+          mkdir -p bench/eval
           ./scripts/eval_multi_agent.sh deepseek deepseek-flash
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-deepseek
-          path: bench/nightly/
+          name: eval-deepseek
+          path: bench/eval/
           if-no-files-found: ignore
 
   openrouter:
@@ -81,22 +78,22 @@ jobs:
       - name: Require OPENROUTER_API_KEY
         run: |
           if [ -z "$OPENROUTER_API_KEY" ]; then
-            echo "::error::OPENROUTER_API_KEY secret is not configured; nightly eval would not run"
+            echo "::error::OPENROUTER_API_KEY secret is not configured; eval would not run"
             exit 1
           fi
       - name: Run task eval
         env:
-          EVAL_JSON: bench/nightly/openrouter-tasks.json
+          EVAL_JSON: bench/eval/openrouter-tasks.json
           MAX_COST_USD: "5.0"
           MODEL: ${{ inputs.model || 'openai/gpt-4o-mini' }}
         run: |
-          mkdir -p bench/nightly
+          mkdir -p bench/eval
           ./scripts/eval_tasks.sh openrouter "$MODEL"
           python3 scripts/eval_report_gate.py "$EVAL_JSON" --min-tasks 50 --max-cost-usd 5.0
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-openrouter
-          path: bench/nightly/
+          name: eval-openrouter
+          path: bench/eval/
           if-no-files-found: ignore

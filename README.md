@@ -2,7 +2,7 @@
 
 A small, safe coding agent for your terminal, written in Rust.
 
-[![CI](https://github.com/makifdb/tilde/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/makifdb/tilde/actions/workflows/ci.yml)
+[![CI](https://github.com/makifdb/tilde/actions/workflows/ci.yml/badge.svg)](https://github.com/makifdb/tilde/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/makifdb/tilde?display_name=tag&sort=semver)](https://github.com/makifdb/tilde/releases/latest)
 [![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)

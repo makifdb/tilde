@@ -12,7 +12,8 @@ describes the crates and where code belongs.
 
 ## Checks
 
-Run the same gates as CI before opening a pull request:
+Run the same gates as CI before tagging a release (CI runs on `v*` tags and
+manual `workflow_dispatch` only):
 
 ```sh
 cargo fmt --all -- --check
