@@ -665,10 +665,7 @@ impl App {
             self.push_local(&text);
             return true;
         }
-        if self.handle_update_command(text) {
-            return true;
-        }
-        false
+        self.handle_update_command(text)
     }
 
     fn try_extensions_command(&mut self, text: &str) -> bool {
