@@ -226,3 +226,41 @@ jobs:
           & ..\target\release\tilde.exe --sandbox --provider mock --print "hello" | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+
+  bench:
+    name: agent bench (linux container, tilde regression)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Builds tilde from this checkout and installs every agent under
+      # /opt/agent-bench inside the image, so the job touches nothing on the
+      # runner. See bench/Dockerfile and bench/run_in_container.sh.
+      - name: Build bench image
+        run: docker build -f bench/Dockerfile -t tilde-bench .
+
+      # Shared GitHub runners are noisy, so this job records the numbers and
+      # uploads the report instead of gating on them. Compare a report against
+      # a baseline locally with --baseline/--max-regression.
+      - name: Run tilde bench
+        env:
+          OUT: bench/eval/bench-tilde.json
+        run: |
+          mkdir -p bench/eval
+          NO_BUILD=1 ./bench/run_in_container.sh \
+            --only tilde,tilde-file --runs 5 --rss-runs 2 --cpu-window 5 --multi-turn 3
+
+      - name: Run tool-call smoke
+        run: |
+          docker run --rm -e BENCH_TOOL_CALL=1 tilde-bench \
+            --only tilde --runs 1 --rss-runs 1 --cpu-window 2
+
+      - name: Upload bench report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-tilde
+          path: bench/eval/
+          if-no-files-found: ignore

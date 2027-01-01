@@ -1,0 +1,7 @@
+# Keep the Docker build context small: target/ is ~23 GB of local build output
+# and .git is not needed to build tilde or run the benchmark.
+target/
+.git/
+.tilde/
+bench/*.json
+**/node_modules/

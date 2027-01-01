@@ -94,6 +94,50 @@ size can be checked locally with:
 ./scripts/check_binary_size.sh target/release/tilde
 ```
 
+### Agent comparison bench
+
+`bench/compare_agents.py` compares tilde against other coding-agent TUIs on
+local, model-independent metrics: `--version`, TUI first frame, first keystroke
+echo, idle RSS, idle CPU, print-mode turn, in-TUI turn, install size, and
+optional multi-turn memory growth. Real model latency is excluded: every agent
+talks to `bench/mock_llm.py`, a local SSE server that speaks OpenAI chat,
+Anthropic messages and OpenAI responses on one port with a fixed delay.
+
+```sh
+bench/setup_agents.sh                     # install agents into ~/.cache/agent-bench
+python3 bench/compare_agents.py --runs 5 --rss-runs 2 --cpu-window 5 \
+  --multi-turn 5 --out bench/agent-comparison.json
+
+# tool-call turn instead of plain text
+BENCH_TOOL_CALL=1 python3 bench/compare_agents.py --only tilde,typ0
+
+# regression gate against a previous report (fails above the threshold)
+python3 bench/compare_agents.py --baseline bench/agent-comparison.json \
+  --max-regression 25 --only tilde
+```
+
+Every agent runs with an isolated HOME/config under a temp dir; a HOME guard
+snapshots the real user dirs and fails the run if anything leaked. Agents are
+never installed on PATH (`bench/setup_agents.sh --clean` removes the cache).
+
+On macOS the numbers include the platform's keychain cost (tilde's default
+`auth_store = auto` spawns `security` probes at startup; `--auth-store file`
+avoids them). Linux numbers come from the container and are not comparable with
+the macOS table:
+
+```sh
+bench/run_in_container.sh                       # build + full run
+bench/run_in_container.sh --runs 10 --only typ0,fx
+OUT=bench/linux-comparison-2027-01-01.json bench/run_in_container.sh
+```
+
+Reports store raw samples plus `median`/`p95`/`min`/`max`, the host
+(`os`/`kernel`/`arch`/`tmux`/`tmux_floor_ms`), agent versions and the tmux
+harness floor; differences below the floor are noise. CI runs a tilde-only
+job (`bench` in `.github/workflows/ci.yml`) that records the numbers and
+uploads the report as an artifact; gating happens locally with
+`--baseline`/`--max-regression` because shared runners are too noisy.
+
 ## Running real-model evals
 
 Real-model task eval (requires an explicit API key; this spends API credits):

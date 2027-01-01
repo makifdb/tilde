@@ -4,3 +4,6 @@
 
 # local agent sessions
 .tilde/
+
+# CI eval artifacts
+bench/eval/
