@@ -3,7 +3,7 @@
 All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
 
-## Unreleased
+## 0.2.3
 
 ### Changed
 
