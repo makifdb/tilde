@@ -3,6 +3,14 @@
 All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
 
+## 0.2.1
+
+### Changed
+
+- The Homebrew tap formula is refreshed by a scheduled workflow in
+  `makifdb/homebrew-tap` instead of a tap token in this repository's release
+  workflow.
+
 ## 0.2.0
 
 ### Added

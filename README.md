@@ -35,7 +35,7 @@ A small, safe coding agent for your terminal, written in Rust.
   subagent profiles, hooks, LSP diagnostics and a tree-sitter code index.
 
 > [!NOTE]
-> `tilde` is at **0.2.0** and under active development; flags and configuration
+> `tilde` is at **0.2.1** and under active development; flags and configuration
 > may change between minor releases. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
