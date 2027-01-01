@@ -420,3 +420,28 @@ async fn saving_gateway_key_enables_catalog_refresh() {
         );
     }
 }
+
+#[tokio::test]
+async fn auth_status_cache_serves_repeated_queries_and_invalidates_on_save() {
+    let mut app = auth_test_app(Some(deepseek_test_auth()));
+    let first = app.provider_statuses_cached().expect("statuses");
+    assert!(!first.is_empty());
+    assert!(app.auth_statuses_cache.is_some());
+    // A second read reuses the cached vector instead of probing the store.
+    let second = app.provider_statuses_cached().expect("statuses");
+    assert_eq!(first.len(), second.len());
+    app.on_auth_outcome(AuthOutcome::Saved {
+        provider: "deepseek",
+        display_name: "DeepSeek",
+        masked: "••••1234".to_string(),
+        path: PathBuf::from("/tmp/auth.json"),
+        backend: "file".to_string(),
+        warning: None,
+        applied: false,
+        api_key: "sk-saved-test-key".to_string(),
+    });
+    assert!(
+        app.auth_statuses_cache.is_none(),
+        "saving a credential must drop the cached statuses"
+    );
+}

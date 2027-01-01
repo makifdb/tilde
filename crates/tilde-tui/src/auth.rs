@@ -431,16 +431,11 @@ impl App {
         )
     }
 
-    pub(crate) fn auth_status_text(&self) -> String {
-        let Some(auth) = self.auth.as_ref() else {
+    pub(crate) fn auth_status_text(&mut self) -> String {
+        let Some(auth_provider) = self.auth.as_ref().map(|auth| auth.provider.clone()) else {
             return "auth is unavailable in this session".to_string();
         };
-        let statuses = match provider_statuses_configured(
-            Some(&auth.provider),
-            Some(&auth.env_var),
-            auth.store_mode,
-            auth.helper.as_deref(),
-        ) {
+        let statuses = match self.provider_statuses_cached() {
             Ok(statuses) => statuses,
             Err(error) => return format!("auth status failed: {error}"),
         };
@@ -455,7 +450,7 @@ impl App {
                 out.push_str(&format!(
                     "  ● {}  {}\n",
                     status.spec.display_name,
-                    auth_status_badge(status, status.spec.id == auth.provider)
+                    auth_status_badge(status, status.spec.id == auth_provider)
                 ));
             }
         }
@@ -469,7 +464,7 @@ impl App {
                 out.push_str(&format!(
                     "  ○ {}  {}\n",
                     status.spec.display_name,
-                    auth_status_badge(status, status.spec.id == auth.provider)
+                    auth_status_badge(status, status.spec.id == auth_provider)
                 ));
             }
         }
@@ -485,12 +480,7 @@ impl App {
             self.auth_modal = None;
             return;
         };
-        match provider_statuses_configured(
-            Some(&auth.provider),
-            Some(&auth.env_var),
-            auth.store_mode,
-            auth.helper.as_deref(),
-        ) {
+        match self.provider_statuses_cached() {
             Ok(statuses) => {
                 let rows = auth_pick_rows(&statuses, &auth.provider);
                 let selected = auth_pick_select(&rows, preferred.or(Some(&auth.provider)));
@@ -578,6 +568,7 @@ impl App {
                 return;
             }
         };
+        self.invalidate_auth_statuses();
         if spec.id == "fireworks" {
             let key = fireworks_catalog_key(&auth);
             if let Some(catalog) = self.catalog.as_mut() {
@@ -674,6 +665,9 @@ impl App {
     }
 
     pub(crate) fn on_auth_outcome(&mut self, outcome: AuthOutcome) {
+        if matches!(outcome, AuthOutcome::Saved { .. }) {
+            self.invalidate_auth_statuses();
+        }
         match outcome {
             AuthOutcome::Rejected {
                 provider,
@@ -1093,6 +1087,7 @@ impl App {
                     self.push_local(&error);
                     return;
                 }
+                self.invalidate_auth_statuses();
                 let mut text = format!("active {} account: {}", spec.id, tokens[2]);
                 if spec.id == "fireworks" {
                     let key = fireworks_catalog_key(&auth);

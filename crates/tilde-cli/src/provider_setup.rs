@@ -161,52 +161,6 @@ pub(crate) fn resolve_api_key_helper(config: &LoadedConfig) -> Option<String> {
     config.api_key_helper().map(str::to_string)
 }
 
-/// Base URL for a provider whose catalog is fetched from its own public list,
-/// when that provider is active or has a credential.
-fn remote_catalog_base_url(
-    provider: &str,
-    settings: &ProviderSettings,
-    statuses: &[tilde_providers::ProviderStatus],
-) -> Option<String> {
-    if settings.kind == provider {
-        return Some(settings.base_url.clone());
-    }
-    statuses
-        .iter()
-        .find(|status| status.spec.id == provider && status.is_authenticated())
-        .map(|status| status.spec.default_base_url.to_string())
-}
-
-/// Credentials for the account-scoped Fireworks serverless catalog, when the
-/// provider is active or has a credential. Failures are ignored: the catalog
-/// must never block a run that can still use the credential environment.
-fn fireworks_catalog_config(
-    settings: &ProviderSettings,
-    statuses: &[tilde_providers::ProviderStatus],
-    auth_mode: AuthStoreMode,
-    api_key_helper: Option<&str>,
-) -> Option<tilde_core::FireworksCatalogConfig> {
-    let authenticated = statuses
-        .iter()
-        .any(|status| status.spec.id == "fireworks" && status.is_authenticated());
-    if !authenticated {
-        return None;
-    }
-    let env_var = if settings.kind == "fireworks" {
-        settings.api_key_env.as_str()
-    } else {
-        tilde_providers::auth::auth_spec("fireworks")
-            .map(|spec| spec.env_var)
-            .unwrap_or("FIREWORKS_API_KEY")
-    };
-    match tilde_core::resolve_api_key_configured("fireworks", env_var, auth_mode, api_key_helper) {
-        Ok(Some(resolved)) if !resolved.key.trim().is_empty() => {
-            Some(tilde_core::FireworksCatalogConfig::new(resolved.key))
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn resolve_catalog_options(
     args: &Args,
     config: &LoadedConfig,
@@ -239,26 +193,40 @@ pub(crate) fn resolve_catalog_options(
     override_files.extend(args.model_catalog_file.iter().cloned());
     // Offline and deterministic sessions never refresh the catalog, so the
     // per-provider credentials that gate remote catalogs are not needed.
-    let (statuses, fireworks) = if offline {
-        (Vec::new(), None)
+    // Online, only the five catalog providers are consulted, and a provider
+    // covered by the environment or `api_key_helper` skips the keyring.
+    let catalog_auth = if offline {
+        tilde_providers::auth::CatalogAuth::default()
     } else {
-        let statuses = tilde_providers::auth::provider_statuses_configured(
+        tilde_providers::auth::catalog_auth(
             Some(&settings.kind),
             Some(&settings.api_key_env),
             auth_mode,
             api_key_helper,
         )
-        .unwrap_or_default();
-        let fireworks = fireworks_catalog_config(settings, &statuses, auth_mode, api_key_helper);
-        (statuses, fireworks)
+        .unwrap_or_default()
     };
-    let remote_base_url = |provider| remote_catalog_base_url(provider, settings, &statuses);
+    let remote_base_url = |provider: &str, catalog_auth: &tilde_providers::CatalogAuth| {
+        if settings.kind == provider {
+            return Some(settings.base_url.clone());
+        }
+        catalog_auth.is_authenticated(provider).then(|| {
+            tilde_providers::auth::auth_spec(provider)
+                .map(|spec| spec.default_base_url.to_string())
+                .unwrap_or_default()
+        })
+    };
+    let fireworks = catalog_auth
+        .fireworks
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .map(tilde_core::FireworksCatalogConfig::new);
     Ok(CatalogOptions {
         models_dev_url,
-        openrouter_base_url: remote_base_url("openrouter"),
-        opengateway_base_url: remote_base_url("opengateway"),
-        flyrouter_base_url: remote_base_url("flyrouter"),
-        opencode_base_url: remote_base_url("opencode"),
+        openrouter_base_url: remote_base_url("openrouter", &catalog_auth),
+        opengateway_base_url: remote_base_url("opengateway", &catalog_auth),
+        flyrouter_base_url: remote_base_url("flyrouter", &catalog_auth),
+        opencode_base_url: remote_base_url("opencode", &catalog_auth),
         fireworks,
         ttl_secs,
         offline,

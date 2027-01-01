@@ -2,7 +2,10 @@
 
 use super::*;
 
-pub(crate) const GIT_STATUS_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const GIT_STATUS_INTERVAL: Duration = Duration::from_secs(10);
+/// Back-off after `git status` fails (no repository): the poller keeps a
+/// low-frequency check so a later `git init` still shows up.
+pub(crate) const GIT_STATUS_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const GIT_FOLDER_MAX_CHARS: usize = 24;
 pub(crate) const GIT_BRANCH_MAX_CHARS: usize = 32;
 
@@ -72,14 +75,25 @@ pub(crate) fn probe_git_info(cwd: &Path) -> GitInfo {
 
 pub(crate) fn spawn_git_status_poller(cwd: PathBuf, tx: mpsc::UnboundedSender<GitInfo>) {
     tokio::spawn(async move {
-        let mut ticker = interval(GIT_STATUS_INTERVAL);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // The first probe runs immediately so the status line has the branch
+        // right away; later probes are spaced out.
+        let mut delay = Duration::ZERO;
         loop {
-            ticker.tick().await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let probe_cwd = cwd.clone();
             let Ok(info) = tokio::task::spawn_blocking(move || probe_git_info(&probe_cwd)).await
             else {
+                delay = GIT_STATUS_IDLE_INTERVAL;
                 continue;
+            };
+            // A directory outside a repository cannot report a branch; poll it
+            // rarely instead of spawning `git status` every few seconds.
+            delay = if info.branch.is_some() {
+                GIT_STATUS_INTERVAL
+            } else {
+                GIT_STATUS_IDLE_INTERVAL
             };
             if tx.send(info).is_err() {
                 break;

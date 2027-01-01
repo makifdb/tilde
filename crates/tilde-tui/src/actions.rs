@@ -661,7 +661,8 @@ impl App {
             return true;
         }
         if text == "/doctor" {
-            self.push_local(&self.doctor_text());
+            let text = self.doctor_text();
+            self.push_local(&text);
             return true;
         }
         if self.handle_update_command(text) {

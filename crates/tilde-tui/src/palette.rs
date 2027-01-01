@@ -859,16 +859,11 @@ impl App {
         self.palette = None;
     }
 
-    pub(crate) fn provider_auth_map(&self) -> BTreeMap<String, bool> {
-        let Some(auth) = self.auth.as_ref() else {
+    pub(crate) fn provider_auth_map(&mut self) -> BTreeMap<String, bool> {
+        if self.auth.is_none() {
             return BTreeMap::new();
-        };
-        let Ok(statuses) = provider_statuses_configured(
-            Some(&auth.provider),
-            Some(&auth.env_var),
-            auth.store_mode,
-            auth.helper.as_deref(),
-        ) else {
+        }
+        let Ok(statuses) = self.provider_statuses_cached() else {
             return BTreeMap::new();
         };
         let mut map: BTreeMap<String, bool> = BTreeMap::new();
@@ -1186,6 +1181,8 @@ impl App {
         self.provider_endpoints
             .insert(provider.to_string(), (base_url, env_var));
         self.provider = provider.to_string();
+        // The cached statuses were keyed on the previous provider's env override.
+        self.invalidate_auth_statuses();
         Ok(())
     }
 

@@ -500,6 +500,17 @@ impl App {
         moved
     }
 
+    /// True while the screen animates or a filter is still filling in, so the
+    /// event loop keeps its fast tick. Everything else can wait for the idle
+    /// tick.
+    pub(crate) fn needs_fast_tick(&self) -> bool {
+        self.animating()
+            || self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.filter_pending())
+    }
+
     pub(crate) fn spinner_icon(&self) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[(self.spinner_frame() as usize) % FRAMES.len()]

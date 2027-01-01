@@ -11,8 +11,19 @@ semantic versioning for tagged releases.
   offline, deterministic (mock/replay/record) sessions skip the catalog
   credential lookup entirely, the remaining per-provider keyring reads run in
   parallel, and keyring availability is probed once per process.
-- The TUI draws on input instead of waiting for the 16 ms ticker, so keystroke
-  echo is no longer quantized to the frame rate.
+- The online catalog credential check only reads the five catalog providers
+  (OpenRouter, OpenGateway, FlyRouter, OpenCode, Fireworks) and skips any
+  provider already covered by the environment or `api_key_helper`.
+- The TUI caches provider credential statuses, so `/models`, `/auth` and
+  `/doctor` no longer re-read every provider's OS keyring entry; the cache is
+  dropped when a credential is saved, removed or switched.
+- `tilde auth status <provider>` only reads that provider instead of all of
+  them.
+- The TUI draws on input and on non-streaming agent events instead of waiting
+  for the ticker; streaming deltas still batch to the 16 ms tick.
+- Idle TUI CPU: the event-loop tick backs off from 16 ms to 250 ms while
+  nothing animates, and the git status poller runs every 10 s in a repository
+  and every 60 s outside one instead of every 2 s.
 
 ## 0.2.2
 

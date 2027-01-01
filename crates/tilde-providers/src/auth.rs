@@ -398,6 +398,7 @@ impl ProviderStatus {
 
 fn provider_statuses_with_store(
     store: &CredentialStore,
+    specs: &[&'static ProviderAuthSpec],
     current_provider: Option<&str>,
     env_override: Option<&str>,
     helper: Option<&str>,
@@ -405,10 +406,10 @@ fn provider_statuses_with_store(
     let helper_set = helper.is_some_and(|helper| !helper.trim().is_empty());
     // Every OS keyring lookup is a separate subprocess on macOS, so the
     // per-provider reads run in parallel instead of serially.
-    let ids: Vec<&str> = PROVIDER_AUTH_SPECS.iter().map(|spec| spec.id).collect();
+    let ids: Vec<&str> = specs.iter().map(|spec| spec.id).collect();
     let accounts = store.accounts_many(&ids);
-    let mut out = Vec::with_capacity(PROVIDER_AUTH_SPECS.len());
-    for spec in PROVIDER_AUTH_SPECS {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
         let env_var = if current_provider == Some(spec.id) {
             env_override.unwrap_or(spec.env_var).to_string()
         } else {
@@ -464,7 +465,170 @@ pub fn provider_statuses_configured(
     helper: Option<&str>,
 ) -> Result<Vec<ProviderStatus>, String> {
     let store = CredentialStore::load_default_with(mode)?;
-    provider_statuses_with_store(&store, current_provider, env_override, helper)
+    let specs: Vec<&'static ProviderAuthSpec> = PROVIDER_AUTH_SPECS.iter().collect();
+    provider_statuses_with_store(&store, &specs, current_provider, env_override, helper)
+}
+
+/// Status for the named providers only, so a single-provider query does not
+/// read every provider's OS keyring entry.
+pub fn provider_statuses_for_configured(
+    providers: &[&str],
+    current_provider: Option<&str>,
+    env_override: Option<&str>,
+    mode: AuthStoreMode,
+    helper: Option<&str>,
+) -> Result<Vec<ProviderStatus>, String> {
+    let store = CredentialStore::load_default_with(mode)?;
+    let specs: Vec<&'static ProviderAuthSpec> = providers
+        .iter()
+        .filter_map(|provider| auth_spec(provider))
+        .collect();
+    provider_statuses_with_store(&store, &specs, current_provider, env_override, helper)
+}
+
+/// Providers whose model catalog fetch needs a credential: the gateway lists
+/// are public but only fetched for an authenticated provider, and the
+/// Fireworks list is account-scoped and needs the key itself.
+const CATALOG_AUTH_PROVIDERS: &[&str] = &[
+    "openrouter",
+    "opengateway",
+    "flyrouter",
+    "opencode",
+    crate::fireworks::PROVIDER_ID,
+];
+
+/// Credentials the model catalog refresh needs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CatalogAuth {
+    pub openrouter: bool,
+    pub opengateway: bool,
+    pub flyrouter: bool,
+    pub opencode: bool,
+    pub fireworks: Option<String>,
+}
+
+impl std::fmt::Debug for CatalogAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogAuth")
+            .field("openrouter", &self.openrouter)
+            .field("opengateway", &self.opengateway)
+            .field("flyrouter", &self.flyrouter)
+            .field("opencode", &self.opencode)
+            .field("fireworks", &self.fireworks.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+impl CatalogAuth {
+    pub fn is_authenticated(&self, provider: &str) -> bool {
+        match provider {
+            "openrouter" => self.openrouter,
+            "opengateway" => self.opengateway,
+            "flyrouter" => self.flyrouter,
+            "opencode" => self.opencode,
+            crate::fireworks::PROVIDER_ID => self.fireworks.is_some(),
+            _ => false,
+        }
+    }
+
+    fn mark(&mut self, provider: &str) {
+        match provider {
+            "openrouter" => self.openrouter = true,
+            "opengateway" => self.opengateway = true,
+            "flyrouter" => self.flyrouter = true,
+            "opencode" => self.opencode = true,
+            _ => {}
+        }
+    }
+}
+
+fn env_value(env_var: &str) -> Option<String> {
+    if env_var.is_empty() {
+        return None;
+    }
+    std::env::var(env_var)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn catalog_auth_with_store(
+    store: &CredentialStore,
+    current_provider: Option<&str>,
+    env_override: Option<&str>,
+    mode: AuthStoreMode,
+    helper: Option<&str>,
+) -> CatalogAuth {
+    let helper_set = helper.is_some_and(|helper| !helper.trim().is_empty());
+    let mut auth = CatalogAuth::default();
+    // A provider already covered by the environment or `api_key_helper` is
+    // settled without touching the OS keyring; only the rest are read.
+    let mut keyring_specs: Vec<&'static ProviderAuthSpec> = Vec::new();
+    for provider in CATALOG_AUTH_PROVIDERS {
+        let Some(spec) = auth_spec(provider) else {
+            continue;
+        };
+        let env_var = if current_provider == Some(spec.id) {
+            env_override.unwrap_or(spec.env_var)
+        } else {
+            spec.env_var
+        };
+        let env_key = env_value(env_var);
+        let covered = env_key.is_some() || helper_set;
+        if covered {
+            auth.mark(spec.id);
+        }
+        if spec.id == crate::fireworks::PROVIDER_ID {
+            // The Fireworks catalog needs the key itself; when the environment
+            // or a helper covers it, never fall back to the keyring.
+            if env_key.is_some() || helper_set {
+                auth.fireworks = match env_key {
+                    Some(key) => Some(key),
+                    None => tilde_core::resolve_api_key_configured(spec.id, env_var, mode, helper)
+                        .ok()
+                        .flatten()
+                        .map(|resolved| resolved.key),
+                };
+                continue;
+            }
+        } else if covered {
+            continue;
+        }
+        keyring_specs.push(spec);
+    }
+    if keyring_specs.is_empty() {
+        return auth;
+    }
+    let ids: Vec<&str> = keyring_specs.iter().map(|spec| spec.id).collect();
+    let accounts = store.accounts_many(&ids);
+    for spec in keyring_specs {
+        let accounts = accounts.get(spec.id).cloned().flatten();
+        if spec.id == crate::fireworks::PROVIDER_ID {
+            auth.fireworks =
+                accounts.and_then(|accounts| accounts.active_key().map(str::to_string));
+        } else if accounts.is_some() {
+            auth.mark(spec.id);
+        }
+    }
+    auth
+}
+
+/// Resolves the credentials the model catalog refresh needs. Only the catalog
+/// providers are consulted, and a provider already covered by the environment
+/// or `api_key_helper` never touches the OS keyring.
+pub fn catalog_auth(
+    current_provider: Option<&str>,
+    env_override: Option<&str>,
+    mode: AuthStoreMode,
+    helper: Option<&str>,
+) -> Result<CatalogAuth, String> {
+    let store = CredentialStore::load_default_with(mode)?;
+    Ok(catalog_auth_with_store(
+        &store,
+        current_provider,
+        env_override,
+        mode,
+        helper,
+    ))
 }
 
 #[cfg(test)]
@@ -711,8 +875,10 @@ mod tests {
         std::env::set_var(&env_name, "sk-env-secret-567890");
 
         let store = CredentialStore::load(&path).unwrap();
+        let specs: Vec<&'static ProviderAuthSpec> = PROVIDER_AUTH_SPECS.iter().collect();
         let statuses =
-            provider_statuses_with_store(&store, Some("openai"), Some(&env_name), None).unwrap();
+            provider_statuses_with_store(&store, &specs, Some("openai"), Some(&env_name), None)
+                .unwrap();
         let deepseek = statuses.iter().find(|s| s.spec.id == "deepseek").unwrap();
         assert_eq!(deepseek.source, AuthSource::Stored);
         assert_eq!(deepseek.stored_masked.as_deref(), Some("••••1234"));
@@ -724,9 +890,14 @@ mod tests {
         assert!(!openai.stored);
         assert!(!openai.overridden_stored);
 
-        let helper_statuses =
-            provider_statuses_with_store(&store, Some("openai"), Some(&env_name), Some("true"))
-                .unwrap();
+        let helper_statuses = provider_statuses_with_store(
+            &store,
+            &specs,
+            Some("openai"),
+            Some(&env_name),
+            Some("true"),
+        )
+        .unwrap();
         let openrouter = helper_statuses
             .iter()
             .find(|s| s.spec.id == "openrouter")
@@ -745,5 +916,74 @@ mod tests {
 
         std::env::remove_var(&env_name);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod catalog_auth_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_auth_path(label: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tilde-catalog-auth-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("auth.json")
+    }
+
+    #[test]
+    fn catalog_auth_reads_only_the_catalog_providers_from_the_store() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let path = temp_auth_path("stored");
+        let mut store = CredentialStore::load(&path).unwrap();
+        store
+            .set_api_key("openrouter", "sk-openrouter-secret-1234")
+            .unwrap();
+        store
+            .set_api_key("deepseek", "sk-deepseek-secret-1234")
+            .unwrap();
+        store
+            .set_api_key("fireworks", "sk-fireworks-secret-1234")
+            .unwrap();
+        let auth = catalog_auth_with_store(
+            &store,
+            Some("deepseek"),
+            Some("DEEPSEEK_API_KEY"),
+            AuthStoreMode::File,
+            None,
+        );
+        assert!(auth.openrouter);
+        assert!(!auth.opengateway);
+        assert!(!auth.flyrouter);
+        assert!(!auth.opencode);
+        assert_eq!(auth.fireworks.as_deref(), Some("sk-fireworks-secret-1234"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn catalog_auth_takes_the_environment_key_without_the_store() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let path = temp_auth_path("env");
+        let store = CredentialStore::load(&path).unwrap();
+        let env_name = format!("TILDE_CATALOG_ENV_{}", std::process::id());
+        std::env::set_var(&env_name, "sk-env-catalog-key");
+        let auth = catalog_auth_with_store(
+            &store,
+            Some("openrouter"),
+            Some(&env_name),
+            AuthStoreMode::Keyring,
+            None,
+        );
+        assert!(auth.openrouter);
+        std::env::remove_var(&env_name);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

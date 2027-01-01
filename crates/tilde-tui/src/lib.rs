@@ -57,7 +57,6 @@ use tilde_tools::subagents::{
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
-use tokio::time::{interval, MissedTickBehavior};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -606,6 +605,10 @@ struct App {
     pending_approvals: VecDeque<PendingApproval>,
     auth: Option<TuiAuthConfig>,
     auth_modal: Option<AuthModal>,
+    /// Provider credential statuses, read once and reused until this session
+    /// changes a credential: each OS keyring read is a subprocess on macOS, so
+    /// re-reading on every `/models`, `/auth` or `/doctor` open is visible lag.
+    auth_statuses_cache: Option<Vec<ProviderStatus>>,
     provider_endpoints: BTreeMap<String, (String, String)>,
     model_scope_provider: Option<String>,
     catalog: Option<CatalogOptions>,
@@ -848,8 +851,11 @@ pub async fn run_tui(
     app.draw(&mut terminal).map_err(|error| error.to_string())?;
 
     let mut input = EventStream::new();
-    let mut ticker = interval(Duration::from_millis(16));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Fast while something on screen animates, slow while idle so an open TUI
+    // does not wake 62 times a second doing nothing.
+    const FAST_TICK: Duration = Duration::from_millis(16);
+    const IDLE_TICK: Duration = Duration::from_millis(250);
+    let mut next_tick = tokio::time::Instant::now() + FAST_TICK;
 
     while !app.quit {
         tokio::select! {
@@ -918,10 +924,22 @@ pub async fn run_tui(
             maybe_agent = events.recv() => {
                 match maybe_agent {
                     Some(event) => {
+                        // Streaming deltas arrive per token; let the 16 ms ticker
+                        // batch them instead of drawing once per token. Every
+                        // other event is rare and gets an immediate frame.
+                        let streaming = matches!(
+                            event,
+                            AgentEvent::MessageDelta { .. }
+                                | AgentEvent::ReasoningDelta { .. }
+                                | AgentEvent::ToolProgress { .. }
+                        );
                         app.on_event(event);
                         app.commit_pending();
                         if let Some((title, body)) = app.take_notification() {
                             notifier.send(&title, &body);
+                        }
+                        if app.dirty && !streaming {
+                            app.draw(&mut terminal).map_err(|error| error.to_string())?;
                         }
                     }
                     None => break,
@@ -991,7 +1009,7 @@ pub async fn run_tui(
                 app.on_update_outcome(outcome);
                 app.commit_pending();
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(next_tick) => {
                 app.expire_toast();
                 app.expire_typing_guard();
                 let jobs_changed = app.sync_jobs_running();
@@ -1023,7 +1041,21 @@ pub async fn run_tui(
                 if app.dirty {
                     app.draw(&mut terminal).map_err(|error| error.to_string())?;
                 }
+                let period = if app.needs_fast_tick() {
+                    FAST_TICK
+                } else {
+                    IDLE_TICK
+                };
+                let now = tokio::time::Instant::now();
+                // Advance from the scheduled deadline, not from `now`, so a
+                // slow frame does not push every later tick back.
+                next_tick = (next_tick + period).max(now + Duration::from_millis(1));
             }
+        }
+        // A state change can make the screen animate while the loop is parked
+        // on the idle tick; pull the next frame in instead of waiting it out.
+        if app.needs_fast_tick() {
+            next_tick = next_tick.min(tokio::time::Instant::now() + FAST_TICK);
         }
     }
 
@@ -1163,6 +1195,7 @@ impl App {
             pending_approvals: VecDeque::new(),
             auth: config.auth,
             auth_modal: None,
+            auth_statuses_cache: None,
             provider_endpoints,
             model_scope_provider: None,
             catalog: config.catalog,
@@ -1208,6 +1241,32 @@ impl App {
             state: "ready",
             git: None,
         }
+    }
+
+    /// Provider credential statuses, read once and reused until this session
+    /// changes a credential: each OS keyring read is a subprocess on macOS, so
+    /// re-reading on every `/models`, `/auth` or `/doctor` open is visible lag.
+    pub(crate) fn provider_statuses_cached(&mut self) -> Result<Vec<ProviderStatus>, String> {
+        if let Some(cached) = &self.auth_statuses_cache {
+            return Ok(cached.clone());
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let statuses = provider_statuses_configured(
+            Some(&auth.provider),
+            Some(&auth.env_var),
+            auth.store_mode,
+            auth.helper.as_deref(),
+        )?;
+        self.auth_statuses_cache = Some(statuses.clone());
+        Ok(statuses)
+    }
+
+    /// Drops the cached credential statuses after this session saves, removes
+    /// or switches a credential.
+    pub(crate) fn invalidate_auth_statuses(&mut self) {
+        self.auth_statuses_cache = None;
     }
 
     /// Background jobs run outside the event stream, so the status bar polls the

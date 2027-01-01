@@ -127,8 +127,10 @@ never installed on PATH (`bench/setup_agents.sh --clean` removes the cache).
 On macOS the numbers include the platform's keychain cost: `auth_store = auto`
 spawns `security` probes at startup. `--offline` and deterministic sessions
 (mock/replay) skip the catalog credential probes, `--auth-store file` skips the
-keyring entirely, and the remaining per-provider probes run in parallel. Linux
-numbers come from the container and are not comparable with the macOS table:
+keyring entirely, the catalog check reads only the five catalog providers and
+skips any covered by the environment or `api_key_helper`, and the remaining
+per-provider probes run in parallel. Linux numbers come from the container and
+are not comparable with the macOS table:
 
 ```sh
 bench/run_in_container.sh                       # build + full run

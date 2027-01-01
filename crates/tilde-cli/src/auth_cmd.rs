@@ -4,8 +4,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use tilde_core::auth::{auth_file_path, AuthStoreMode, CredentialStore, DEFAULT_ACCOUNT};
 use tilde_providers::auth::{
-    auth_spec, open_browser, provider_statuses_configured, verify_api_key, verify_url, AuthSource,
-    ProviderAuthSpec, ProviderStatus, VerifyOutcome, PROVIDER_AUTH_SPECS,
+    auth_spec, open_browser, provider_statuses_configured, provider_statuses_for_configured,
+    verify_api_key, verify_url, AuthSource, ProviderAuthSpec, ProviderStatus, VerifyOutcome,
+    PROVIDER_AUTH_SPECS,
 };
 
 #[derive(Debug, Args)]
@@ -438,15 +439,18 @@ fn status(
     mode: AuthStoreMode,
     helper: Option<&str>,
 ) -> Result<(String, bool), String> {
-    let statuses = provider_statuses_configured(None, None, mode, helper)
-        .map_err(|error| format!("auth store: {error}"))?;
-    let selected: Vec<&ProviderStatus> = match args.provider.as_deref() {
-        Some(id) => vec![statuses
-            .iter()
-            .find(|status| status.spec.id == id)
-            .ok_or_else(|| unknown_provider_error(id))?],
-        None => statuses.iter().collect(),
+    // A single-provider query only reads that provider's credential, instead
+    // of loading every provider's OS keyring entry.
+    let statuses = match args.provider.as_deref() {
+        Some(id) => {
+            let spec = auth_spec(id).ok_or_else(|| unknown_provider_error(id))?;
+            provider_statuses_for_configured(&[spec.id], None, None, mode, helper)
+                .map_err(|error| format!("auth store: {error}"))?
+        }
+        None => provider_statuses_configured(None, None, mode, helper)
+            .map_err(|error| format!("auth store: {error}"))?,
     };
+    let selected: Vec<&ProviderStatus> = statuses.iter().collect();
     let ok = args.provider.is_none()
         || selected
             .iter()

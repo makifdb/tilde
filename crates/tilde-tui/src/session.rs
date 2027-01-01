@@ -1260,7 +1260,7 @@ impl App {
         out
     }
 
-    pub(crate) fn doctor_text(&self) -> String {
+    pub(crate) fn doctor_text(&mut self) -> String {
         let model = self.catalog_model(&self.provider, &self.model);
         let context = match model {
             Some(info) => format!(
@@ -1312,19 +1312,24 @@ impl App {
             self.tool_output_tokens
                 .saturating_mul(tilde_core::TOOL_OUTPUT_BYTES_PER_TOKEN)
         ));
-        if let Some(auth) = self.auth.as_ref() {
-            out.push_str(&format!("base url: {}\n", auth.base_url));
-            match provider_statuses_configured(
-                Some(&auth.provider),
-                Some(&auth.env_var),
-                auth.store_mode,
-                auth.helper.as_deref(),
-            ) {
+        if self.auth.is_some() {
+            let base_url = self
+                .auth
+                .as_ref()
+                .map(|auth| auth.base_url.clone())
+                .unwrap_or_default();
+            let provider = self
+                .auth
+                .as_ref()
+                .map(|auth| auth.provider.clone())
+                .unwrap_or_default();
+            out.push_str(&format!("base url: {base_url}\n"));
+            match self.provider_statuses_cached() {
                 Ok(statuses) => {
-                    if let Some(status) = statuses.iter().find(|s| s.spec.id == auth.provider) {
+                    if let Some(status) = statuses.iter().find(|s| s.spec.id == provider) {
                         out.push_str(&format!("auth: {}\n", doctor_auth_line(status)));
                     } else {
-                        out.push_str(&format!("auth: unknown provider {}\n", auth.provider));
+                        out.push_str(&format!("auth: unknown provider {provider}\n"));
                     }
                 }
                 Err(error) => out.push_str(&format!("auth: error: {error}\n")),
