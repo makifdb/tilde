@@ -69,6 +69,7 @@ pub mod markdown;
 mod notify;
 mod theme;
 mod transcript_view;
+mod update;
 pub mod wrap;
 
 mod actions;
@@ -98,6 +99,8 @@ use transcript_view::{
     render_viewport, BlockKey, CellChunkCache, CellSection, LayoutConfig, TailKind, TailPart,
     TailRemap, TailTarget, TranscriptScroll, TranscriptSequence,
 };
+use update::spawn_update;
+pub use update::{TuiExit, UpdateOutcome, Updater};
 pub use wrap::{
     clip_line, clip_line_from, slice_cells, wrap_preformatted, wrap_preformatted_from, wrap_text,
 };
@@ -195,6 +198,8 @@ pub struct TuiConfig {
     pub theme: String,
     /// One-line notice shown at startup (cached update check).
     pub update_notice: Option<String>,
+    /// Installs the latest release for `/update`; `None` disables the command.
+    pub update: Option<Arc<dyn Updater>>,
 }
 
 #[derive(Clone)]
@@ -625,6 +630,14 @@ struct App {
     max_wall_seconds: Option<u64>,
     jobs: std::sync::Arc<JobManager>,
     jobs_running: usize,
+    /// In-session `/update` installer and its request/in-flight flags.
+    update: Option<Arc<dyn Updater>>,
+    update_requested: bool,
+    update_in_progress: bool,
+    /// Set when `/update` replaced the binary; the TUI exits for a restart.
+    restart_from: Option<String>,
+    /// Old version of a postponed update; `/update` then only restarts.
+    restart_pending: Option<String>,
     /// Interactive `!` shell modal, when open.
     shell_modal: Option<ShellModal>,
     shell_seq: u64,
@@ -769,7 +782,7 @@ pub async fn run_tui(
     mut events: UnboundedReceiver<AgentEvent>,
     mut approvals: Option<UnboundedReceiver<ApprovalPrompt>>,
     config: TuiConfig,
-) -> Result<(), String> {
+) -> Result<TuiExit, String> {
     set_panic_hook();
     let mut signals = TerminationSignals::new().map_err(|error| error.to_string())?;
     TERMINAL_FLAGS.store(0, Ordering::SeqCst);
@@ -825,6 +838,7 @@ pub async fn run_tui(
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitInfo>();
     let (sessions_tx, mut sessions_rx) = mpsc::unbounded_channel::<Vec<PaletteItem>>();
     let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Result<String, String>>();
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateOutcome>();
     spawn_git_status_poller(cwd, git_tx);
     if let Some(options) =
         initial_catalog.filter(|options| catalog_refresh_needed(options, &app.catalog_snapshot))
@@ -881,6 +895,9 @@ pub async fn run_tui(
                         }
                         if let Some(request) = app.take_shell_request() {
                             spawn_shell(request, shell_tx.clone());
+                        }
+                        if let Some(updater) = app.take_update_request() {
+                            spawn_update(updater, update_tx.clone());
                         }
                         if let Some(reason) = app.take_catalog_refresh_request() {
                             if let Some(options) = app.catalog.clone() {
@@ -965,6 +982,10 @@ pub async fn run_tui(
                 }
                 app.commit_pending();
             }
+            Some(outcome) = update_rx.recv() => {
+                app.on_update_outcome(outcome);
+                app.commit_pending();
+            }
             _ = ticker.tick() => {
                 app.expire_toast();
                 app.expire_typing_guard();
@@ -1007,7 +1028,13 @@ pub async fn run_tui(
         .shutdown_and_wait(Duration::from_millis(500))
         .await;
     terminal.show_cursor().map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(match app.restart_from {
+        Some(from) => TuiExit::Restart {
+            from,
+            session: app.session_path,
+        },
+        None => TuiExit::Quit,
+    })
 }
 
 impl App {
@@ -1152,6 +1179,11 @@ impl App {
             max_wall_seconds: config.max_wall_seconds,
             jobs: config.jobs,
             jobs_running: 0,
+            update: config.update,
+            update_requested: false,
+            update_in_progress: false,
+            restart_from: None,
+            restart_pending: None,
             shell_modal: None,
             shell_seq: 0,
             shell_request: None,

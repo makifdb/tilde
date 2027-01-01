@@ -45,7 +45,9 @@ tilde update --check   # only report whether a newer release exists
 ```
 
 Re-running the install script updates in place, and Homebrew installs update
-with `brew upgrade tilde`. On startup `tilde` checks GitHub for a newer release
+with `brew upgrade tilde`. Inside the TUI, `/update` installs the latest release
+and restarts into it while resuming the current session. On startup `tilde`
+checks GitHub for a newer release
 at most once a day and prints a one-line notice when one exists; set
 `TILDE_NO_UPDATE_CHECK=1` to disable the check.
 

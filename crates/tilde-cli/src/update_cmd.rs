@@ -11,10 +11,28 @@ pub(crate) async fn run(args: UpdateArgs) -> Result<ExitCode, String> {
         update::record_checked_version(&release.version);
         return Ok(ExitCode::SUCCESS);
     }
+    match apply_release(&client, &release, current).await? {
+        ApplyOutcome::UpToDate => println!("tilde {current} is up to date"),
+        ApplyOutcome::Updated(to) => println!("updated tilde {current} -> {to}"),
+    }
+    update::record_checked_version(&release.version);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) enum ApplyOutcome {
+    UpToDate,
+    Updated(String),
+}
+
+/// Downloads, verifies and installs `release` when it is newer than `current`.
+/// Shared by `tilde update` and the TUI `/update` command.
+pub(crate) async fn apply_release(
+    client: &reqwest::Client,
+    release: &update::Release,
+    current: &str,
+) -> Result<ApplyOutcome, String> {
     if !update::is_newer(&release.version, current) {
-        println!("tilde {current} is up to date");
-        update::record_checked_version(&release.version);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(ApplyOutcome::UpToDate);
     }
     let target = update::release_target()
         .ok_or_else(|| "no prebuilt release for this platform and architecture".to_string())?;
@@ -35,16 +53,39 @@ pub(crate) async fn run(args: UpdateArgs) -> Result<ExitCode, String> {
     let checksum = release
         .asset(&checksum_name)
         .ok_or_else(|| format!("release v{} has no {checksum_name} asset", release.version))?;
-    let expected = update::download_text(&client, &checksum.url).await?;
-    let bytes = update::download_bytes(&client, &archive.url).await?;
+    let expected = update::download_text(client, &checksum.url).await?;
+    let bytes = update::download_bytes(client, &archive.url).await?;
     update::verify_sha256(&bytes, &expected)?;
     let temp = extract_dir(&release.version)?;
     let result = install_archive(&bytes, &archive_name, &temp, &release.version, target, &exe);
     let _ = std::fs::remove_dir_all(&temp);
     result?;
-    update::record_checked_version(&release.version);
-    println!("updated tilde {current} -> {}", release.version);
-    Ok(ExitCode::SUCCESS)
+    Ok(ApplyOutcome::Updated(release.version.clone()))
+}
+
+/// TUI `/update`: installs the latest release and reports the outcome back to
+/// the event loop, which restarts into the new binary.
+pub(crate) struct CliUpdater;
+
+#[async_trait::async_trait]
+impl tilde_tui::Updater for CliUpdater {
+    async fn install(&self) -> tilde_tui::UpdateOutcome {
+        let current = update::current_version().to_string();
+        let result = async {
+            let client = update::http_client(Duration::from_secs(120))?;
+            let release = update::fetch_latest(&client).await?;
+            apply_release(&client, &release, &current).await
+        }
+        .await;
+        match result {
+            Ok(ApplyOutcome::UpToDate) => tilde_tui::UpdateOutcome::UpToDate { current },
+            Ok(ApplyOutcome::Updated(to)) => {
+                update::record_checked_version(&to);
+                tilde_tui::UpdateOutcome::Updated { from: current, to }
+            }
+            Err(error) => tilde_tui::UpdateOutcome::Failed(error),
+        }
+    }
 }
 
 fn report_check(latest: &str, current: &str) {

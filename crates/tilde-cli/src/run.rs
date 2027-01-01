@@ -161,10 +161,11 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
     }
 
     let deterministic = settings.kind == "mock" || args.replay.is_some() || args.record.is_some();
-    let offline = args.offline
-        || std::env::var_os(OFFLINE_ENV).is_some()
-        || loaded_config.catalog_offline()
-        || deterministic;
+    // Explicit offline flags disable manual `/update` too; deterministic runs
+    // (mock/replay) only skip the automatic startup check.
+    let explicit_offline =
+        args.offline || std::env::var_os(OFFLINE_ENV).is_some() || loaded_config.catalog_offline();
+    let offline = explicit_offline || deterministic;
     let update_checks = update::update_check_enabled() && !offline;
     if update_checks {
         tokio::spawn(update::refresh_cache_if_stale());
@@ -173,6 +174,18 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
         update::notice_from_cache()
     } else {
         None
+    };
+    let update_notice = match std::env::var("TILDE_UPDATED_FROM") {
+        Ok(from) if !from.trim().is_empty() => {
+            // Only the relaunched process shows the line; children it spawns
+            // must not inherit it.
+            std::env::remove_var("TILDE_UPDATED_FROM");
+            Some(format!(
+                "updated tilde {from} -> {}",
+                update::current_version()
+            ))
+        }
+        _ => update_notice,
     };
 
     if args.tui {
@@ -224,6 +237,8 @@ pub(crate) async fn run(mut args: Args) -> Result<ExitCode, String> {
             auth: Some(auth),
             catalog: Some(catalog_options),
             recent_models: loaded_config.recent_models(),
+            update: (!explicit_offline)
+                .then(|| Arc::new(update_cmd::CliUpdater) as Arc<dyn tilde_tui::Updater>),
         };
         let goal = args.goal.map(|objective| GoalCommand::Set {
             objective,

@@ -664,6 +664,9 @@ impl App {
             self.push_local(&self.doctor_text());
             return true;
         }
+        if self.handle_update_command(text) {
+            return true;
+        }
         false
     }
 

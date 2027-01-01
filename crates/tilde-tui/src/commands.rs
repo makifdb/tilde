@@ -538,6 +538,13 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         hidden: false,
     },
     CommandSpec {
+        name: "/update",
+        category: CommandCategory::Diagnostics,
+        summary: "Install the latest release and restart into it",
+        subcommands: &[],
+        hidden: false,
+    },
+    CommandSpec {
         name: "/help",
         category: CommandCategory::Help,
         summary: "Show commands and key bindings",
@@ -571,6 +578,7 @@ const IDLE_COMMANDS: &[&str] = &[
     "/auth use",
     "/plan approve",
     "/context files",
+    "/update",
 ];
 
 pub(crate) fn command_needs_idle(command: &str) -> bool {

@@ -3,6 +3,18 @@
 All notable changes to `tilde` are documented here. The project follows
 semantic versioning for tagged releases.
 
+## Unreleased
+
+### Added
+
+- TUI `/update` installs the latest release (same download, checksum check and
+  atomic binary swap as `tilde update`) and restarts into the new binary,
+  resuming the current session. It names a blocker instead of losing work when
+  a turn, background job, subagent, `!` shell command, `/btw` side question or
+  active goal is running, or when the conversation is unsaved
+  (`--no-session`). Homebrew installs get the `brew upgrade tilde` hint.
+- The startup update notice now mentions `/update` for TUI users.
+
 ## 0.2.1
 
 ### Changed

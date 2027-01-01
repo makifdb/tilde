@@ -607,3 +607,86 @@ fn print_sanitizer_carries_escape_sequences_across_deltas() {
     // An unterminated trailing escape sequence emits nothing.
     assert_eq!(sanitizer.push_str("z\x1b["), "z");
 }
+
+fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
+    args.iter().map(std::ffi::OsString::from).collect()
+}
+
+fn args_text(args: &[std::ffi::OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect()
+}
+
+#[test]
+fn restart_args_keep_flags_and_resume_the_live_session() {
+    let args = os_args(&[
+        "--provider",
+        "deepseek",
+        "--model",
+        "deepseek-flash",
+        "--tui",
+        "--resume",
+        "/tmp/old.jsonl",
+        "--goal",
+        "ship it",
+        "--allow",
+        "Bash(cargo test:*)",
+    ]);
+    assert_eq!(
+        args_text(&restart_args(&args, Some("/tmp/new.jsonl"))),
+        [
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-flash",
+            "--allow",
+            "Bash(cargo test:*)",
+            "--tui",
+            "--resume",
+            "/tmp/new.jsonl",
+        ]
+    );
+    // A sessionless TUI restarts without --resume.
+    assert_eq!(
+        args_text(&restart_args(&args, None)),
+        [
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-flash",
+            "--allow",
+            "Bash(cargo test:*)",
+            "--tui",
+        ]
+    );
+}
+
+#[test]
+fn restart_args_drop_session_selection_and_goal_forms() {
+    let args = os_args(&[
+        "--session",
+        "/tmp/a.jsonl",
+        "--fork=/tmp/b.jsonl",
+        "--at",
+        "3",
+        "--entry=7",
+        "--leaf",
+        "9",
+        "--continue",
+        "--goal-budget",
+        "5000",
+        "--yes",
+    ]);
+    assert_eq!(
+        args_text(&restart_args(&args, Some("/tmp/live.jsonl"))),
+        ["--yes", "--tui", "--resume", "/tmp/live.jsonl"]
+    );
+    // --tui is added once even when it was already present.
+    let args = os_args(&["--tui"]);
+    assert_eq!(
+        args_text(&restart_args(&args, None)),
+        ["--tui"],
+        "no duplicate --tui"
+    );
+}

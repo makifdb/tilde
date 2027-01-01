@@ -173,6 +173,7 @@ fn test_tui_config(auth: Option<TuiAuthConfig>) -> TuiConfig {
         mcp: None,
         theme: "dark".to_string(),
         update_notice: None,
+        update: None,
     }
 }
 
@@ -488,6 +489,7 @@ fn image_test_app(provider: &str, model: &str) -> App {
             mcp: None,
             theme: "dark".to_string(),
             update_notice: None,
+            update: None,
         },
     )
 }
@@ -628,3 +630,4 @@ mod settings;
 mod shell;
 mod tasks;
 mod transcript;
+mod update;

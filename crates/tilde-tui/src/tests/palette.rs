@@ -74,6 +74,7 @@ fn command_palette_filters_and_keeps_models_single() {
             "/usage",
             "/context",
             "/doctor",
+            "/update",
             "/help",
             "/keys"
         ]

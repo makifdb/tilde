@@ -254,7 +254,7 @@ pub(crate) fn notice_from_cache() -> Option<String> {
     let (latest, _) = read_cache(&path)?;
     if is_newer(&latest, current_version()) {
         Some(format!(
-            "tilde {latest} is available ({} installed); run `tilde update`",
+            "tilde {latest} is available ({} installed); run `tilde update` or `/update` in the TUI",
             current_version()
         ))
     } else {

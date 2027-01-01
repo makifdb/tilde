@@ -370,6 +370,15 @@ Session commands in the TUI:
   availability, base URL, auth source without revealing the key, config/auth
   paths, catalog source/age/cache/errors, logging level/path, context window,
   tool output budget and session.
+- `/update` downloads, verifies and installs the latest release, then restarts
+  the TUI into the new binary and resumes the current session. It refuses to
+  run while a turn, background job, subagent, `!` shell command, `/btw` side
+  question or active goal is in flight, and refuses to restart an unsaved
+  `--no-session` conversation. A restart is also postponed if work starts while
+  the download runs; the new binary stays installed for the next launch. The
+  Homebrew-managed install reports `brew upgrade tilde` instead of replacing
+  the binary. `TILDE_UPDATED_FROM` carries the old version into the relaunched
+  process, which prints one `updated tilde <from> -> <to>` line.
 - `--verbose` (or `--log-level info|debug --log-file FILE`) writes JSONL
   diagnostics; `TILDE_LOG_LEVEL`/`TILDE_LOG_FILE` configure it.
 - `/context` shows context window usage, compaction threshold and message count;

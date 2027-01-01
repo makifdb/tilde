@@ -482,6 +482,7 @@ impl App {
     /// Anything on screen that shows a spinner.
     fn animating(&self) -> bool {
         self.active
+            || self.update_in_progress
             || !self.pending_approvals.is_empty()
             || self.auth_verifying()
             || self.tasks_running > 0
